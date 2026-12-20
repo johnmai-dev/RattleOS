@@ -1,3 +1,5 @@
+<p align="right">English · <a href="README.zh-CN.md">中文</a></p>
+
 <div align="center">
 
 <img src="assets/logo-clay-eye.png" height="180" alt="RattleOS moose logo">
@@ -7,10 +9,6 @@
 A from-scratch operating system, written in Rattle.
 
 > Research preview. Contributions of any kind are welcome.
-
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-
-English · [中文](README.zh-CN.md)
 
 </div>
 

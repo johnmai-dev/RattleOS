@@ -1,3 +1,5 @@
+<p align="right"><a href="README.md">English</a> · 中文</p>
+
 <div align="center">
 
 <img src="assets/logo-clay-eye.png" height="180" alt="RattleOS 麋鹿标志">
@@ -7,10 +9,6 @@
 用 Rattle 从零写成的操作系统。
 
 > 研究预览。欢迎任何形式的贡献。
-
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-
-[English](README.md) · 中文
 
 </div>
 
