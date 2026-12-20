@@ -269,7 +269,7 @@ fn as_str(b: &[u8]) -> &str {
 // ---- threads demo: run bin/threads (native thread spawn/join) ----
 // In-shell worker threads need an extern "C" fn pointer, which a
 // proved verdict refuses (a C function pointer has no contract), so
-// the demo lives in its own program; see PROVED.md.
+// the demo lives in its own program.
 fn cmd_threads() {
     let pid = rt::spawn("threads", "");
     if pid < 0 {

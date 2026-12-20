@@ -1,7 +1,6 @@
 # build outputs and caches
 build/
 *.elf
-!proved/*.elf
 *.o
 *.rtb
 *.rtg

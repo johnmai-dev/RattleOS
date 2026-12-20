@@ -3,10 +3,7 @@
 
 The kernel unpacks this multiboot module (QEMU -initrd) into the
 ramfs at boot, so programs are real files: /bin/shell, /bin/hello,
-/bin/agent, ... The proved-verdict ELFs from proved/ are used for
-bench/execer when present. shell and hello are packed from
-build/user/*.elf after their source changed (unproved until
-a new verdict). The rest come from build/user/.
+/bin/agent, ... Every program is packed from build/user/*.elf.
 Usage: mkinitramfs.py [output]
 """
 import hashlib
@@ -19,7 +16,6 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build", "initramfs.tar")
 PROGRAMS = ["shell", "hello", "threads", "bench", "crash", "execer",
             "agent", "mcpserve", "calc", "netping", "nethttp", "sh"]
-PROVED = {"bench", "execer"}
 
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 with tarfile.open(OUT, "w", format=tarfile.USTAR_FORMAT) as tar:
@@ -29,9 +25,7 @@ with tarfile.open(OUT, "w", format=tarfile.USTAR_FORMAT) as tar:
     info.mtime = 0
     tar.addfile(info)
     for prog in PROGRAMS:
-        proved = os.path.join(ROOT, "proved", f"{prog}-proved.elf")
-        plain = os.path.join(ROOT, "build", "user", f"{prog}.elf")
-        src = proved if prog in PROVED and os.path.exists(proved) else plain
+        src = os.path.join(ROOT, "build", "user", f"{prog}.elf")
         data = open(src, "rb").read()
         info = tarfile.TarInfo(f"bin/{prog}")
         info.size = len(data)
