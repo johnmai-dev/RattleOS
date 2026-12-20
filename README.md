@@ -14,6 +14,8 @@ English · [中文](README.zh-CN.md)
 
 ![RattleOS boot screen](tests/screenshot.png)
 
+> Research preview. Contributions of any kind are welcome.
+
 RattleOS is an x86-64 operating system written in [Rattle](https://github.com/anthropics/rattle). It boots in QEMU with an initramfs. Research preview.
 
 ## Try on a Mac
