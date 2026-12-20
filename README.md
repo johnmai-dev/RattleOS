@@ -16,22 +16,11 @@ A from-scratch operating system, written in Rattle.
 
 RattleOS is an x86-64 operating system written in [Rattle](https://github.com/anthropics/rattle). It boots in QEMU with an initramfs. Research preview.
 
-## Try on a Mac
-
-Download `TryRattleOS-mac.zip` from the latest release. Unzip it, run `xattr -c ./TryRattleOS.app`, then open `TryRattleOS.app`.
-
 ## Quick start
 
-Needs QEMU, GNU binutils, Python 3, a Rattle compiler, and the Rattle library sources.
+Download `TryRattleOS-mac.zip` from the [v0.1.0 release](https://github.com/johnmai-dev/RattleOS/releases/tag/v0.1.0). Unzip it, run `xattr -c ./TryRattleOS.app`, then open `TryRattleOS.app`.
 
-```bash
-export RATTLE_BIN=/path/to/rattle
-export RATTLE_SRC=/path/to/rattle-src
-./tools/build.sh
-./tools/run-qemu.sh
-```
-
-Or boot a release:
+You can also boot with QEMU:
 
 ```bash
 qemu-system-x86_64 -m 512 -cpu max -kernel kernel32.elf -initrd initramfs.tar -serial stdio

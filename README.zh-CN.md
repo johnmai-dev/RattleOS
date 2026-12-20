@@ -16,22 +16,11 @@
 
 RattleOS 是用 [Rattle](https://github.com/anthropics/rattle) 编写的 x86-64 操作系统，通过 QEMU 和 initramfs 启动。目前是研究预览。
 
-## 在 Mac 上体验
-
-从最新 Release 下载 `TryRattleOS-mac.zip`。解压后先执行 `xattr -c ./TryRattleOS.app`，再打开 `TryRattleOS.app`。
-
 ## 快速开始
 
-需要 QEMU、GNU binutils、Python 3、Rattle 编译器和 Rattle 库源码。
+从 [v0.1.0 发行页](https://github.com/johnmai-dev/RattleOS/releases/tag/v0.1.0) 下载 `TryRattleOS-mac.zip`。解压后先执行 `xattr -c ./TryRattleOS.app`，再打开 `TryRattleOS.app`。
 
-```bash
-export RATTLE_BIN=/path/to/rattle
-export RATTLE_SRC=/path/to/rattle-src
-./tools/build.sh
-./tools/run-qemu.sh
-```
-
-也可以直接启动发行包：
+也可以用 QEMU 启动：
 
 ```bash
 qemu-system-x86_64 -m 512 -cpu max -kernel kernel32.elf -initrd initramfs.tar -serial stdio
