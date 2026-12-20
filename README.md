@@ -18,7 +18,7 @@ RattleOS is an x86-64 operating system written in [Rattle](https://github.com/an
 
 ## Quick start
 
-Download `TryRattleOS-mac.zip` from the [v0.1.0 release](https://github.com/johnmai-dev/RattleOS/releases/tag/v0.1.0). Unzip it, run `xattr -cr ./TryRattleOS.app`, then open `TryRattleOS.app`.
+Download `TryRattleOS-mac.zip` from the [v0.1.1 release](https://github.com/johnmai-dev/RattleOS/releases/tag/v0.1.1). Unzip it, run `xattr -cr ./TryRattleOS.app`, then open `TryRattleOS.app`.
 
 You can also boot with QEMU:
 
