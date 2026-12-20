@@ -18,7 +18,7 @@ RattleOS 是用 [Rattle](https://github.com/anthropics/rattle) 编写的 x86-64 
 
 ## 在 Mac 上体验
 
-从最新 Release 下载 `TryRattleOS-mac.zip`。解压后先执行 `xattr -c ./TryRattleOS.app`，再打开 `TryRattleOS.app`。QEMU 已经打包在应用里。
+从最新 Release 下载 `TryRattleOS-mac.zip`。解压后先执行 `xattr -c ./TryRattleOS.app`，再打开 `TryRattleOS.app`。
 
 ## 快速开始
 

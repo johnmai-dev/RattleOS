@@ -6,7 +6,7 @@ TryRattleOS
 3. Open TryRattleOS.app.
 4. A QEMU window opens and boots RattleOS.
 
-QEMU is already inside the app. Apple Silicon Macs with macOS 15 or newer can open it directly.
+Apple Silicon Macs with macOS 15 or newer can open it directly.
 RattleOS is x86-64, so the Mac runs it through QEMU emulation.
 
 This download does not contain a DeepSeek API key.
