@@ -638,7 +638,7 @@ pub fn task_create_user(
     let flags = prim::irq_save();
     let all = tasks();
     let idx = all.iter().position(|t| t.state == TaskState::Free)?;
-    let kpages = 64usize; // 256 KiB trap stack: fs/capture handlers use large locals
+    let kpages = 256usize; // 1 MiB trap stack: 800x600 bob renders overflowed 256 KiB
     let kstack = match mem::page_alloc(kpages) {
         Some(a) => a,
         None => {
