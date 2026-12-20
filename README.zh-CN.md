@@ -6,7 +6,7 @@
 
 用 Rattle 从零写成的操作系统。
 
-研究预览。欢迎任何形式的贡献。
+> 研究预览。欢迎任何形式的贡献。
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
