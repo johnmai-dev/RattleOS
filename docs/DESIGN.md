@@ -75,8 +75,9 @@ coreutils equivalents), `pi` (interactive coding agent + TLS 1.3),
 `netping`, `nethttp` — all Rattle. They are not embedded in the
 kernel: `tools/mkinitramfs.py` packs them as `bin/<prog>` into a
 ustar initramfs (proved ELFs from `proved/` for
-hello/bench/execer; the current shell is packed from the rebuilt
-unproved `build/user/shell.elf`), QEMU passes it as a multiboot module
+bench/execer; the current shell and hello are packed from the
+rebuilt unproved `build/user/shell.elf` and
+`build/user/hello.elf`), QEMU passes it as a multiboot module
 (`-initrd`), and the kernel unpacks it into the ramfs at boot.
 Spawn/exec resolve names like a shell: bare names via `/bin`
 (PATH), `./prog` and `/bin/prog` as paths.
@@ -139,16 +140,15 @@ early-boot asm answering those slots before `main`.
 
 ## Proof status
 
-`hello`/`bench`/`execer` carry proved verdicts (modulo
+`bench`/`execer` carry proved verdicts (modulo
 5 `rt` asm-boundary axioms, ELFs in `proved/`) and are packed
-in the initramfs. The current `shell` is unproved; the previous
-proved shell ELF remains in `proved/`. The kernel is unproved (67 open goals:
+in the initramfs. The current `shell` and `hello` are unproved;
+the previous proved ELFs remain in `proved/`. The kernel is unproved (67 open goals:
 raw-pointer/cast goals, 9 `UnsafeCell` statics needing
 hand-written separation-logic models, 22 unanswered function
 goals). Everything else (network, TLS, pi, sh, console) is
 unproved. Re-running the pipeline (`tools/proved/`) needs a
 large-memory host — core theorem peaked at ~5.3 GiB RSS.
-
 
 ## Layout
 

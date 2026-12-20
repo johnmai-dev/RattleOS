@@ -71,7 +71,7 @@ pub fn seed() -> usize {
           are all Rattle code.\nTry: ls, cat README, write hello.txt hi there, ps, mem,\n\
           threads, bench, cube, hello, pi, sh ls -la work\n",
     );
-    init_entry(&mut all[1], KIND_FILE, b"hello.txt", b"hello from the ramfs\n");
+    init_entry(&mut all[1], KIND_FILE, b"hello.txt", b"Hello, RattleOS\n");
     // pi working directory: the calc
     // self-check fixture starts red (sub != 5).
     init_entry(&mut all[2], KIND_DIR, b"work", b"");

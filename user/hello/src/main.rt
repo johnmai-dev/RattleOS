@@ -6,8 +6,7 @@
 static HEAP: heap::Heap = heap::Heap;
 
 fn main() {
-    rt::print("hello from ring3 pid=");
-    rt::print_i64(rt::getpid());
+    rt::print("Hello, RattleOS");
     if rt::argc() > 1 {
         rt::print(" arg=");
         let mut buf = [0u8; 128];

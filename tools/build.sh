@@ -46,7 +46,7 @@ for c in $LIBCRATES; do
 done
 
 # 2. User programs -> initramfs (ustar, unpacked into ramfs at boot;
-#    proved ELFs from proved/ are packed for hello/bench/execer)
+#    proved ELFs from proved/ are packed for bench/execer)
 RATTLE_BIN=$RATTLE_BIN ./tools/build-user.sh $USER_PROGRAMS
 python3 tools/mkinitramfs.py
 
