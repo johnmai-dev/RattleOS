@@ -1,0 +1,855 @@
+// curl: HTTP/HTTPS GET client for RattleOS, written in Rattle.
+// Usage: curl [-i] [-I] [-o file] URL
+// TLS 1.3 uses the same from-scratch modules as the agent.
+#![dialect(Rust)]
+
+mod crypto;
+mod roots;
+mod tls;
+mod x509;
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+const MAX_BODY: usize = 1800 * 1024;
+
+fn trim(s: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    let mut end = s.len();
+    while start < end && (s[start] == b' ' || s[start] == b'\t') {
+        start += 1;
+    }
+    while end > start && (s[end - 1] == b' ' || s[end - 1] == b'\t' || s[end - 1] == b'\r' || s[end - 1] == b'\n') {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
+fn starts_with(s: &[u8], prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && &s[..prefix.len()] == prefix
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn eq_ignore_ascii(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn header_value<'a>(headers: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let mut i = 0usize;
+    while i < headers.len() {
+        let start = i;
+        while i < headers.len() && headers[i] != b'\n' {
+            i += 1;
+        }
+        let mut line = &headers[start..i];
+        if !line.is_empty() && line[line.len() - 1] == b'\r' {
+            line = &line[..line.len() - 1];
+        }
+        if i < headers.len() {
+            i += 1;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            if eq_ignore_ascii(&line[..colon], name) {
+                return Some(trim(&line[colon + 1..]));
+            }
+        }
+    }
+    None
+}
+
+fn parse_u64(s: &[u8]) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &ch in s {
+        if !ch.is_ascii_digit() {
+            return None;
+        }
+        v = v.saturating_mul(10).saturating_add((ch - b'0') as u64);
+    }
+    Some(v)
+}
+
+fn usage() {
+    rt::println("usage: curl [-i] [-I] [-o file] URL");
+}
+
+struct Url {
+    https: bool,
+    host: [u8; 128],
+    host_len: usize,
+    path: [u8; 256],
+    path_len: usize,
+    port: u16,
+}
+
+impl Url {
+    fn host_bytes(&self) -> &[u8] {
+        &self.host[..self.host_len]
+    }
+    fn path_bytes(&self) -> &[u8] {
+        &self.path[..self.path_len]
+    }
+    fn host_str(&self) -> &str {
+        core::str::from_utf8(self.host_bytes()).unwrap_or("")
+    }
+}
+
+fn parse_url(spec: &[u8]) -> Option<Url> {
+    let mut rest = spec;
+    let mut https = false;
+    let mut port: u16 = 80;
+    if starts_with(rest, b"https://") {
+        https = true;
+        port = 443;
+        rest = &rest[8..];
+    } else if starts_with(rest, b"http://") {
+        rest = &rest[7..];
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let mut host_end = rest.len();
+    let mut i = 0usize;
+    while i < rest.len() {
+        if rest[i] == b'/' {
+            host_end = i;
+            break;
+        }
+        i += 1;
+    }
+    let mut hostport = &rest[..host_end];
+    let path_src = if host_end < rest.len() { &rest[host_end..] } else { b"/" };
+    if hostport.is_empty() || hostport.len() > 128 || path_src.len() > 256 {
+        return None;
+    }
+    if let Some(colon) = hostport.iter().position(|&b| b == b':') {
+        match parse_u64(&hostport[colon + 1..]) {
+            Some(p) if p > 0 && p < 65536 => port = p as u16,
+            _ => return None,
+        }
+        hostport = &hostport[..colon];
+        if hostport.is_empty() {
+            return None;
+        }
+    }
+    let mut url = Url {
+        https,
+        host: [0; 128],
+        host_len: hostport.len(),
+        path: [0; 256],
+        path_len: path_src.len(),
+        port,
+    };
+    url.host[..url.host_len].copy_from_slice(hostport);
+    url.path[..url.path_len].copy_from_slice(path_src);
+    Some(url)
+}
+
+fn chunked_complete(raw: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < raw.len() {
+        let mut size = 0usize;
+        let mut j = off;
+        let mut saw_digit = false;
+        while j < raw.len() && raw[j] != b'\r' && raw[j] != b'\n' {
+            saw_digit = true;
+            let d = match raw[j] {
+                b'0'..=b'9' => raw[j] - b'0',
+                b'a'..=b'f' => raw[j] - b'a' + 10,
+                b'A'..=b'F' => raw[j] - b'A' + 10,
+                b';' => break,
+                _ => return false,
+            };
+            size = size * 16 + d as usize;
+            j += 1;
+        }
+        if j >= raw.len() {
+            return false;
+        }
+        while j < raw.len() && raw[j] != b'\n' {
+            j += 1;
+        }
+        if j >= raw.len() {
+            return false;
+        }
+        j += 1;
+        if !saw_digit {
+            return false;
+        }
+        if size == 0 {
+            return true;
+        }
+        if j + size > raw.len() {
+            return false;
+        }
+        off = j + size;
+        if off < raw.len() && raw[off] == b'\r' {
+            off += 1;
+        }
+        if off < raw.len() && raw[off] == b'\n' {
+            off += 1;
+        } else if off < raw.len() {
+            return false;
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+fn response_complete(resp: &[u8], head_only: bool) -> bool {
+    let body_off = match find(resp, b"\r\n\r\n") {
+        Some(i) => i + 4,
+        None => return false,
+    };
+    if head_only {
+        return true;
+    }
+    let headers = &resp[..body_off];
+    let body = &resp[body_off..];
+    let chunked = match header_value(headers, b"Transfer-Encoding") {
+        Some(v) => find(v, b"chunked").is_some() || find(v, b"Chunked").is_some(),
+        None => false,
+    };
+    if chunked {
+        // Full chunk walk is only needed once the terminator is visible.
+        if body.len() >= 5 && &body[body.len() - 5..] == b"0\r\n\r\n" {
+            return chunked_complete(body);
+        }
+        return false;
+    }
+    if let Some(v) = header_value(headers, b"Content-Length") {
+        if let Some(n) = parse_u64(v) {
+            return body.len() as u64 >= n;
+        }
+    }
+    false
+}
+
+fn decode_chunked(raw: &[u8], out: &mut alloc::vec::Vec<u8>) {
+    let mut off = 0usize;
+    while off < raw.len() {
+        let mut size = 0usize;
+        let mut j = off;
+        while j < raw.len() && raw[j] != b'\r' && raw[j] != b'\n' {
+            let d = match raw[j] {
+                b'0'..=b'9' => raw[j] - b'0',
+                b'a'..=b'f' => raw[j] - b'a' + 10,
+                b'A'..=b'F' => raw[j] - b'A' + 10,
+                _ => 0,
+            };
+            size = size * 16 + d as usize;
+            j += 1;
+        }
+        while j < raw.len() && (raw[j] == b'\r' || raw[j] == b'\n') {
+            j += 1;
+        }
+        if size == 0 {
+            break;
+        }
+        if j >= raw.len() {
+            break;
+        }
+        let n = size.min(raw.len() - j);
+        if out.len() + n > MAX_BODY {
+            let room = MAX_BODY - out.len();
+            out.extend_from_slice(&raw[j..j + room]);
+            break;
+        }
+        out.extend_from_slice(&raw[j..j + n]);
+        off = j + n;
+        while off < raw.len() && (raw[off] == b'\r' || raw[off] == b'\n') {
+            off += 1;
+        }
+    }
+}
+
+fn write_all_fd(fd: i64, bytes: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let n = rt::write(fd, &bytes[off..]);
+        if n <= 0 {
+            return false;
+        }
+        off += n as usize;
+    }
+    true
+}
+
+fn emit_body(body: &[u8], out_path: Option<&[u8]>) -> bool {
+    match out_path {
+        Some(path) => {
+            let name = match core::str::from_utf8(path) {
+                Ok(s) => s,
+                Err(_) => return false,
+            };
+            let fd = rt::open(name, rt::OPEN_WRITE);
+            if fd < 0 {
+                rt::print("curl: cannot write ");
+                rt::write_bytes(path);
+                rt::print("\n");
+                return false;
+            }
+            let ok = write_all_fd(fd, body);
+            rt::close(fd);
+            if !ok {
+                rt::println("curl: write failed");
+            }
+            ok
+        }
+        None => {
+            rt::write_bytes(body);
+            if body.is_empty() || body[body.len() - 1] != b'\n' {
+                rt::print("\n");
+            }
+            true
+        }
+    }
+}
+
+fn build_request(url: &Url, head_only: bool, req: &mut alloc::vec::Vec<u8>) {
+    if head_only {
+        req.extend_from_slice(b"HEAD ");
+    } else {
+        req.extend_from_slice(b"GET ");
+    }
+    req.extend_from_slice(url.path_bytes());
+    req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    req.extend_from_slice(url.host_bytes());
+    if (!url.https && url.port != 80) || (url.https && url.port != 443) {
+        req.extend_from_slice(b":");
+        let mut tmp = [0u8; 8];
+        let mut v = url.port as u32;
+        let mut i = tmp.len();
+        if v == 0 {
+            tmp[i - 1] = b'0';
+            i -= 1;
+        } else {
+            while v > 0 {
+                i -= 1;
+                tmp[i] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+        }
+        req.extend_from_slice(&tmp[i..]);
+    }
+    req.extend_from_slice(b"\r\nUser-Agent: RattleOS-curl\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+}
+
+fn http_exchange(ip: u32, url: &Url, req: &[u8], resp: &mut alloc::vec::Vec<u8>, head_only: bool) -> bool {
+    let sock = rt::tcp_connect(ip, url.port);
+    if sock < 0 {
+        rt::print("curl: connect failed err=");
+        rt::print_i64(sock);
+        rt::print("\n");
+        return false;
+    }
+    let mut sent = 0usize;
+    while sent < req.len() {
+        let n = rt::tcp_send(sock, &req[sent..]);
+        if n <= 0 {
+            rt::println("curl: send failed");
+            rt::tcp_close(sock);
+            return false;
+        }
+        sent += n as usize;
+    }
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = rt::tcp_recv(sock, &mut buf, 8000);
+        if n > 0 {
+            if resp.len() + n as usize > MAX_BODY + 8192 {
+                break;
+            }
+            resp.extend_from_slice(&buf[..n as usize]);
+            if response_complete(resp, head_only) {
+                break;
+            }
+        } else if n == 0 {
+            break;
+        } else if n == -11 {
+            if resp.is_empty() {
+                rt::println("curl: recv timeout");
+                rt::tcp_close(sock);
+                return false;
+            }
+            break;
+        } else {
+            rt::print("curl: recv err=");
+            rt::print_i64(n);
+            rt::print("\n");
+            rt::tcp_close(sock);
+            return false;
+        }
+    }
+    rt::tcp_close(sock);
+    !resp.is_empty()
+}
+
+struct TcpTransport {
+    id: i64,
+}
+impl tls::Transport for TcpTransport {
+    fn send_all(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut sent = 0usize;
+        while sent < data.len() {
+            let n = rt::tcp_send(self.id, &data[sent..]);
+            if n <= 0 {
+                return Err(str_cat(&["tcp_send failed ", &u64_str(n.unsigned_abs())]));
+            }
+            sent += n as usize;
+        }
+        Ok(())
+    }
+    fn recv_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        let mut got = 0usize;
+        while got < buf.len() {
+            // SYS_TCP_RECV rejects requests larger than 16384 bytes.
+            let end = core::cmp::min(got + 4096, buf.len());
+            let n = rt::tcp_recv(self.id, &mut buf[got..end], 30000);
+            if n == 0 {
+                return Err("connection closed by peer".to_string());
+            }
+            if n < 0 {
+                return Err(str_cat(&["tcp_recv failed ", &u64_str(n.unsigned_abs())]));
+            }
+            got += n as usize;
+        }
+        Ok(())
+    }
+}
+
+fn now_unix() -> i64 {
+    let d = rt::date();
+    let (y, m, day) = (d[0], d[1], d[2]);
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    days * 86400 + d[3] * 3600 + d[4] * 60 + d[5]
+}
+
+fn load_roots() -> x509::CertList {
+    let mut roots = x509::CertList::new();
+    for der in roots::ROOTS_DER {
+        if let Ok(c) = x509::parse_cert(der) {
+            roots.push(c);
+        }
+    }
+    let mut fd = rt::open("/ca.pem", rt::OPEN_READ);
+    if fd < 0 {
+        fd = rt::open("ca.pem", rt::OPEN_READ);
+    }
+    if fd >= 0 {
+        let mut data = [0u8; 8192];
+        let got = rt::read(fd, &mut data);
+        rt::close(fd);
+        if got > 0 {
+            if let Ok(text) = core::str::from_utf8(&data[..got as usize]) {
+                for der in x509::parse_pem_certs(text).as_slice() {
+                    if let Ok(c) = x509::parse_cert(&der) {
+                        roots.push(c);
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+fn https_exchange(ip: u32, url: &Url, req: &[u8], resp: &mut alloc::vec::Vec<u8>, head_only: bool) -> bool {
+    let id = rt::tcp_connect(ip, url.port);
+    if id < 0 {
+        rt::print("curl: connect failed err=");
+        rt::print_i64(id);
+        rt::print("\n");
+        return false;
+    }
+    let mut client = tls::TlsClient::new(TcpTransport { id });
+    let mut client_random = [0u8; 32];
+    let mut session_id = [0u8; 32];
+    let mut ephemeral = [0u8; 32];
+    if rt::random_bytes(&mut client_random) != 32
+        || rt::random_bytes(&mut session_id) != 32
+        || rt::random_bytes(&mut ephemeral) != 32
+    {
+        rt::tcp_close(id);
+        rt::println("curl: CSPRNG failed");
+        return false;
+    }
+    let config = tls::TlsConfig {
+        hostname: url.host_str().to_string(),
+        roots: load_roots(),
+        now_unix: now_unix(),
+        client_random,
+        session_id,
+        ephemeral_private: ephemeral,
+    };
+    if let Err(e) = client.handshake(&config) {
+        rt::tcp_close(id);
+        rt::print("curl: TLS handshake: ");
+        rt::write_bytes(e.as_bytes());
+        rt::print("\n");
+        return false;
+    }
+    if let Err(e) = client.send_app(req) {
+        rt::tcp_close(id);
+        rt::print("curl: TLS send: ");
+        rt::write_bytes(e.as_bytes());
+        rt::print("\n");
+        return false;
+    }
+    loop {
+        match client.recv_app() {
+            Ok(Some(chunk)) => {
+                if resp.len() + chunk.len() > MAX_BODY + 8192 {
+                    break;
+                }
+                resp.extend_from_slice(&chunk);
+                if response_complete(resp, head_only) {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                if resp.is_empty() {
+                    rt::tcp_close(id);
+                    rt::print("curl: TLS recv: ");
+                    rt::write_bytes(e.as_bytes());
+                    rt::print("\n");
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    let _ = client.close();
+    rt::tcp_close(id);
+    if !response_complete(resp, head_only) {
+        rt::println("curl: incomplete response");
+        return false;
+    }
+    true
+}
+
+fn finish_response(resp: &[u8], include_headers: bool, head_only: bool, out_path: Option<&[u8]>) -> bool {
+    let body_off = match find(resp, b"\r\n\r\n") {
+        Some(i) => i + 4,
+        None => {
+            rt::println("curl: malformed response");
+            return false;
+        }
+    };
+    let headers = &resp[..body_off];
+    if include_headers || head_only {
+        rt::write_bytes(headers);
+        if head_only {
+            return true;
+        }
+    }
+    let raw = &resp[body_off..];
+    let mut body = alloc::vec::Vec::new();
+    let chunked = match header_value(headers, b"Transfer-Encoding") {
+        Some(v) => find(v, b"chunked").is_some() || find(v, b"Chunked").is_some(),
+        None => false,
+    };
+    if chunked {
+        decode_chunked(raw, &mut body);
+    } else if let Some(v) = header_value(headers, b"Content-Length") {
+        let n = parse_u64(v).unwrap_or(raw.len() as u64) as usize;
+        let take = n.min(raw.len()).min(MAX_BODY);
+        body.extend_from_slice(&raw[..take]);
+    } else {
+        let take = raw.len().min(MAX_BODY);
+        body.extend_from_slice(&raw[..take]);
+    }
+    emit_body(&body, out_path)
+}
+
+fn main() {
+    let mut arg = [0u8; 512];
+    let mut arglen = 0usize;
+    if rt::argc() > 1 {
+        arglen = rt::arg_copy(1, &mut arg);
+    }
+    let spec = trim(&arg[..arglen]);
+    if spec.is_empty() || &spec[..] == b"-h" || &spec[..] == b"--help" {
+        usage();
+        rt::exit(if spec.is_empty() { 1 } else { 0 });
+    }
+
+    let mut include_headers = false;
+    let mut head_only = false;
+    let mut out_path: Option<[u8; 128]> = None;
+    let mut out_len = 0usize;
+    let mut url_spec: &[u8] = b"";
+
+    let mut i = 0usize;
+    while i < spec.len() {
+        while i < spec.len() && spec[i] == b' ' {
+            i += 1;
+        }
+        if i >= spec.len() {
+            break;
+        }
+        let start = i;
+        while i < spec.len() && spec[i] != b' ' {
+            i += 1;
+        }
+        let tok = &spec[start..i];
+        if &tok[..] == b"-i" {
+            include_headers = true;
+        } else if &tok[..] == b"-I" || &tok[..] == b"--head" {
+            head_only = true;
+        } else if &tok[..] == b"-o" {
+            while i < spec.len() && spec[i] == b' ' {
+                i += 1;
+            }
+            let nstart = i;
+            while i < spec.len() && spec[i] != b' ' {
+                i += 1;
+            }
+            let path = &spec[nstart..i];
+            if path.is_empty() || path.len() > 128 {
+                rt::println("curl: bad -o path");
+                rt::exit(1);
+            }
+            let mut buf = [0u8; 128];
+            buf[..path.len()].copy_from_slice(path);
+            out_path = Some(buf);
+            out_len = path.len();
+        } else if tok[0] == b'-' {
+            usage();
+            rt::exit(1);
+        } else if url_spec.is_empty() {
+            url_spec = tok;
+        } else {
+            usage();
+            rt::exit(1);
+        }
+    }
+    if url_spec.is_empty() {
+        usage();
+        rt::exit(1);
+    }
+
+    let url = match parse_url(url_spec) {
+        Some(u) => u,
+        None => {
+            rt::println("curl: bad URL");
+            rt::exit(1);
+        }
+    };
+
+    let info = rt::net_info();
+    if !info.present {
+        rt::println("curl: no NIC");
+        rt::exit(1);
+    }
+
+    let ip = match rt::net_resolve(url.host_str()) {
+        Some(ip) => ip,
+        None => {
+            rt::print("curl: cannot resolve ");
+            rt::write_bytes(url.host_bytes());
+            rt::print("\n");
+            rt::exit(1);
+        }
+    };
+
+    let mut req = alloc::vec::Vec::new();
+    build_request(&url, head_only, &mut req);
+    let mut resp = alloc::vec::Vec::new();
+    let ok = if url.https {
+        https_exchange(ip, &url, &req, &mut resp, head_only)
+    } else {
+        http_exchange(ip, &url, &req, &mut resp, head_only)
+    };
+    if !ok {
+        rt::exit(1);
+    }
+    let out_slice = out_path.as_ref().map(|p| &p[..out_len]);
+    if !finish_response(&resp, include_headers, head_only, out_slice) {
+        rt::exit(1);
+    }
+    rt::exit(0);
+}
+
+// ---------------- minimal String (alloc has no String; std not used) ----
+// Same helpers the TLS modules expect at the crate root.
+#[derive(Clone)]
+pub struct String {
+    bytes: alloc::vec::Vec<u8>,
+}
+impl String {
+    pub const fn new() -> String {
+        String { bytes: alloc::vec::Vec::new() }
+    }
+    pub fn from_utf8_lossy(bytes: &[u8]) -> String {
+        let mut out = alloc::vec::Vec::new();
+        out.extend_from_slice(bytes);
+        String { bytes: out }
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes).unwrap_or("")
+    }
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+    pub fn push(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.push_str(c.encode_utf8(&mut buf));
+    }
+    pub fn push_str(&mut self, s: &str) {
+        self.bytes.extend_from_slice(s.as_bytes());
+    }
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+    }
+    pub fn to_lowercase(&self) -> String {
+        let mut out = self.clone();
+        for b in out.bytes.iter_mut() {
+            *b = b.to_ascii_lowercase();
+        }
+        out
+    }
+}
+impl core::ops::Deref for String {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl PartialEq for String {
+    fn eq(&self, other: &String) -> bool {
+        self.bytes == other.bytes
+    }
+}
+impl PartialEq<&str> for String {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+pub trait ToString {
+    fn to_string(&self) -> String;
+}
+impl ToString for str {
+    fn to_string(&self) -> String {
+        String::from_utf8_lossy(self.as_bytes())
+    }
+}
+impl ToString for String {
+    fn to_string(&self) -> String {
+        self.clone()
+    }
+}
+pub fn str_cat(parts: &[&str]) -> String {
+    let mut out = String::new();
+    for p in parts {
+        out.push_str(p);
+    }
+    out
+}
+pub fn u64_str(mut v: u64) -> String {
+    if v == 0 {
+        return "0".to_string();
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    while v > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    String::from_utf8_lossy(&tmp[i..])
+}
+pub fn hex_str(v: u64, width: usize) -> String {
+    let digits = b"0123456789abcdef";
+    let mut out = String::new();
+    let mut shift = (width - 1) * 4;
+    loop {
+        out.push(digits[((v >> shift) & 0xf) as usize] as char);
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+    }
+    out
+}
+pub trait ToVec {
+    fn to_vec(&self) -> alloc::vec::Vec<u8>;
+}
+impl ToVec for [u8] {
+    fn to_vec(&self) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::new();
+        out.extend_from_slice(self);
+        out
+    }
+}
+impl From<&str> for String {
+    fn from(s: &str) -> String {
+        String::from_utf8_lossy(s.as_bytes())
+    }
+}
+#[derive(Clone)]
+pub struct StrList {
+    pub items: [String; 8],
+    pub len: usize,
+}
+impl StrList {
+    pub const fn new() -> StrList {
+        StrList {
+            items: [
+                String::new(), String::new(), String::new(), String::new(),
+                String::new(), String::new(), String::new(), String::new(),
+            ],
+            len: 0,
+        }
+    }
+    pub fn push(&mut self, s: String) {
+        if self.len < 8 {
+            self.items[self.len] = s;
+            self.len += 1;
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn as_slice(&self) -> &[String] {
+        &self.items[..self.len]
+    }
+}

@@ -750,7 +750,11 @@ impl History {
     }
 }
 
-fn replace_line(line: &mut [u8], len: &mut usize, text: &[u8]) {
+fn replace_line(line: &mut [u8], len: &mut usize, cursor: &mut usize, text: &[u8]) {
+    while *cursor < *len {
+        rt::print("\x1b[C");
+        *cursor += 1;
+    }
     while *len > 0 {
         rt::print("\x08 \x08");
         *len -= 1;
@@ -758,7 +762,63 @@ fn replace_line(line: &mut [u8], len: &mut usize, text: &[u8]) {
     let n = text.len().min(line.len());
     line[..n].copy_from_slice(&text[..n]);
     *len = n;
+    *cursor = n;
     rt::write_bytes(&line[..n]);
+}
+
+fn move_cursor_left(cursor: &mut usize) {
+    if *cursor > 0 {
+        *cursor -= 1;
+        rt::print("\x1b[D");
+    }
+}
+
+fn move_cursor_right(cursor: &mut usize, len: usize) {
+    if *cursor < len {
+        *cursor += 1;
+        rt::print("\x1b[C");
+    }
+}
+
+fn insert_char(line: &mut [u8], len: &mut usize, cursor: &mut usize, ch: u8) {
+    if *len >= line.len() {
+        return;
+    }
+    let mut i = *len;
+    while i > *cursor {
+        line[i] = line[i - 1];
+        i -= 1;
+    }
+    line[*cursor] = ch;
+    *len += 1;
+    rt::write_bytes(&line[*cursor..*len]);
+    *cursor += 1;
+    let mut back = *len - *cursor;
+    while back > 0 {
+        rt::print("\x1b[D");
+        back -= 1;
+    }
+}
+
+fn delete_before_cursor(line: &mut [u8], len: &mut usize, cursor: &mut usize) {
+    if *cursor == 0 {
+        return;
+    }
+    *cursor -= 1;
+    let mut i = *cursor;
+    while i + 1 < *len {
+        line[i] = line[i + 1];
+        i += 1;
+    }
+    *len -= 1;
+    rt::print("\x1b[D");
+    rt::write_bytes(&line[*cursor..*len]);
+    rt::print(" ");
+    let mut back = *len - *cursor + 1;
+    while back > 0 {
+        rt::print("\x1b[D");
+        back -= 1;
+    }
 }
 
 fn read_escape() -> u8 {
@@ -780,6 +840,7 @@ fn read_line_complete(buf: &mut [u8], hist: &mut History) -> i64 {
     rt::raw_mode(true);
     let mut line = [0u8; 512];
     let mut len = 0usize;
+    let mut cursor = 0usize;
     let mut tab_pending = false;
     let mut draft = [0u8; 512];
     let mut draft_len = 0usize;
@@ -808,10 +869,10 @@ fn read_line_complete(buf: &mut [u8], hist: &mut History) -> i64 {
                                 draft_len = len;
                                 draft[..len].copy_from_slice(&line[..len]);
                                 browse = hist.n - 1;
-                                replace_line(&mut line, &mut len, &hist.items[browse][..hist.lens[browse]]);
+                                replace_line(&mut line, &mut len, &mut cursor, &hist.items[browse][..hist.lens[browse]]);
                             } else if browse > 0 {
                                 browse -= 1;
-                                replace_line(&mut line, &mut len, &hist.items[browse][..hist.lens[browse]]);
+                                replace_line(&mut line, &mut len, &mut cursor, &hist.items[browse][..hist.lens[browse]]);
                             }
                         }
                     }
@@ -819,22 +880,21 @@ fn read_line_complete(buf: &mut [u8], hist: &mut History) -> i64 {
                         if browse < hist.n {
                             if browse + 1 < hist.n {
                                 browse += 1;
-                                replace_line(&mut line, &mut len, &hist.items[browse][..hist.lens[browse]]);
+                                replace_line(&mut line, &mut len, &mut cursor, &hist.items[browse][..hist.lens[browse]]);
                             } else {
                                 browse = hist.n;
-                                replace_line(&mut line, &mut len, &draft[..draft_len]);
+                                replace_line(&mut line, &mut len, &mut cursor, &draft[..draft_len]);
                             }
                         }
                     }
+                    b'C' => move_cursor_right(&mut cursor, len),
+                    b'D' => move_cursor_left(&mut cursor),
                     _ => {}
                 }
                 tab_pending = false;
             }
             0x7f | 0x08 => {
-                if len > 0 {
-                    len -= 1;
-                    rt::print("\x08 \x08");
-                }
+                delete_before_cursor(&mut line, &mut len, &mut cursor);
                 tab_pending = false;
             }
             0x03 => {
@@ -849,15 +909,14 @@ fn read_line_complete(buf: &mut [u8], hist: &mut History) -> i64 {
                 }
             }
             0x09 => {
-                complete_line(&mut line, &mut len, tab_pending);
-                tab_pending = true;
+                if cursor == len {
+                    complete_line(&mut line, &mut len, tab_pending);
+                    cursor = len;
+                    tab_pending = true;
+                }
             }
             ch if (0x20..=0x7e).contains(&ch) => {
-                if len < line.len() {
-                    line[len] = ch;
-                    len += 1;
-                    rt::write_bytes(&[ch]);
-                }
+                insert_char(&mut line, &mut len, &mut cursor, ch);
                 tab_pending = false;
             }
             _ => {}
@@ -906,6 +965,8 @@ fn main() {
                 rt::println("  agent [task]         coding agent (interactive)");
                 rt::println("  netping [host]       network info + ping");
                 rt::println("  nethttp [url]        HTTP GET");
+                rt::println("  ping [-c n] [host]   ICMP echo");
+                rt::println("  curl [-i] [-o f] URL HTTP/HTTPS GET");
                 rt::println("  clear                clear screen");
                 rt::println("  reboot               reboot");
                 rt::println("  shutdown             power off");
@@ -983,14 +1044,7 @@ fn main() {
                         rt::write_bytes(prog);
                         rt::println(": no such program");
                     } else {
-                        let code = rt::wait(pid);
-                        rt::print("[");
-                        rt::write_bytes(prog);
-                        rt::print(" pid=");
-                        rt::print_i64(pid);
-                        rt::print(" exited code=");
-                        rt::print_i64(code);
-                        rt::print("]\n");
+                        rt::wait(pid);
                     }
                 }
             }
@@ -1085,14 +1139,7 @@ fn main() {
                     rt::write_bytes(cmd);
                     rt::println(": command not found (try 'help')");
                 } else {
-                    let code = rt::wait(pid);
-                    rt::print("[");
-                    rt::write_bytes(cmd);
-                    rt::print(" pid=");
-                    rt::print_i64(pid);
-                    rt::print(" exited code=");
-                    rt::print_i64(code);
-                    rt::print("]\n");
+                    rt::wait(pid);
                 }
             }
         }

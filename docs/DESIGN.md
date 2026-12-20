@@ -72,7 +72,7 @@ instruction, and foreign-to-native forwarding.
 Programs: `shell` (login shell + cube), `sh` (bash subset +
 coreutils equivalents), `agent` (interactive coding agent + TLS 1.3),
 `calc`, `hello`, `threads`, `bench`, `crash`, `execer`,
-`netping`, `nethttp` — all Rattle. They are not embedded in the
+`netping`, `nethttp`, `ping`, `curl` — all Rattle. They are not embedded in the
 kernel: `tools/mkinitramfs.py` packs them as `bin/<prog>` into a
 ustar initramfs from `build/user/*.elf`, QEMU passes it as a
 multiboot module (`-initrd`), and the kernel unpacks it into the

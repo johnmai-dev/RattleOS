@@ -15,7 +15,7 @@ mkdir -p "$BUILD/lib" "$BUILD/user"
 LIBCRATES="core os access heap global alloc"
 declare -A DEPS=( [core]="" [os]="core" [access]="core os" \
   [heap]="core access os" [global]="core" [alloc]="core global" )
-USER_PROGRAMS="shell hello threads bench crash execer agent mcpserve calc netping nethttp sh"
+USER_PROGRAMS="shell hello threads bench crash execer agent mcpserve calc netping nethttp ping curl sh"
 
 if [ ! -x "$RATTLE_BIN" ]; then
   echo "rattle compiler not found at $RATTLE_BIN (see README.md)" >&2
@@ -117,5 +117,6 @@ grep -rn "use std::\|std::thread\|println!\|format!" kernel/src user --include='
 sha256sum "$BUILD/kernel.elf" "$BUILD/initramfs.tar" "$BUILD"/user/shell.elf "$BUILD"/user/hello.elf \
   "$BUILD"/user/threads.elf "$BUILD"/user/bench.elf "$BUILD"/user/crash.elf \
   "$BUILD"/user/execer.elf "$BUILD"/user/agent.elf "$BUILD"/user/mcpserve.elf "$BUILD"/user/calc.elf \
-  "$BUILD"/user/netping.elf "$BUILD"/user/nethttp.elf "$BUILD"/user/sh.elf
+  "$BUILD"/user/netping.elf "$BUILD"/user/nethttp.elf \
+  "$BUILD"/user/ping.elf "$BUILD"/user/curl.elf "$BUILD"/user/sh.elf
 echo "build OK"

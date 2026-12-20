@@ -26,7 +26,7 @@ You can also boot with QEMU:
 qemu-system-x86_64 -m 512 -cpu max -kernel kernel32.elf -initrd initramfs.tar -serial stdio
 ```
 
-Try `help`, `ls /bin`, `hello`, `cube`, `agent`, `nethttp`.
+Try `help`, `ls /bin`, `hello`, `cube`, `agent`, `ping`, `curl`.
 
 `agent` reads `/etc/agent.cfg`. The default provider is DeepSeek and the default model is `deepseek-flash`. Add `apiKey=<your key>` in the running OS. The key is not in the image.
 

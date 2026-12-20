@@ -1054,6 +1054,11 @@ pub fn tcp_recv(id: i64, out: &mut [u8], timeout_ms: u64) -> i64 {
                 c.rx[j] = c.rx[take + j];
             }
             c.rx_len = rest;
+            // The peer stops when the advertised window closes. Reading
+            // frees buffer space, so publish the new window immediately
+            // instead of waiting for the peer's zero-window probe.
+            let snap = *c;
+            tcp_send_segment(&snap, 0x10, snap.snd_nxt, &[]);
             return take as i64;
         }
         if c.rst {

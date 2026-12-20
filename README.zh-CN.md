@@ -26,7 +26,7 @@ RattleOS 是用 [Rattle](https://github.com/anthropics/rattle) 编写的 x86-64 
 qemu-system-x86_64 -m 512 -cpu max -kernel kernel32.elf -initrd initramfs.tar -serial stdio
 ```
 
-可以试 `help`、`ls /bin`、`hello`、`cube`、`agent`、`nethttp`。
+可以试 `help`、`ls /bin`、`hello`、`cube`、`agent`、`ping`、`curl`。
 
 `agent` 读取 `/etc/agent.cfg`。默认 provider 是 DeepSeek，默认模型是 `deepseek-flash`。在运行中的系统里加上 `apiKey=<你的密钥>`。密钥不放进镜像。
 

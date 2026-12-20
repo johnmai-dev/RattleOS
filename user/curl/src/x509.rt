@@ -1,0 +1,685 @@
+// X.509 certificate parsing and chain verification (DER), from scratch.
+// Supports RSA (PKCS#1 v1.5 + PSS, SHA-256/384) and ECDSA P-256/P-384
+// (SHA-256/384) issuers. Verification failure always rejects.
+
+use alloc::vec::Vec;
+use crate::{hex_str, str_cat, u64_str, String, StrList, ToString, ToVec};
+
+/// Certificate SAN lists are longer than the 8-entry StrList used for
+/// chain subjects. google.com presents 67 DNS names, and `google.com`
+/// itself is not among the first 8.
+#[derive(Clone)]
+pub struct SanList {
+    pub items: [String; 128],
+    pub len: usize,
+}
+impl SanList {
+    pub const fn new() -> SanList {
+        SanList {
+            items: [const { String::new() }; 128],
+            len: 0,
+        }
+    }
+    pub fn push(&mut self, s: String) {
+        if self.len < 128 {
+            self.items[self.len] = s;
+            self.len += 1;
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn as_slice(&self) -> &[String] {
+        &self.items[..self.len]
+    }
+}
+use crate::crypto::*;
+
+#[derive(Clone)]
+pub struct Tlv {
+    pub tag: u8,
+    pub constructed: bool,
+    pub header_len: usize,
+    pub len: usize,
+}
+
+impl Tlv {
+    pub fn total(&self) -> usize { self.header_len + self.len }
+    pub fn content<'a>(&self, data: &'a [u8], offset: usize) -> &'a [u8] {
+        &data[offset + self.header_len..offset + self.total()]
+    }
+}
+
+pub fn parse_tlv(data: &[u8], offset: usize) -> Option<Tlv> {
+    if offset + 2 > data.len() {
+        return None;
+    }
+    let tag_byte = data[offset];
+    let tag = tag_byte & 0x1f;
+    let constructed = tag_byte & 0x20 != 0;
+    // class bits kept in tag via separate check by caller when needed;
+    // we store full first byte in `tag` for context-specific tags
+    let first_len = data[offset + 1];
+    if first_len < 0x80 {
+        let len = first_len as usize;
+        if offset + 2 + len > data.len() {
+            return None;
+        }
+        Some(Tlv { tag: tag_byte, constructed, header_len: 2, len })
+    } else {
+        let n = (first_len & 0x7f) as usize;
+        if n == 0 || n > 4 || offset + 2 + n > data.len() {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | data[offset + 2 + i] as usize;
+        }
+        if offset + 2 + n + len > data.len() {
+            return None;
+        }
+        let _ = tag;
+        Some(Tlv { tag: tag_byte, constructed, header_len: 2 + n, len })
+    }
+}
+
+/// Iterate children of a constructed value's content.
+pub fn children(content: &[u8]) -> Vec<(usize, Tlv)> {
+    let mut out = Vec::new();
+    let mut off = 0;
+    while off < content.len() {
+        match parse_tlv(content, off) {
+            Some(t) => {
+                let total = t.total();
+                out.push((off, t));
+                off += total;
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+pub fn oid_to_string(content: &[u8]) -> String {
+    if content.is_empty() {
+        return String::new();
+    }
+    let mut parts = StrList::new(); parts.push(u64_str((content[0] / 40) as u64)); parts.push(u64_str((content[0] % 40) as u64));
+    let mut val = 0u64;
+    for i in 1..content.len() {
+        val = (val << 7) | (content[i] & 0x7f) as u64;
+        if content[i] & 0x80 == 0 {
+            parts.push(u64_str(val as u64));
+            val = 0;
+        }
+    }
+    let mut out = String::new();
+    for (i, part) in parts.as_slice().iter().enumerate() {
+        if i > 0 { out.push_str("."); }
+        out.push_str(part);
+    }
+    out
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    // Howard Hinnant's algorithm
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+pub fn parse_time(tag: u8, content: &[u8]) -> Option<i64> {
+    let s = core::str::from_utf8(content).ok()?;
+    let digits = |a: usize, b: usize| -> Option<i64> { s.get(a..b)?.parse::<i64>().ok() };
+    let (year, rest) = if tag == 0x17 {
+        // UTCTime YYMMDDHHMMSSZ
+        let yy = digits(0, 2)?;
+        (if yy >= 50 { 1900 + yy } else { 2000 + yy }, 2usize)
+    } else if tag == 0x18 {
+        (digits(0, 4)?, 4usize)
+    } else {
+        return None;
+    };
+    let month = digits(rest, rest + 2)?;
+    let day = digits(rest + 2, rest + 4)?;
+    let hour = digits(rest + 4, rest + 6)?;
+    let min = digits(rest + 6, rest + 8)?;
+    let sec = digits(rest + 8, rest + 10).unwrap_or(0);
+    Some(days_from_civil(year, month, day) * 86400 + hour * 3600 + min * 60 + sec)
+}
+
+fn decode_string(tag: u8, content: &[u8]) -> String {
+    match tag {
+        0x1e => {
+            // BMPString UTF-16BE
+            let mut s = String::new();
+            let mut i = 0;
+            while i + 1 < content.len() {
+                let cp = ((content[i] as u32) << 8) | content[i + 1] as u32;
+                if let Some(c) = char::from_u32(cp) {
+                    s.push(c);
+                }
+                i += 2;
+            }
+            s
+        }
+        _ => String::from_utf8_lossy(content).to_string(),
+    }
+}
+
+fn extract_cn(name_content: &[u8]) -> Option<String> {
+    for (off, set) in children(name_content) {
+        let set_content = set.content(name_content, off);
+        for (off2, seq) in children(set_content) {
+            let seq_content = seq.content(set_content, off2);
+            let parts = children(seq_content);
+            if parts.len() == 2 {
+                let (o_off, o_tlv) = &parts[0];
+                if o_tlv.tag == 0x06 && oid_to_string(o_tlv.content(seq_content, *o_off)) == "2.5.4.3" {
+                    let (v_off, v_tlv) = &parts[1];
+                    return Some(decode_string(v_tlv.tag, v_tlv.content(seq_content, *v_off)));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, PartialEq)]
+pub enum PubKey {
+    Rsa { n: Big, e: Big },
+    EcP256(Vec<u8>),
+    EcP384(Vec<u8>),
+    Unsupported(String),
+}
+
+#[derive(Clone)]
+pub struct Cert {
+    pub raw: Vec<u8>,
+    pub tbs: Vec<u8>,
+    pub issuer_raw: Vec<u8>,
+    pub subject_raw: Vec<u8>,
+    pub subject_cn: Option<String>,
+    pub issuer_cn: Option<String>,
+    pub san_dns: SanList,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub pubkey: PubKey,
+    pub sig_alg_oid: String,
+    pub signature: Vec<u8>,
+    pub is_ca: bool,
+}
+
+impl Cert {
+    pub const fn empty() -> Cert {
+        Cert {
+            raw: Vec::new(),
+            tbs: Vec::new(),
+            issuer_raw: Vec::new(),
+            subject_raw: Vec::new(),
+            subject_cn: None,
+            issuer_cn: None,
+            san_dns: SanList::new(),
+            not_before: 0,
+            not_after: 0,
+            pubkey: PubKey::Unsupported(String::new()),
+            sig_alg_oid: String::new(),
+            signature: Vec::new(),
+            is_ca: false,
+        }
+    }
+}
+/// Fixed-capacity cert list (Vec<Cert> cannot link without std).
+#[derive(Clone)]
+pub struct CertList {
+    pub items: [Cert; 40],
+    pub len: usize,
+}
+impl CertList {
+    pub fn new() -> CertList {
+        CertList {
+            items: [const { Cert::empty() }; 40],
+            len: 0,
+        }
+    }
+    pub fn push(&mut self, c: Cert) {
+        if self.len < 40 {
+            self.items[self.len] = c;
+            self.len += 1;
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn as_slice(&self) -> &[Cert] {
+        &self.items[..self.len]
+    }
+}
+/// Fixed-capacity DER list for PEM parsing.
+pub struct DerList {
+    pub items: [Vec<u8>; 4],
+    pub len: usize,
+}
+impl DerList {
+    pub fn new() -> DerList {
+        DerList { items: [Vec::new(), Vec::new(), Vec::new(), Vec::new()], len: 0 }
+    }
+    pub fn push(&mut self, d: Vec<u8>) {
+        if self.len < 4 {
+            self.items[self.len] = d;
+            self.len += 1;
+        }
+    }
+    pub fn as_slice(&self) -> &[Vec<u8>] {
+        &self.items[..self.len]
+    }
+}
+
+pub fn parse_cert(raw: &[u8]) -> Result<Cert, String> {
+    let outer = parse_tlv(raw, 0).ok_or("bad cert DER")?;
+    if outer.tag != 0x30 {
+        return Err("cert not a SEQUENCE".to_string());
+    }
+    let body = outer.content(raw, 0);
+    let parts = children(body);
+    if parts.len() != 3 {
+        return Err("cert must have 3 parts".to_string());
+    }
+    let (tbs_off, tbs_tlv) = &parts[0];
+    let tbs_raw = &body[*tbs_off..*tbs_off + tbs_tlv.total()];
+    let (alg_off, alg_tlv) = &parts[1];
+    let alg_content = alg_tlv.content(body, *alg_off);
+    let alg_parts = children(alg_content);
+    if alg_parts.is_empty() {
+        return Err("bad sig alg".to_string());
+    }
+    let sig_alg_oid = oid_to_string(alg_parts[0].1.content(alg_content, alg_parts[0].0));
+    let (sig_off, sig_tlv) = &parts[2];
+    let sig_content = sig_tlv.content(body, *sig_off);
+    if sig_content.is_empty() || sig_content[0] != 0 {
+        return Err("bad signature BIT STRING".to_string());
+    }
+    let signature = sig_content[1..].to_vec();
+
+    // TBSCertificate
+    let tbs = tbs_tlv.content(body, *tbs_off);
+    let fields = children(tbs);
+    let mut idx = 0;
+    if !fields.is_empty() && fields[0].1.tag == 0xa0 {
+        idx = 1; // version [0]
+    }
+    if fields.len() < idx + 6 {
+        return Err("tbs too short".to_string());
+    }
+    // serial at idx, signature alg idx+1, issuer idx+2, validity idx+3,
+    // subject idx+4, spki idx+5
+    let (iss_off, iss_tlv) = &fields[idx + 2];
+    let issuer_raw = tbs[*iss_off..*iss_off + iss_tlv.total()].to_vec();
+    let (val_off, val_tlv) = &fields[idx + 3];
+    let val_content = val_tlv.content(tbs, *val_off);
+    let val_parts = children(val_content);
+    if val_parts.len() != 2 {
+        return Err("bad validity".to_string());
+    }
+    let not_before = parse_time(val_parts[0].1.tag, val_parts[0].1.content(val_content, val_parts[0].0))
+        .ok_or("bad notBefore")?;
+    let not_after = parse_time(val_parts[1].1.tag, val_parts[1].1.content(val_content, val_parts[1].0))
+        .ok_or("bad notAfter")?;
+    let (sub_off, sub_tlv) = &fields[idx + 4];
+    let subject_raw = tbs[*sub_off..*sub_off + sub_tlv.total()].to_vec();
+    let subject_cn = extract_cn(sub_tlv.content(tbs, *sub_off));
+    let issuer_cn = extract_cn(iss_tlv.content(tbs, *iss_off));
+
+    // SPKI
+    let (spki_off, spki_tlv) = &fields[idx + 5];
+    let spki = spki_tlv.content(tbs, *spki_off);
+    let spki_parts = children(spki);
+    if spki_parts.len() != 2 {
+        return Err("bad SPKI".to_string());
+    }
+    let (a_off, a_tlv) = &spki_parts[0];
+    let a_content = a_tlv.content(spki, *a_off);
+    let a_parts = children(a_content);
+    if a_parts.is_empty() {
+        return Err("bad SPKI alg".to_string());
+    }
+    let spki_oid = oid_to_string(a_parts[0].1.content(a_content, a_parts[0].0));
+    let (k_off, k_tlv) = &spki_parts[1];
+    let k_content = k_tlv.content(spki, *k_off);
+    if k_content.is_empty() || k_content[0] != 0 {
+        return Err("bad SPKI BIT STRING".to_string());
+    }
+    let key_bytes = &k_content[1..];
+    let pubkey = if spki_oid == "1.2.840.113549.1.1.1" {
+        // RSAPublicKey SEQ { n, e }
+        let seq = parse_tlv(key_bytes, 0).ok_or("bad RSA key")?;
+        let content = seq.content(key_bytes, 0);
+        let ints = children(content);
+        if ints.len() != 2 {
+            return Err("bad RSA key parts".to_string());
+        }
+        let n = Big::from_bytes_be(ints[0].1.content(content, ints[0].0));
+        let e = Big::from_bytes_be(ints[1].1.content(content, ints[1].0));
+        PubKey::Rsa { n, e }
+    } else if spki_oid == "1.2.840.10045.2.1" {
+        // EC, parameter is curve OID
+        if a_parts.len() < 2 {
+            return Err("EC key without curve".to_string());
+        }
+        let curve_oid = oid_to_string(a_parts[1].1.content(a_content, a_parts[1].0));
+        if curve_oid == "1.2.840.10045.3.1.7" {
+            PubKey::EcP256(key_bytes.to_vec())
+        } else if curve_oid == "1.3.132.0.34" {
+            PubKey::EcP384(key_bytes.to_vec())
+        } else {
+            PubKey::Unsupported(str_cat(&["EC curve ", &curve_oid]))
+        }
+    } else {
+        PubKey::Unsupported(str_cat(&["SPKI ", &spki_oid]))
+    };
+
+    // Extensions [3] if present
+    let mut san_dns = SanList::new();
+    let mut is_ca = false;
+    for f in fields.iter().skip(idx + 6) {
+        if f.1.tag == 0xa3 {
+            let ext_wrap = f.1.content(tbs, f.0);
+            let ext_seqs = children(ext_wrap);
+            if ext_seqs.len() == 1 {
+                let exts = ext_seqs[0].1.content(ext_wrap, ext_seqs[0].0);
+                for (e_off, e_tlv) in children(exts) {
+                    let ext = e_tlv.content(exts, e_off);
+                    let e_parts = children(ext);
+                    if e_parts.len() < 2 {
+                        continue;
+                    }
+                    let oid = oid_to_string(e_parts[0].1.content(ext, e_parts[0].0));
+                    // value is last OCTET STRING
+                    let (v_off, v_tlv) = &e_parts[e_parts.len() - 1];
+                    let value = v_tlv.content(ext, *v_off);
+                    if oid == "2.5.29.17" {
+                        // SAN: SEQ of GeneralName, dNSName is [2] IA5String
+                        if let Some(seq) = parse_tlv(value, 0) {
+                            let names = seq.content(value, 0);
+                            for (n_off, n_tlv) in children(names) {
+                                if n_tlv.tag == 0x82 {
+                                    san_dns.push(String::from_utf8_lossy(n_tlv.content(names, n_off)).to_string());
+                                } else if n_tlv.tag == 0x87 {
+                                    let ip = n_tlv.content(names, n_off);
+                                    if ip.len() == 4 {
+                                        let mut s = String::new();
+                                        for (i, b) in ip.iter().enumerate() {
+                                            if i > 0 {
+                                                s.push('.');
+                                            }
+                                            s.push_str(&u64_str(*b as u64));
+                                        }
+                                        san_dns.push(s);
+                                    }
+                                }
+                            }
+                        }
+                    } else if oid == "2.5.29.19" {
+                        // BasicConstraints SEQ { BOOLEAN cA DEFAULT FALSE, ... }
+                        if let Some(seq) = parse_tlv(value, 0) {
+                            let bc = seq.content(value, 0);
+                            let bc_parts = children(bc);
+                            if !bc_parts.is_empty() && bc_parts[0].1.tag == 0x01 {
+                                let v = bc_parts[0].1.content(bc, bc_parts[0].0);
+                                is_ca = !v.is_empty() && v[0] != 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Cert {
+        raw: raw.to_vec(),
+        tbs: tbs_raw.to_vec(),
+        issuer_raw,
+        subject_raw,
+        subject_cn,
+        issuer_cn,
+        san_dns,
+        not_before,
+        not_after,
+        pubkey,
+        sig_alg_oid,
+        signature,
+        is_ca,
+    })
+}
+
+/// Verify `cert`'s signature using issuer's public key.
+pub fn verify_signature(cert: &Cert, issuer: &Cert) -> Result<(), String> {
+    verify_signature_with_key(&cert.sig_alg_oid, &cert.tbs, &cert.signature, &issuer.pubkey)
+}
+
+pub fn verify_signature_with_key(alg_oid: &str, tbs: &[u8], signature: &[u8], key: &PubKey) -> Result<(), String> {
+    match (alg_oid, key) {
+        // sha256WithRSAEncryption
+        ("1.2.840.113549.1.1.11", PubKey::Rsa { n, e }) => {
+            if rsa_pkcs1_verify(n, e, signature, tbs, HashAlg::Sha256) { Ok(()) }
+            else { Err("RSA PKCS1 SHA256 signature invalid".to_string()) }
+        }
+        // sha384WithRSAEncryption
+        ("1.2.840.113549.1.1.12", PubKey::Rsa { n, e }) => {
+            if rsa_pkcs1_verify(n, e, signature, tbs, HashAlg::Sha384) { Ok(()) }
+            else { Err("RSA PKCS1 SHA384 signature invalid".to_string()) }
+        }
+        // RSASSA-PSS (params assumed SHA-256 or SHA-384; try both)
+        ("1.2.840.113549.1.1.10", PubKey::Rsa { n, e }) => {
+            if rsa_pss_verify(n, e, signature, tbs, HashAlg::Sha256)
+                || rsa_pss_verify(n, e, signature, tbs, HashAlg::Sha384) { Ok(()) }
+            else { Err("RSA PSS signature invalid".to_string()) }
+        }
+        // ecdsa-with-SHA256
+        ("1.2.840.10045.4.3.2", PubKey::EcP256(point)) => {
+            let (r, s) = parse_ecdsa_sig(signature)?;
+            if ecdsa_verify(&curve_p256(), point, &sha256(tbs), &r, &s) { Ok(()) }
+            else { Err("ECDSA P-256 SHA256 signature invalid".to_string()) }
+        }
+        ("1.2.840.10045.4.3.2", PubKey::EcP384(point)) => {
+            let (r, s) = parse_ecdsa_sig(signature)?;
+            if ecdsa_verify(&curve_p384(), point, &sha256(tbs), &r, &s) { Ok(()) }
+            else { Err("ECDSA P-384 SHA256 signature invalid".to_string()) }
+        }
+        // ecdsa-with-SHA384
+        ("1.2.840.10045.4.3.3", PubKey::EcP384(point)) => {
+            let (r, s) = parse_ecdsa_sig(signature)?;
+            if ecdsa_verify(&curve_p384(), point, &sha384(tbs), &r, &s) { Ok(()) }
+            else { Err("ECDSA P-384 SHA384 signature invalid".to_string()) }
+        }
+        ("1.2.840.10045.4.3.3", PubKey::EcP256(point)) => {
+            let (r, s) = parse_ecdsa_sig(signature)?;
+            if ecdsa_verify(&curve_p256(), point, &sha384(tbs), &r, &s) { Ok(()) }
+            else { Err("ECDSA P-256 SHA384 signature invalid".to_string()) }
+        }
+        _ => Err(str_cat(&["unsupported signature algorithm ", alg_oid, " with issuer key"])),
+    }
+}
+
+pub fn parse_ecdsa_sig(sig: &[u8]) -> Result<(Big, Big), String> {
+    let seq = parse_tlv(sig, 0).ok_or("bad ECDSA sig")?;
+    let content = seq.content(sig, 0);
+    let parts = children(content);
+    if parts.len() != 2 {
+        return Err("bad ECDSA sig parts".to_string());
+    }
+    Ok((
+        Big::from_bytes_be(parts[0].1.content(content, parts[0].0)),
+        Big::from_bytes_be(parts[1].1.content(content, parts[1].0)),
+    ))
+}
+
+pub fn hostname_matches(pattern: &str, hostname: &str) -> bool {
+    let pattern = pattern.to_string().to_lowercase();
+    let hostname = hostname.to_string().to_lowercase();
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        // wildcard matches exactly one label
+        if let Some(idx) = hostname.find('.') {
+            return &hostname[idx + 1..] == suffix && !hostname[..idx].is_empty();
+        }
+        false
+    } else {
+        pattern == hostname
+    }
+}
+
+/// Verify chain: certs[0] is leaf, rest intermediates. roots = trust anchors.
+/// Returns chain description (subjects) on success.
+pub fn verify_chain(
+    certs: &[Cert],
+    roots: &[Cert],
+    hostname: &str,
+    now: i64,
+) -> Result<StrList, String> {
+    if certs.is_empty() {
+        return Err("no certificates presented".to_string());
+    }
+    let leaf = &certs[0];
+    // hostname check: SAN preferred, CN fallback
+    let host_ok = if !leaf.san_dns.is_empty() {
+        leaf.san_dns.as_slice().iter().any(|p| hostname_matches(p, hostname))
+    } else if let Some(cn) = &leaf.subject_cn {
+        hostname_matches(cn, hostname)
+    } else {
+        false
+    };
+    if !host_ok {
+        return Err(str_cat(&["hostname ", hostname, " not in certificate SAN/CN"]));
+    }
+
+    let mut chain_names = StrList::new();
+    let mut current = leaf.clone();
+    for depth in 0..10 {
+        if now < current.not_before || now > current.not_after {
+            return Err(str_cat(&[
+                "certificate expired/not yet valid (subject CN ",
+                match &current.subject_cn { Some(s) => s.as_str(), None => "<none>" },
+                ")",
+            ]));
+        }
+        chain_names.push(current.subject_cn.clone().unwrap_or_else(|| "<no CN>".to_string()));
+        // Trust a presented cert when it is the stored root, or a
+        // cross-signed copy of that root (same subject and public key).
+        if roots.iter().any(|r| r.raw == current.raw || (r.subject_raw == current.subject_raw && r.pubkey == current.pubkey)) {
+            return Ok(chain_names);
+        }
+        // find issuer among intermediates + roots
+        let mut issuer: Option<Cert> = None;
+        for cand in certs.iter().skip(1).chain(roots.iter()) {
+            if cand.subject_raw == current.issuer_raw {
+                issuer = Some(cand.clone());
+                break;
+            }
+        }
+        let issuer = match issuer {
+            Some(i) => i,
+            None => {
+                return Err(str_cat(&[
+                    "issuer not found for cert CN ",
+                    match &current.subject_cn { Some(s) => s.as_str(), None => "<none>" },
+                    " (chain incomplete / untrusted root)",
+                ]))
+            }
+        };
+        if depth > 0 || certs.len() > 1 {
+            // issuers must be CAs (root anchors in store are trusted as-is,
+            // but intermediates presented by server must have cA=true)
+            let issuer_is_root = roots.iter().any(|r| r.raw == issuer.raw);
+            if !issuer_is_root && !issuer.is_ca {
+                return Err("issuer certificate is not a CA (basicConstraints)".to_string());
+            }
+        }
+        if issuer.raw == current.raw {
+            return Err("self-signed certificate not in trust store".to_string());
+        }
+        verify_signature(&current, &issuer)?;
+        if roots.iter().any(|r| r.raw == issuer.raw) {
+            if now < issuer.not_before || now > issuer.not_after {
+                return Err("root certificate expired/not yet valid".to_string());
+            }
+            chain_names.push(issuer.subject_cn.clone().unwrap_or_else(|| "<root>".to_string()));
+            return Ok(chain_names);
+        }
+        current = issuer;
+    }
+    Err("chain too long".to_string())
+}
+
+/// Parse PEM bundle into DER certs.
+pub fn parse_pem_certs(text: &str) -> DerList {
+    let mut out = DerList::new();
+    let mut in_cert = false;
+    let mut b64 = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "-----BEGIN CERTIFICATE-----" {
+            in_cert = true;
+            b64.clear();
+        } else if line == "-----END CERTIFICATE-----" {
+            in_cert = false;
+            if let Some(der) = base64_decode(&b64) {
+                out.push(der);
+            }
+        } else if in_cert {
+            b64.push_str(line);
+        }
+    }
+    out
+}
+
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let chunk = &bytes[i..i + 4];
+        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        let mut v = 0u32;
+        for j in 0..4 {
+            v = (v << 6) | if chunk[j] == b'=' { 0 } else { val(chunk[j])? };
+        }
+        out.push((v >> 16) as u8);
+        if pad < 2 { out.push((v >> 8) as u8); }
+        if pad < 1 { out.push(v as u8); }
+        i += 4;
+    }
+    Some(out)
+}
+
+pub fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut i = 0;
+    while i < data.len() {
+        let take = core::cmp::min(3, data.len() - i);
+        let mut v = 0u32;
+        for j in 0..3 {
+            v = (v << 8) | if j < take { data[i + j] as u32 } else { 0 };
+        }
+        out.push(TABLE[(v >> 18) as usize & 63] as char);
+        out.push(TABLE[(v >> 12) as usize & 63] as char);
+        out.push(if take > 1 { TABLE[(v >> 6) as usize & 63] as char } else { '=' });
+        out.push(if take > 2 { TABLE[v as usize & 63] as char } else { '=' });
+        i += 3;
+    }
+    out
+}

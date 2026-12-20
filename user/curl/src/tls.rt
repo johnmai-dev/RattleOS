@@ -1,0 +1,608 @@
+// TLS 1.3 client (RFC 8446), minimal suite:
+//   TLS_CHACHA20_POLY1305_SHA256 + X25519 + HKDF-SHA256.
+// CertificateVerify: ECDSA P-256/SHA-256, ECDSA P-384/SHA-384,
+// RSA-PSS SHA-256/SHA-384. No session resumption, no 0-RTT,
+// no HelloRetryRequest (only X25519 is offered), no client certs.
+//
+// Transport is abstracted behind a trait so the same code runs on
+// Linux sockets today and on RattleOS net syscalls later. Randomness
+// and time are supplied by the caller (config), keeping this module
+// free of platform calls.
+
+use alloc::vec::Vec;
+use crate::{hex_str, str_cat, u64_str, String, StrList, ToString, ToVec};
+use crate::crypto::*;
+use crate::x509;
+
+pub trait Transport {
+    fn send_all(&mut self, data: &[u8]) -> Result<(), String>;
+    /// Read exactly buf.len() bytes; Err on EOF/error.
+    fn recv_exact(&mut self, buf: &mut [u8]) -> Result<(), String>;
+}
+
+pub struct TlsConfig {
+    pub hostname: String,
+    pub roots: x509::CertList,
+    pub now_unix: i64,
+    pub client_random: [u8; 32],
+    pub session_id: [u8; 32],
+    pub ephemeral_private: [u8; 32],
+}
+
+struct Keys {
+    key: [u8; 32],
+    iv: [u8; 12],
+    seq: u64,
+}
+
+impl Keys {
+    fn from_secret(secret: &[u8]) -> Keys {
+        let key = hkdf_expand_label(secret, "key", &[], 32);
+        let iv = hkdf_expand_label(secret, "iv", &[], 12);
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&key);
+        let mut v = [0u8; 12];
+        v.copy_from_slice(&iv);
+        Keys { key: k, iv: v, seq: 0 }
+    }
+    fn nonce(&self) -> [u8; 12] {
+        let mut nonce = self.iv;
+        let seq_bytes = self.seq.to_be_bytes();
+        for i in 0..8 {
+            nonce[4 + i] ^= seq_bytes[i];
+        }
+        nonce
+    }
+}
+
+pub struct TlsClient<T: Transport> {
+    transport: T,
+    transcript: Sha256,
+    hs_buf: Vec<u8>,
+    read_keys: Option<Keys>,
+    write_keys: Option<Keys>,
+    client_app_secret: Vec<u8>,
+    server_app_secret: Vec<u8>,
+    pub alpn: Option<String>,
+    pub chain_subjects: StrList,
+    pub peer_closed: bool,
+}
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+fn push_u24(out: &mut Vec<u8>, v: usize) {
+    out.push((v >> 16) as u8);
+    out.push((v >> 8) as u8);
+    out.push(v as u8);
+}
+fn read_u16(data: &[u8], off: usize) -> Result<u16, String> {
+    if off + 2 > data.len() {
+        return Err("truncated u16".to_string());
+    }
+    Ok(u16::from_be_bytes([data[off], data[off + 1]]))
+}
+fn read_u24(data: &[u8], off: usize) -> Result<usize, String> {
+    if off + 3 > data.len() {
+        return Err("truncated u24".to_string());
+    }
+    Ok(((data[off] as usize) << 16) | ((data[off + 1] as usize) << 8) | data[off + 2] as usize)
+}
+
+fn alert_name(desc: u8) -> String {
+    match desc {
+        0 => "close_notify".to_string(),
+        10 => "unexpected_message".to_string(),
+        20 => "bad_record_mac".to_string(),
+        40 => "handshake_failure".to_string(),
+        42 => "bad_certificate".to_string(),
+        43 => "unsupported_certificate".to_string(),
+        44 => "certificate_revoked".to_string(),
+        45 => "certificate_expired".to_string(),
+        46 => "certificate_unknown".to_string(),
+        47 => "illegal_parameter".to_string(),
+        48 => "unknown_ca".to_string(),
+        50 => "decode_error".to_string(),
+        51 => "decrypt_error".to_string(),
+        70 => "protocol_version".to_string(),
+        71 => "insufficient_security".to_string(),
+        80 => "internal_error".to_string(),
+        86 => "inappropriate_fallback".to_string(),
+        90 => "user_canceled".to_string(),
+        109 => "missing_extension".to_string(),
+        110 => "unsupported_extension".to_string(),
+        112 => "unrecognized_name".to_string(),
+        116 => "certificate_required".to_string(),
+        120 => "no_application_protocol".to_string(),
+        other => str_cat(&["alert ", &u64_str(other as u64)]),
+    }
+}
+
+impl<T: Transport> TlsClient<T> {
+    pub fn new(transport: T) -> TlsClient<T> {
+        TlsClient {
+            transport,
+            transcript: Sha256::new(),
+            hs_buf: Vec::new(),
+            read_keys: None,
+            write_keys: None,
+            client_app_secret: Vec::new(),
+            server_app_secret: Vec::new(),
+            alpn: None,
+            chain_subjects: StrList::new(),
+            peer_closed: false,
+        }
+    }
+
+    fn write_record(&mut self, content_type: u8, payload: &[u8]) -> Result<(), String> {
+        match &mut self.write_keys {
+            None => {
+                let mut rec = { let mut v = Vec::new(); v.push(content_type); v.push(0x03); v.push(0x03); v };
+                push_u16(&mut rec, payload.len() as u16);
+                rec.extend_from_slice(payload);
+                self.transport.send_all(&rec)
+            }
+            Some(keys) => {
+                let mut plaintext = payload.to_vec();
+                plaintext.push(content_type);
+                let ct_len = plaintext.len() + 16;
+                let mut ad = { let mut v = Vec::new(); v.push(0x17u8); v.push(0x03); v.push(0x03); v };
+                push_u16(&mut ad, ct_len as u16);
+                let nonce = keys.nonce();
+                let ct = aead_encrypt(&keys.key, &nonce, &ad, &plaintext);
+                keys.seq += 1;
+                let mut rec = ad;
+                rec.extend_from_slice(&ct);
+                self.transport.send_all(&rec)
+            }
+        }
+    }
+
+    /// Returns (inner_content_type, plaintext).
+    fn read_record(&mut self) -> Result<(u8, Vec<u8>), String> {
+        let mut header = [0u8; 5];
+        self.transport.recv_exact(&mut header)?;
+        let rec_type = header[0];
+        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        if len > 18432 {
+            return Err(str_cat(&["record too large: ", &u64_str(len as u64)]));
+        }
+        let mut payload = alloc::vec::from_elem(0u8, len);
+        self.transport.recv_exact(&mut payload)?;
+        match &mut self.read_keys {
+            None => Ok((rec_type, payload)),
+            Some(keys) => {
+                if rec_type != 0x17 {
+                    // plaintext alert / CCS in encrypted phase
+                    return Ok((rec_type, payload));
+                }
+                let nonce = keys.nonce();
+                let pt = aead_decrypt(&keys.key, &nonce, &header, &payload)
+                    .ok_or("AEAD decryption failed (bad record MAC)")?;
+                keys.seq += 1;
+                // strip zero padding, last nonzero byte is inner type
+                let mut end = pt.len();
+                while end > 0 && pt[end - 1] == 0 {
+                    end -= 1;
+                }
+                if end == 0 {
+                    return Err("empty encrypted record".to_string());
+                }
+                Ok((pt[end - 1], pt[..end - 1].to_vec()))
+            }
+        }
+    }
+
+    /// Read one handshake message; returns (msg_type, body).
+    /// Updates transcript with the raw message.
+    fn read_handshake(&mut self) -> Result<(u8, Vec<u8>), String> {
+        loop {
+            if self.hs_buf.len() >= 4 {
+                let msg_len = read_u24(&self.hs_buf, 1)?;
+                if self.hs_buf.len() >= 4 + msg_len {
+                    let raw: Vec<u8> = self.hs_buf.drain(..4 + msg_len).collect();
+                    self.transcript.update(&raw);
+                    return Ok((raw[0], raw[4..].to_vec()));
+                }
+            }
+            let (ty, payload) = self.read_record()?;
+            match ty {
+                22 => self.hs_buf.extend_from_slice(&payload),
+                20 => {} // change_cipher_spec, ignore
+                21 => {
+                    if payload.len() >= 2 {
+                        return Err(str_cat(&["server alert: ", &alert_name(payload[1])]));
+                    }
+                    return Err("server alert (malformed)".to_string());
+                }
+                other => return Err(str_cat(&["unexpected record type ", &u64_str(other as u64), " during handshake"])),
+            }
+        }
+    }
+
+    fn send_handshake(&mut self, msg_type: u8, body: &[u8]) -> Result<(), String> {
+        let mut msg = { let mut v = Vec::new(); v.push(msg_type); v };
+        push_u24(&mut msg, body.len());
+        msg.extend_from_slice(body);
+        self.transcript.update(&msg);
+        self.write_record(22, &msg)
+    }
+
+    pub fn handshake(&mut self, config: &TlsConfig) -> Result<(), String> {
+        // ---- ClientHello ----
+        let base_point: [u8; 32] = {
+            let mut b = [0u8; 32];
+            b[0] = 9;
+            b
+        };
+        let pubkey = x25519(&config.ephemeral_private, &base_point);
+        if pubkey == [0u8; 32] {
+            return Err("bad ephemeral key".to_string());
+        }
+        let mut ch = Vec::new();
+        push_u16(&mut ch, 0x0303);
+        ch.extend_from_slice(&config.client_random);
+        ch.push(32);
+        ch.extend_from_slice(&config.session_id);
+        push_u16(&mut ch, 2);
+        push_u16(&mut ch, 0x1303); // TLS_CHACHA20_POLY1305_SHA256 only
+        ch.push(1);
+        ch.push(0); // null compression
+        let mut exts = Vec::new();
+        // server_name
+        if !config.hostname.is_empty() {
+            let mut ext = Vec::new();
+            let name = config.hostname.as_bytes();
+            push_u16(&mut ext, (name.len() + 3) as u16);
+            ext.push(0);
+            push_u16(&mut ext, name.len() as u16);
+            ext.extend_from_slice(name);
+            push_u16(&mut exts, 0x0000);
+            push_u16(&mut exts, ext.len() as u16);
+            exts.extend_from_slice(&ext);
+        }
+        // supported_groups: x25519
+        push_u16(&mut exts, 0x000a);
+        push_u16(&mut exts, 4);
+        push_u16(&mut exts, 2);
+        push_u16(&mut exts, 0x001d);
+        // signature_algorithms
+        let sig_algs: [u16; 4] = [0x0403, 0x0503, 0x0804, 0x0805];
+        push_u16(&mut exts, 0x000d);
+        push_u16(&mut exts, (2 + sig_algs.len() * 2) as u16);
+        push_u16(&mut exts, (sig_algs.len() * 2) as u16);
+        for a in sig_algs {
+            push_u16(&mut exts, a);
+        }
+        // ALPN http/1.1
+        push_u16(&mut exts, 0x0010);
+        push_u16(&mut exts, 11);
+        push_u16(&mut exts, 9);
+        exts.push(8);
+        exts.extend_from_slice(b"http/1.1");
+        // supported_versions: TLS 1.3
+        push_u16(&mut exts, 0x002b);
+        push_u16(&mut exts, 3);
+        exts.push(2);
+        push_u16(&mut exts, 0x0304);
+        // key_share
+        push_u16(&mut exts, 0x0033);
+        push_u16(&mut exts, 2 + 2 + 2 + 32);
+        push_u16(&mut exts, 2 + 2 + 32);
+        push_u16(&mut exts, 0x001d);
+        push_u16(&mut exts, 32);
+        exts.extend_from_slice(&pubkey);
+
+        push_u16(&mut ch, exts.len() as u16);
+        ch.extend_from_slice(&exts);
+        self.send_handshake(1, &ch)?;
+
+        // ---- ServerHello ----
+        let (msg_type, sh) = self.read_handshake()?;
+        if msg_type != 2 {
+            return Err(str_cat(&["expected ServerHello, got handshake type ", &u64_str(msg_type as u64)]));
+        }
+        if sh.len() < 2 + 32 + 1 {
+            return Err("ServerHello too short".to_string());
+        }
+        let server_random = &sh[2..34];
+        const HRR_MAGIC: [u8; 32] = [
+            0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65,
+            0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2,
+            0xc8, 0xa8, 0x33, 0x9c,
+        ];
+        if server_random == HRR_MAGIC {
+            return Err("HelloRetryRequest not supported".to_string());
+        }
+        let mut off = 34;
+        let sid_len = sh[off] as usize;
+        off += 1 + sid_len;
+        let cipher = read_u16(&sh, off)?;
+        off += 2;
+        if cipher != 0x1303 {
+            return Err(str_cat(&["server chose unsupported cipher 0x", &hex_str(cipher as u64, 4)]));
+        }
+        off += 1; // compression
+        let ext_len = read_u16(&sh, off)? as usize;
+        off += 2;
+        let ext_end = off + ext_len;
+        if ext_end > sh.len() {
+            return Err("ServerHello extensions truncated".to_string());
+        }
+        let mut server_pubkey: Option<[u8; 32]> = None;
+        let mut version_ok = false;
+        while off + 4 <= ext_end {
+            let ext_type = read_u16(&sh, off)?;
+            let ext_data_len = read_u16(&sh, off + 2)? as usize;
+            let data_start = off + 4;
+            if data_start + ext_data_len > ext_end {
+                return Err("ServerHello extension truncated".to_string());
+            }
+            let data = &sh[data_start..data_start + ext_data_len];
+            match ext_type {
+                0x002b => {
+                    if data.len() == 2 && read_u16(data, 0)? == 0x0304 {
+                        version_ok = true;
+                    }
+                }
+                0x0033 => {
+                    if data.len() >= 4 {
+                        let group = read_u16(data, 0)?;
+                        let klen = read_u16(data, 2)? as usize;
+                        if group == 0x001d && klen == 32 && data.len() >= 36 {
+                            let mut pk = [0u8; 32];
+                            pk.copy_from_slice(&data[4..36]);
+                            server_pubkey = Some(pk);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            off = data_start + ext_data_len;
+        }
+        if !version_ok {
+            return Err("server did not negotiate TLS 1.3".to_string());
+        }
+        let server_pubkey = server_pubkey.ok_or("no X25519 key_share in ServerHello")?;
+        let shared = x25519(&config.ephemeral_private, &server_pubkey);
+        if shared == [0u8; 32] {
+            return Err("X25519 shared secret is zero (bad server key)".to_string());
+        }
+
+        // ---- key schedule: handshake secrets ----
+        let empty_hash = sha256(b"");
+        let early_secret = hkdf_extract(&[], &[0u8; 32]);
+        let derived = derive_secret(&early_secret, "derived", &empty_hash);
+        let handshake_secret = hkdf_extract(&derived, &shared);
+        let transcript_hash = self.transcript.clone().finalize();
+        let client_hs_secret = derive_secret(&handshake_secret, "c hs traffic", &transcript_hash);
+        let server_hs_secret = derive_secret(&handshake_secret, "s hs traffic", &transcript_hash);
+        self.read_keys = Some(Keys::from_secret(&server_hs_secret));
+        self.write_keys = Some(Keys::from_secret(&client_hs_secret));
+
+        // ---- EncryptedExtensions ----
+        let (msg_type, ee) = self.read_handshake()?;
+        if msg_type != 8 {
+            return Err(str_cat(&["expected EncryptedExtensions, got ", &u64_str(msg_type as u64)]));
+        }
+        if ee.len() >= 2 {
+            let ee_ext_len = read_u16(&ee, 0)? as usize;
+            let mut eoff = 2;
+            let eend = core::cmp::min(2 + ee_ext_len, ee.len());
+            while eoff + 4 <= eend {
+                let ext_type = read_u16(&ee, eoff)?;
+                let ext_data_len = read_u16(&ee, eoff + 2)? as usize;
+                let data_start = eoff + 4;
+                if data_start + ext_data_len > eend {
+                    break;
+                }
+                if ext_type == 0x0010 {
+                    // ALPN: list len u16, then len-prefixed protocol
+                    let data = &ee[data_start..data_start + ext_data_len];
+                    if data.len() >= 3 {
+                        let plen = data[2] as usize;
+                        if 3 + plen <= data.len() {
+                            self.alpn = Some(String::from_utf8_lossy(&data[3..3 + plen]).to_string());
+                        }
+                    }
+                }
+                eoff = data_start + ext_data_len;
+            }
+        }
+
+        // ---- Certificate ----
+        let (msg_type, cert_msg) = self.read_handshake()?;
+        if msg_type != 11 {
+            return Err(str_cat(&["expected Certificate, got ", &u64_str(msg_type as u64), " (client cert auth not supported)"]));
+        }
+        let transcript_through_cert = self.transcript.clone().finalize();
+        if cert_msg.is_empty() {
+            return Err("empty Certificate message".to_string());
+        }
+        let ctx_len = cert_msg[0] as usize;
+        let mut coff = 1 + ctx_len;
+        let list_len = read_u24(&cert_msg, coff)?;
+        coff += 3;
+        let list_end = coff + list_len;
+        if list_end > cert_msg.len() {
+            return Err("Certificate list truncated".to_string());
+        }
+        let mut certs = x509::CertList::new();
+        while coff + 3 <= list_end {
+            let cert_len = read_u24(&cert_msg, coff)?;
+            coff += 3;
+            if coff + cert_len > list_end {
+                return Err("certificate entry truncated".to_string());
+            }
+            let cert = x509::parse_cert(&cert_msg[coff..coff + cert_len])?;
+            certs.push(cert);
+            coff += cert_len;
+            let ext_len = read_u16(&cert_msg, coff)? as usize;
+            coff += 2 + ext_len;
+        }
+        if certs.is_empty() {
+            return Err("server sent no certificates".to_string());
+        }
+        self.chain_subjects = x509::verify_chain(certs.as_slice(), config.roots.as_slice(), &config.hostname, config.now_unix)?;
+
+        // ---- CertificateVerify ----
+        let (msg_type, cv) = self.read_handshake()?;
+        if msg_type != 15 {
+            return Err(str_cat(&["expected CertificateVerify, got ", &u64_str(msg_type as u64)]));
+        }
+        if cv.len() < 4 {
+            return Err("CertificateVerify too short".to_string());
+        }
+        let cv_alg = read_u16(&cv, 0)?;
+        let cv_sig_len = read_u16(&cv, 2)? as usize;
+        if 4 + cv_sig_len > cv.len() {
+            return Err("CertificateVerify signature truncated".to_string());
+        }
+        let cv_sig = &cv[4..4 + cv_sig_len];
+        let mut signed = alloc::vec::from_elem(0x20u8, 64);
+        signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+        signed.push(0);
+        signed.extend_from_slice(&transcript_through_cert);
+        verify_cert_verify(cv_alg, cv_sig, &signed, &certs.items[0].pubkey)?;
+
+        // transcript hash before server Finished, for verify_data
+        let transcript_before_finished = self.transcript.clone().finalize();
+
+        // ---- Finished (server) ----
+        let (msg_type, finished) = self.read_handshake()?;
+        if msg_type != 20 {
+            return Err(str_cat(&["expected Finished, got ", &u64_str(msg_type as u64)]));
+        }
+        let finished_key = hkdf_expand_label(&server_hs_secret, "finished", &[], 32);
+        let expected = hmac_sha256(&finished_key, &transcript_before_finished);
+        if finished.len() != 32 || finished.as_slice() != expected.as_slice() {
+            return Err("server Finished verify_data mismatch".to_string());
+        }
+
+        // ---- application secrets ----
+        let derived2 = derive_secret(&handshake_secret, "derived", &empty_hash);
+        let master_secret = hkdf_extract(&derived2, &[0u8; 32]);
+        let transcript_through_sf = self.transcript.clone().finalize();
+        self.client_app_secret = derive_secret(&master_secret, "c ap traffic", &transcript_through_sf);
+        self.server_app_secret = derive_secret(&master_secret, "s ap traffic", &transcript_through_sf);
+
+        // ---- Finished (client), still under handshake keys ----
+        let client_finished_key = hkdf_expand_label(&client_hs_secret, "finished", &[], 32);
+        let verify_data = hmac_sha256(&client_finished_key, &transcript_through_sf);
+        self.send_handshake(20, &verify_data)?;
+
+        self.read_keys = Some(Keys::from_secret(&self.server_app_secret.clone()));
+        self.write_keys = Some(Keys::from_secret(&self.client_app_secret.clone()));
+        Ok(())
+    }
+
+    pub fn send_app(&mut self, data: &[u8]) -> Result<(), String> {
+        // chunk to max plaintext record size
+        let mut offset = 0;
+        while offset < data.len() {
+            let take = core::cmp::min(16384, data.len() - offset);
+            self.write_record(23, &data[offset..offset + take])?;
+            offset += take;
+        }
+        Ok(())
+    }
+
+    /// Receive application data. Ok(None) on close_notify.
+    /// Handles NewSessionTicket and KeyUpdate transparently.
+    pub fn recv_app(&mut self) -> Result<Option<Vec<u8>>, String> {
+        loop {
+            if !self.hs_buf.is_empty() {
+                // post-handshake messages may be buffered with handshake data
+                let msg_len = if self.hs_buf.len() >= 4 { read_u24(&self.hs_buf, 1)? } else { usize::MAX };
+                if self.hs_buf.len() >= 4 + msg_len {
+                    let raw: Vec<u8> = self.hs_buf.drain(..4 + msg_len).collect();
+                    self.handle_post_handshake(raw[0], &raw[4..])?;
+                    continue;
+                }
+            }
+            let (ty, payload) = self.read_record()?;
+            match ty {
+                23 => return Ok(Some(payload)),
+                22 => {
+                    self.hs_buf.extend_from_slice(&payload);
+                }
+                20 => {}
+                21 => {
+                    if payload.len() >= 2 && payload[1] == 0 {
+                        self.peer_closed = true;
+                        return Ok(None);
+                    }
+                    if payload.len() >= 2 {
+                        return Err(str_cat(&["server alert: ", &alert_name(payload[1])]));
+                    }
+                    return Err("server alert (malformed)".to_string());
+                }
+                other => return Err(str_cat(&["unexpected record type ", &u64_str(other as u64)])),
+            }
+        }
+    }
+
+    fn handle_post_handshake(&mut self, msg_type: u8, body: &[u8]) -> Result<(), String> {
+        match msg_type {
+            4 => Ok(()), // NewSessionTicket: ignore (no resumption)
+            24 => {
+                // KeyUpdate
+                let update_requested = !body.is_empty() && body[0] == 1;
+                if update_requested {
+                    // reply with our own KeyUpdate under current write keys
+                    self.send_handshake(24, &[0])?;
+                    self.client_app_secret =
+                        hkdf_expand_label(&self.client_app_secret.clone(), "traffic upd", &[], 32);
+                    self.write_keys = Some(Keys::from_secret(&self.client_app_secret.clone()));
+                }
+                self.server_app_secret =
+                    hkdf_expand_label(&self.server_app_secret.clone(), "traffic upd", &[], 32);
+                self.read_keys = Some(Keys::from_secret(&self.server_app_secret.clone()));
+                Ok(())
+            }
+            other => Err(str_cat(&["unexpected post-handshake message ", &u64_str(other as u64)])),
+        }
+    }
+
+    pub fn close(&mut self) -> Result<(), String> {
+        // close_notify alert, encrypted
+        let _ = self.write_record(21, &[1, 0]);
+        Ok(())
+    }
+}
+
+fn verify_cert_verify(alg: u16, sig: &[u8], signed: &[u8], key: &x509::PubKey) -> Result<(), String> {
+    match (alg, key) {
+        (0x0403, x509::PubKey::EcP256(point)) => {
+            let (r, s) = x509::parse_ecdsa_sig(sig)?;
+            if ecdsa_verify(&curve_p256(), point, &sha256(signed), &r, &s) {
+                Ok(())
+            } else {
+                Err("CertificateVerify ECDSA P-256 signature invalid".to_string())
+            }
+        }
+        (0x0503, x509::PubKey::EcP384(point)) => {
+            let (r, s) = x509::parse_ecdsa_sig(sig)?;
+            if ecdsa_verify(&curve_p384(), point, &sha384(signed), &r, &s) {
+                Ok(())
+            } else {
+                Err("CertificateVerify ECDSA P-384 signature invalid".to_string())
+            }
+        }
+        (0x0804, x509::PubKey::Rsa { n, e }) => {
+            if rsa_pss_verify(n, e, sig, signed, HashAlg::Sha256) {
+                Ok(())
+            } else {
+                Err("CertificateVerify RSA-PSS SHA256 signature invalid".to_string())
+            }
+        }
+        (0x0805, x509::PubKey::Rsa { n, e }) => {
+            if rsa_pss_verify(n, e, sig, signed, HashAlg::Sha384) {
+                Ok(())
+            } else {
+                Err("CertificateVerify RSA-PSS SHA384 signature invalid".to_string())
+            }
+        }
+        _ => Err(str_cat(&["unsupported CertificateVerify algorithm 0x", &hex_str(alg as u64, 4), " for leaf key"])),
+    }
+}

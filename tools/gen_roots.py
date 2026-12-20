@@ -30,6 +30,8 @@ ROOTS = [
     "Microsoft_ECC_Root_Certificate_Authority_2017",
     "SSL.com_Root_Certification_Authority_RSA",
     "SSL.com_Root_Certification_Authority_ECC",
+    "SSL.com_TLS_ECC_Root_CA_2022",
+    "SSL.com_TLS_RSA_Root_CA_2022",
     "Starfield_Root_Certificate_Authority_-_G2",
     "Buypass_Class_3_Root_CA",
     "Certum_Trusted_Root_CA",

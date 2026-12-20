@@ -139,7 +139,7 @@ try:
     time.sleep(1)
     mon.close()
     print(f"ok: screendump {SHOT} exists={os.path.exists(SHOT)}")
-    command("exit", b"exited code=0")
+    command("exit", b"rattleos:~$")
     command("cd /", b"~$ ")
     command("shutdown", b"shutting down", 15)
     rc = proc.wait(timeout=15)
