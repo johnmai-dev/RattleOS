@@ -18,6 +18,9 @@ tests/*.ppm
 # downloaded Homebrew bottles used to pack the Mac app
 macos/.qemu-bottles/
 
+# rcodesign used to ad-hoc sign the bundled Mac QEMU runtime
+macos/.rcodesign/
+
 # local handoff records (not part of the public repo)
 HANDOFF.md
 PROGRESS.md

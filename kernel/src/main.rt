@@ -44,6 +44,7 @@ fn main() {
     irq::pic_init();
     irq::pit_init();
     irq::keyboard_init();
+    irq::mouse_init();
     console::init();
     net::init();
     prim::sti();

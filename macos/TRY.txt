@@ -2,7 +2,7 @@ TryRattleOS
 
 1. Unzip TryRattleOS-mac.zip.
 2. In Terminal, enter the unzipped folder and clear the download quarantine:
-   xattr -c ./TryRattleOS.app
+   xattr -cr ./TryRattleOS.app
 3. Open TryRattleOS.app.
 4. A QEMU window opens and boots RattleOS.
 

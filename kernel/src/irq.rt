@@ -3,7 +3,7 @@
 #![dialect(Rust)]
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::prim;
 use crate::sched::Frame;
@@ -51,9 +51,9 @@ pub fn pic_init() {
     prim::io_wait();
     prim::outb(0xa1, 0x01);
     prim::io_wait();
-    // unmask timer(0), keyboard(1), cascade(2), COM1(4)
+    // unmask timer(0), keyboard(1), cascade(2), COM1(4), mouse(12)
     prim::outb(0x21, 0b1110_1000);
-    prim::outb(0xa1, 0xff);
+    prim::outb(0xa1, 0b1110_1111);
 }
 
 pub fn pic_eoi(irq: u8) {
@@ -106,7 +106,20 @@ const KEYMAP_SHIFT: [u8; 128] = [
     0, 0, 0, 0,
 ];
 
+fn status_read() -> u8 {
+    prim::inb(0x64)
+}
+
 pub fn keyboard_irq() {
+    let status = status_read();
+    if status & 1 == 0 {
+        return;
+    }
+    // Mouse bytes share port 0x60. Bit 5 means the byte came from the aux device.
+    if status & 0x20 != 0 {
+        mouse_byte(prim::inb(0x60));
+        return;
+    }
     let code = prim::inb(0x60);
     if code == 0xe0 {
         EXTENDED.store(true, Ordering::SeqCst);
@@ -136,7 +149,19 @@ pub fn keyboard_irq() {
         return;
     }
     if extended {
-        // arrows / home / end / delete / pgup / pgdn as ESC sequences
+        // Page Up / Page Down scroll the console history.
+        if scan == 0x49 {
+            crate::console::scroll_lines(36);
+            return;
+        }
+        if scan == 0x51 {
+            crate::console::scroll_lines(-36);
+            return;
+        }
+        if crate::console::scrolled_back() {
+            crate::console::scroll_to_live();
+        }
+        // arrows / home / end / delete as ESC sequences
         let seq: &[u8] = match scan {
             0x48 => b"\x1b[A",
             0x50 => b"\x1b[B",
@@ -145,8 +170,6 @@ pub fn keyboard_irq() {
             0x47 => b"\x1b[H",
             0x4f => b"\x1b[F",
             0x53 => b"\x1b[3~",
-            0x49 => b"\x1b[5~",
-            0x51 => b"\x1b[6~",
             _ => b"",
         };
         for &ch in seq {
@@ -159,6 +182,9 @@ pub fn keyboard_irq() {
     if ch == 0 {
         return;
     }
+    if crate::console::scrolled_back() {
+        crate::console::scroll_to_live();
+    }
     if CAPS.load(Ordering::SeqCst) && ch.is_ascii_alphabetic() {
         ch = if ch.is_ascii_lowercase() {
             ch.to_ascii_uppercase()
@@ -170,6 +196,122 @@ pub fn keyboard_irq() {
         ch = ch.to_ascii_lowercase() - b'a' + 1;
     }
     crate::console::input_push(ch);
+}
+
+// ---------------- PS/2 mouse ----------------
+static MOUSE_CYCLE: AtomicUsize = AtomicUsize::new(0);
+static MOUSE_B0: AtomicUsize = AtomicUsize::new(0);
+static MOUSE_B1: AtomicUsize = AtomicUsize::new(0);
+static MOUSE_B2: AtomicUsize = AtomicUsize::new(0);
+static MOUSE_WHEEL: AtomicBool = AtomicBool::new(false);
+
+fn ps2_wait_write() {
+    for _ in 0..100000u32 {
+        if prim::inb(0x64) & 2 == 0 {
+            return;
+        }
+    }
+}
+
+fn ps2_wait_read() -> bool {
+    for _ in 0..100000u32 {
+        if prim::inb(0x64) & 1 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn mouse_write(cmd: u8) -> bool {
+    ps2_wait_write();
+    prim::outb(0x64, 0xd4);
+    ps2_wait_write();
+    prim::outb(0x60, cmd);
+    if !ps2_wait_read() {
+        return false;
+    }
+    prim::inb(0x60) == 0xfa
+}
+
+fn mouse_read() -> Option<u8> {
+    if ps2_wait_read() {
+        Some(prim::inb(0x60))
+    } else {
+        None
+    }
+}
+
+fn mouse_set_rate(rate: u8) {
+    if mouse_write(0xf3) {
+        let _ = mouse_write(rate);
+    }
+}
+
+pub fn mouse_init() {
+    // Enable the auxiliary device and its IRQ, then turn on streaming.
+    ps2_wait_write();
+    prim::outb(0x64, 0xa8);
+    ps2_wait_write();
+    prim::outb(0x64, 0x20);
+    let mut cmd = if ps2_wait_read() { prim::inb(0x60) } else { 0x47 };
+    cmd |= 0x02; // enable IRQ12
+    cmd &= !0x20; // enable mouse clock
+    ps2_wait_write();
+    prim::outb(0x64, 0x60);
+    ps2_wait_write();
+    prim::outb(0x60, cmd);
+
+    let _ = mouse_write(0xf6); // defaults
+    // IntelliMouse knock: sample rates 200, 100, 80, then identify.
+    mouse_set_rate(200);
+    mouse_set_rate(100);
+    mouse_set_rate(80);
+    if mouse_write(0xf2) {
+        if let Some(id) = mouse_read() {
+            MOUSE_WHEEL.store(id == 3 || id == 4, Ordering::SeqCst);
+        }
+    }
+    let _ = mouse_write(0xf4); // enable streaming
+    MOUSE_CYCLE.store(0, Ordering::SeqCst);
+}
+
+pub fn mouse_irq() {
+    let status = status_read();
+    if status & 1 == 0 {
+        return;
+    }
+    let byte = prim::inb(0x60);
+    if status & 0x20 != 0 {
+        mouse_byte(byte);
+    }
+}
+
+fn mouse_byte(byte: u8) {
+    let cycle = MOUSE_CYCLE.load(Ordering::SeqCst);
+    let need = if MOUSE_WHEEL.load(Ordering::SeqCst) { 4 } else { 3 };
+    if cycle == 0 && byte & 0x08 == 0 {
+        return; // out of sync
+    }
+    match cycle {
+        0 => MOUSE_B0.store(byte as usize, Ordering::SeqCst),
+        1 => MOUSE_B1.store(byte as usize, Ordering::SeqCst),
+        2 => MOUSE_B2.store(byte as usize, Ordering::SeqCst),
+        _ => {}
+    }
+    if cycle + 1 < need {
+        MOUSE_CYCLE.store(cycle + 1, Ordering::SeqCst);
+        return;
+    }
+    MOUSE_CYCLE.store(0, Ordering::SeqCst);
+    if need == 4 {
+        // QEMU reports wheel-up as 0xff and wheel-down as 0x01.
+        // One line per event keeps a Mac trackpad from jumping a whole screen.
+        if byte >= 0x80 {
+            crate::console::scroll_lines(1);
+        } else if byte != 0 {
+            crate::console::scroll_lines(-1);
+        }
+    }
 }
 
 // ---------------- RTC ----------------

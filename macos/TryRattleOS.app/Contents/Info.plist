@@ -8,6 +8,8 @@
   <string>TryRattleOS</string>
   <key>CFBundleExecutable</key>
   <string>TryRattleOS</string>
+  <key>CFBundleIconFile</key>
+  <string>TryRattleOS</string>
   <key>CFBundleIdentifier</key>
   <string>dev.johnmai.TryRattleOS</string>
   <key>CFBundleInfoDictionaryVersion</key>

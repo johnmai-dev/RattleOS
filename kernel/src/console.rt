@@ -17,6 +17,7 @@ const FB_H: usize = 1536;
 const COLS: usize = 100; // (2048 - 2*16 margin) / 20
 const ROWS: usize = 37; // (1536 - 2*16 margin) / 40
 const MARGIN: usize = 16;
+const SB_LINES: usize = 256; // lines kept after they scroll off the top
 
 struct Console {
     col: usize,
@@ -33,6 +34,13 @@ struct Console {
     grid_fg: [[u32; COLS]; ROWS],
     grid_bg: [[u32; COLS]; ROWS],
     grid_attr: [[u8; COLS]; ROWS],
+    sb_ch: [[u8; COLS]; SB_LINES],
+    sb_fg: [[u32; COLS]; SB_LINES],
+    sb_bg: [[u32; COLS]; SB_LINES],
+    sb_attr: [[u8; COLS]; SB_LINES],
+    sb_len: usize,
+    sb_next: usize,
+    view: usize, // lines scrolled back from the live bottom; 0 = live
     cursor_col: usize,
     cursor_row: usize,
     cursor_drawn: bool,
@@ -61,6 +69,13 @@ static CONSOLE: ConsoleCell = ConsoleCell(UnsafeCell::new(Console {
     grid_fg: [[0xf0eee6; COLS]; ROWS],
     grid_bg: [[0x141413; COLS]; ROWS],
     grid_attr: [[0; COLS]; ROWS],
+    sb_ch: [[b' '; COLS]; SB_LINES],
+    sb_fg: [[0xf0eee6; COLS]; SB_LINES],
+    sb_bg: [[0x141413; COLS]; SB_LINES],
+    sb_attr: [[0; COLS]; SB_LINES],
+    sb_len: 0,
+    sb_next: 0,
+    view: 0,
     cursor_col: 0,
     cursor_row: 0,
     cursor_drawn: false,
@@ -266,12 +281,25 @@ fn vga_index(rgb: u32) -> u8 {
 }
 
 fn draw_cell(c: &Console, col: usize, row: usize) {
+    if c.view > 0 {
+        return;
+    }
+    draw_vals(
+        c,
+        col,
+        row,
+        c.grid_ch[row][col],
+        c.grid_fg[row][col],
+        c.grid_bg[row][col],
+        c.grid_attr[row][col],
+    );
+}
+
+fn draw_vals(c: &Console, col: usize, row: usize, ch: u8, fg0: u32, bg0: u32, attr: u8) {
     if !c.fb_on || c.suspended {
         return;
     }
-    let ch = c.grid_ch[row][col];
-    let attr = c.grid_attr[row][col];
-    let (mut fg, mut bg) = (c.grid_fg[row][col], c.grid_bg[row][col]);
+    let (mut fg, mut bg) = (fg0, bg0);
     if attr & 16 != 0 {
         core::mem::swap(&mut fg, &mut bg); // reverse video
     }
@@ -350,7 +378,7 @@ fn draw_cell(c: &Console, col: usize, row: usize) {
 
 fn draw_cursor(c: &mut Console) {
     if c.fb_on {
-        if c.suspended {
+        if c.suspended || c.view > 0 {
             return;
         }
         // erase the previous underline, then draw at the new spot
@@ -666,7 +694,102 @@ fn restore_lockup_after_scroll(c: &mut Console) {
     draw_cursor(c);
 }
 
+fn sb_slot(c: &Console, logical: usize) -> usize {
+    if c.sb_len < SB_LINES {
+        logical
+    } else {
+        (c.sb_next + logical) % SB_LINES
+    }
+}
+
+fn sb_push_top(c: &mut Console) {
+    let i = c.sb_next;
+    c.sb_ch[i] = c.grid_ch[0];
+    c.sb_fg[i] = c.grid_fg[0];
+    c.sb_bg[i] = c.grid_bg[0];
+    c.sb_attr[i] = c.grid_attr[0];
+    c.sb_next = (c.sb_next + 1) % SB_LINES;
+    if c.sb_len < SB_LINES {
+        c.sb_len += 1;
+    }
+    // Keep the same historical lines on screen while the user is scrolled back.
+    if c.view > 0 && c.view < c.sb_len {
+        c.view += 1;
+    }
+}
+
+fn view_cell(c: &Console, screen_row: usize, col: usize) -> (u8, u32, u32, u8) {
+    let total = c.sb_len + ROWS;
+    let start = total.saturating_sub(ROWS + c.view);
+    let line = start + screen_row;
+    if line < c.sb_len {
+        let i = sb_slot(c, line);
+        (c.sb_ch[i][col], c.sb_fg[i][col], c.sb_bg[i][col], c.sb_attr[i][col])
+    } else {
+        let row = (line - c.sb_len).min(ROWS - 1);
+        (c.grid_ch[row][col], c.grid_fg[row][col], c.grid_bg[row][col], c.grid_attr[row][col])
+    }
+}
+
+fn redraw_view(c: &mut Console) {
+    if !c.fb_on || c.suspended {
+        return;
+    }
+    c.cursor_drawn = false;
+    fb_fill(c, DEFAULT_BG);
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            let (ch, fg, bg, attr) = view_cell(c, row, col);
+            if ch != b' ' || bg != DEFAULT_BG {
+                draw_vals(c, col, row, ch, fg, bg, attr);
+            }
+        }
+    }
+    // The boot lockup lives in the blank rows above the banner. Put it
+    // back when those rows scroll into view, otherwise the top looks empty.
+    let saved = c.mascot_y;
+    let y = c.mascot_y + (c.view as i32) * (font::CELL_H as i32);
+    if y > -lockup::H && y < FB_H as i32 {
+        c.mascot_y = y;
+        draw_mascot(c);
+        c.mascot_y = saved;
+    }
+}
+
+/// Positive delta scrolls back into older lines. Negative returns toward live.
+pub fn scroll_lines(delta: i32) {
+    let flags = prim::irq_save();
+    let c = console();
+    if c.suspended || !c.fb_on {
+        prim::irq_restore(flags);
+        return;
+    }
+    let next = if delta > 0 {
+        (c.view + delta as usize).min(c.sb_len)
+    } else {
+        c.view.saturating_sub((-delta) as usize)
+    };
+    if next != c.view {
+        c.view = next;
+        if c.view == 0 {
+            redraw_all(c);
+        } else {
+            redraw_view(c);
+        }
+    }
+    prim::irq_restore(flags);
+}
+
+pub fn scroll_to_live() {
+    scroll_lines(-(SB_LINES as i32 + ROWS as i32));
+}
+
+pub fn scrolled_back() -> bool {
+    console().view > 0
+}
+
 fn scroll(c: &mut Console) {
+    sb_push_top(c);
     c.mascot_y -= font::CELL_H as i32; // mascot scrolls with text
     for row in 1..ROWS {
         c.grid_ch[row - 1] = c.grid_ch[row];
@@ -679,7 +802,7 @@ fn scroll(c: &mut Console) {
     c.grid_bg[ROWS - 1] = [c.bg; COLS];
     c.grid_attr[ROWS - 1] = [0; COLS];
     c.row = ROWS - 1;
-    if c.fb_on && !c.suspended {
+    if c.fb_on && !c.suspended && c.view == 0 {
         // blit the framebuffer up one text row instead of a full
         // redraw (which is slow enough to catch mid-clear)
         if c.cursor_drawn {
@@ -872,6 +995,7 @@ fn screen_putc(c: &mut Console, ch: u8) {
 }
 
 fn clear_screen(c: &mut Console) {
+    c.view = 0;
     c.mascot_y = -10000; // explicit clear hides the boot mascot
     for row in 0..ROWS {
         c.grid_ch[row] = [b' '; COLS];

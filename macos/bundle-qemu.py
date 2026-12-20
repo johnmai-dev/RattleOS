@@ -3,7 +3,9 @@
 
 The bottles must already be downloaded as <formula>.tar.gz. Mach-O load
 commands that point at @@HOMEBREW_PREFIX@@ are rewritten to the bundled
-lib directory. System libraries stay on the Mac.
+lib directory. System libraries stay on the Mac. Rewriting those load
+commands invalidates the original code signatures, so pack.sh ad-hoc
+signs the runtime afterwards.
 """
 from __future__ import annotations
 
@@ -135,16 +137,82 @@ def find_lib(index, dep: str) -> str:
     return matches[0]
 
 
+LC_SEGMENT_64 = 0x19
+CFSTRING_ASCII = 0x7C8
+CFSTRING_UNICODE = 0x7D0
+
+
+def macho_sections(data: bytes):
+    magic, = struct.unpack_from("<I", data, 0)
+    if magic != MH_MAGIC_64:
+        raise SystemExit(f"not a 64-bit Mach-O: magic {magic:#x}")
+    ncmds, = struct.unpack_from("<I", data, 16)
+    off = 32
+    sections = {}
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmd == LC_SEGMENT_64:
+            nsects, = struct.unpack_from("<I", data, off + 64)
+            soff = off + 72
+            for _sect in range(nsects):
+                name = data[soff:soff + 16].split(b"\0", 1)[0].decode()
+                addr, size, fileoff = struct.unpack_from("<QQI", data, soff + 32)
+                sections[name] = (addr, size, fileoff)
+                soff += 80
+        off += cmdsize
+    return sections
+
+
+def cfstring_file_offset(ptr: int, data_len: int) -> int:
+    # arm64 chained pointers store the image offset in the low 32 bits.
+    off = ptr & 0xFFFFFFFF
+    if off >= data_len:
+        raise SystemExit(f"CFString pointer {ptr:#x} is outside the binary")
+    return off
+
+
 def drop_qemu_window_prefix(path: str):
-    """Make the Cocoa window title the guest name, without the QEMU prefix."""
+    """Make the Cocoa window title the guest name, without the QEMU prefix.
+
+    QEMU 11 stores the normal title as the CFString "QEMU %s" and the
+    mouse-grab title as UTF-16 "QEMU %s - (Press ...)". Drop the QEMU
+    prefix, and keep the mouse-release hint on the grab title.
+    """
     make_writable(path)
     data = bytearray(open(path, "rb").read())
-    marker = b"QEMU %s\x00QEMU\x00(cocoa) can't create a view"
-    offset = data.find(marker)
-    if offset < 0:
-        raise SystemExit("cocoa window title string is missing")
-    # Keep the string length: "%s" plus padding NULs, then the original terminator.
-    data[offset:offset + 7] = b"%s\x00\x00\x00\x00\x00"
+    sections = macho_sections(data)
+    if "__cfstring" not in sections:
+        raise SystemExit("qemu CFString table is missing")
+    _addr, size, fileoff = sections["__cfstring"]
+    patched = 0
+    for i in range(0, size, 32):
+        rec = fileoff + i
+        flags, ptr, length = struct.unpack_from("<QQQ", data, rec + 8)
+        target = cfstring_file_offset(ptr, len(data))
+        if flags == CFSTRING_UNICODE:
+            text = data[target:target + length * 2].decode("utf-16le")
+            if text.startswith("QEMU "):
+                new = text[len("QEMU "):]
+                encoded = new.encode("utf-16le")
+                if len(encoded) > length * 2:
+                    raise SystemExit("mouse-grab title does not fit")
+                data[target:target + len(encoded)] = encoded
+                end = target + len(encoded)
+                data[end:end + 2] = b"\0\0"
+                struct.pack_into("<Q", data, rec + 24, len(new))
+                patched += 1
+        elif flags == CFSTRING_ASCII:
+            text = bytes(data[target:target + length]).split(b"\0", 1)[0].decode("ascii", "replace")
+            raw = bytes(data[target:target + length])
+            if raw.startswith(b"QEMU %s") or (length == 7 and raw.startswith(b"%s")):
+                data[target:target + 2] = b"%s"
+                data[target + 2:target + length] = b"\0" * (length - 2)
+                struct.pack_into("<Q", data, rec + 24, 2)
+                patched += 1
+            # Do not rewrite the bare "QEMU" C string. Other QEMU startup
+            # paths share those bytes, and clearing them stops the guest in firmware.
+    if patched < 3:
+        raise SystemExit(f"expected Cocoa window title strings, patched {patched}")
     open(path, "wb").write(data)
     make_writable(path)
 

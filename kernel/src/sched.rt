@@ -875,6 +875,9 @@ pub extern "C" fn trap_dispatch(frame: *mut Frame, xsave_area: *mut u8) -> TrapR
                     need_sched = true;
                 }
             }
+            12 => {
+                irq::mouse_irq();
+            }
             4 => {
                 while let Some(ch) = console::serial_try_getc() {
                     console::input_push(if ch == b'\r' { b'\n' } else { ch });
