@@ -1,10 +1,18 @@
-# RattleOS
+<div align="center">
 
-> Research preview. Contributions of any kind are welcome.
+<img src="assets/logo.png" height="180" alt="RattleOS moose logo">
 
-![Moose logo and RattleOS title](assets/lockup-preview.png)
+<h1>RattleOS</h1>
+
+A from-scratch operating system, written in Rattle.
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+</div>
+
+![RattleOS boot screen](tests/screenshot.png)
+
+> Research preview. Contributions of any kind are welcome.
 
 A from-scratch x86-64 operating system written in
 [Rattle](https://github.com/anthropics/rattle) — kernel, ring3
@@ -15,10 +23,6 @@ in an initramfs module.
 **Zero C, zero third-party code, no std, no Linux ABI.** The only
 non-Rattle authored code is two asm machine-boundary stubs
 (`stub/stub.S`, `user/stub/user.S`).
-
-![shell](tests/screenshot.png)
-![cube](tests/cube.png)
-![pi](tests/pi.png)
 
 ## Features
 
@@ -104,7 +108,7 @@ user/rt/      rattleos-rt user runtime (core+alloc)
 user/shell/   ring3 shell + cube        user/sh/    bash-subset shell
 user/pi/      pi coding agent + TLS 1.3  user/*/     hello, bench, ...
 proved/       proved ELFs + axioms      licenses/   font license (OFL)
-assets/       lockup-preview.png, mascot-reference.png,
+assets/       logo.png, lockup-preview.png, mascot-reference.png,
               mascot.svg / mascot.png
 tools/        build / run / test, gen_lockup.py, gen_font.py
 tests/        screenshots
