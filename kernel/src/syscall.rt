@@ -216,6 +216,12 @@ fn console_read(
                 }
                 _ => {
                     let ch = if ch == b'\r' { b'\n' } else { ch };
+                    // Line mode only echoes printable bytes. Drop Tab and
+                    // other controls so they cannot hide inside a command
+                    // and make a later path lookup fail.
+                    if ch != b'\n' && !(0x20..=0x7e).contains(&ch) {
+                        continue;
+                    }
                     if line.len < line.buf.len() - 1 {
                         line.buf[line.len] = ch;
                         line.len += 1;
@@ -495,6 +501,9 @@ fn native(
                 Some(f) => f,
                 None => return val(abi::ERR_BADF),
             };
+            if fs::name_of(file) == b"dev/null" {
+                return val(a3 as i64); // /dev/null discards writes
+            }
             let pos = fd.pos as usize;
             let mut written = 0u64;
             for i in 0..a3 as usize {

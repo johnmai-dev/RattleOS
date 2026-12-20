@@ -33,28 +33,209 @@ fn print_date() {
     rt::print_u64_z(d[5] as u64, 2);
 }
 
+fn print_centered(text: &str, color: &str) {
+    let cols = 100usize;
+    let n = text.len();
+    let pad = if n < cols { (cols - n) / 2 } else { 0 };
+    for _ in 0..pad {
+        rt::print(" ");
+    }
+    rt::print(color);
+    rt::print(text);
+    rt::println("\x1b[0m");
+}
+
+fn banner_text() {
+    rt::println("");
+    let cols = 100usize;
+    let label = "RattleOS";
+    let pad = (cols - label.len()) / 2;
+    for _ in 0..pad {
+        rt::print(" ");
+    }
+    rt::print("\x1b[38;2;217;119;87mRattle\x1b[38;2;250;249;245mOS\x1b[0m\n");
+    print_centered(
+        "a from-scratch operating system, written in Rattle",
+        "\x1b[38;2;163;158;147m",
+    );
+    rt::println("");
+    print_centered("type help for commands", "\x1b[38;2;163;158;147m");
+    rt::println("");
+}
+
 fn banner() {
-    // truecolor gradient banner (console SGR 38;2;r;g;b)
-    rt::println("\x1b[1;38;2;86;211;100m ____       _   _   _       ___  ____  \x1b[0m");
-    rt::println("\x1b[1;38;2;63;185;80m|  _ \\ __ _| |_| |_| | ___ / _ \\/ ___| \x1b[0m");
-    rt::println("\x1b[1;38;2;57;197;207m| |_) / _` | __| __| |/ _ \\ | | \\___ \\ \x1b[0m");
-    rt::println("\x1b[1;38;2;88;166;255m|  _ < (_| | |_| |_| |  __/ |_| |___) |\x1b[0m");
-    rt::println("\x1b[1;38;2;188;140;255m|_| \\_\\__,_|\\__|\\__|_|\\___|\\___/|____/ \x1b[0m");
+    // The kernel draws the moose + wordmark lockup. Leave that
+    // block clear, then the prompt starts underneath it.
+    for _ in 0..21 {
+        rt::println("");
+    }
+    print_centered("type help for commands", "\x1b[38;2;163;158;147m");
     rt::println("");
-    rt::println("\x1b[1mRattleOS 0.2\x1b[0m -- an operating system written in Rattle");
-    rt::println("(anthropics/rattle), booted by QEMU multiboot. Shell is a");
-    rt::println("ring3 process on the native RattleOS syscall ABI; zero C,");
-    rt::println("zero third-party code; asm only at the machine boundary.");
-    let info = rt::sysinfo();
-    rt::print("RAM ");
-    rt::print_u64(info.ram >> 20);
-    rt::print(" MiB, kernel end ");
-    rt::print_hex(info.kernel_end);
-    rt::print(", date ");
-    print_date();
-    rt::print("\n");
-    rt::println("type 'help' for commands");
-    rt::println("");
+}
+
+fn banner_compact() {
+    banner_text();
+}
+
+fn cwd_bytes(buf: &mut [u8; 128]) -> usize {
+    let n = rt::getcwd(buf);
+    if n <= 0 {
+        0
+    } else {
+        (n as usize).min(127)
+    }
+}
+
+/// Resolve an ls target to a ramfs directory path without a leading slash.
+/// Empty result means the root directory.
+fn resolve_dir(arg: &[u8], out: &mut [u8; 128]) -> usize {
+    let mut cwd = [0u8; 128];
+    let clen = cwd_bytes(&mut cwd);
+    let mut a = arg;
+    while !a.is_empty() && (a[0] == b' ' || a[0] == b'\t') {
+        a = &a[1..];
+    }
+    let absolute = !a.is_empty() && a[0] == b'/';
+    while !a.is_empty() && a[0] == b'/' {
+        a = &a[1..];
+    }
+    while !a.is_empty() && a[a.len() - 1] == b'/' {
+        a = &a[..a.len() - 1];
+    }
+    if a.is_empty() || a == b"." {
+        if absolute {
+            return 0;
+        }
+        out[..clen].copy_from_slice(&cwd[..clen]);
+        return clen;
+    }
+    if a == b".." {
+        let base = if absolute { &[][..] } else { &cwd[..clen] };
+        if let Some(i) = base.iter().rposition(|&b| b == b'/') {
+            out[..i].copy_from_slice(&base[..i]);
+            return i;
+        }
+        return 0;
+    }
+    if absolute || clen == 0 {
+        let n = a.len().min(127);
+        out[..n].copy_from_slice(&a[..n]);
+        return n;
+    }
+    let mut n = clen.min(127);
+    out[..n].copy_from_slice(&cwd[..n]);
+    if n < 127 {
+        out[n] = b'/';
+        n += 1;
+    }
+    let take = a.len().min(127 - n);
+    out[n..n + take].copy_from_slice(&a[..take]);
+    n + take
+}
+
+fn child_name<'a>(dir: &[u8], name: &'a [u8]) -> Option<&'a [u8]> {
+    if dir.is_empty() {
+        if name.iter().any(|&b| b == b'/') {
+            None
+        } else {
+            Some(name)
+        }
+    } else if name.len() > dir.len()
+        && &name[..dir.len()] == dir
+        && name[dir.len()] == b'/'
+        && !name[dir.len() + 1..].iter().any(|&b| b == b'/')
+    {
+        Some(&name[dir.len() + 1..])
+    } else {
+        None
+    }
+}
+
+fn ends_with(name: &[u8], suffix: &[u8]) -> bool {
+    name.len() >= suffix.len() && &name[name.len() - suffix.len()..] == suffix
+}
+
+/// Directory terracotta, executables gold, text muted, config sand,
+/// other files cream.
+fn ls_color(dir: &[u8], child: &[u8], kind: u64) -> &'static str {
+    if kind == 2 {
+        "\x1b[38;2;217;119;87m"
+    } else if dir == b"bin" {
+        "\x1b[38;2;212;165;116m"
+    } else if ends_with(child, b".txt") || ends_with(child, b".md") {
+        "\x1b[38;2;163;158;147m"
+    } else if ends_with(child, b".cfg") {
+        "\x1b[38;2;196;181;160m"
+    } else {
+        "\x1b[38;2;240;238;230m"
+    }
+}
+
+fn list_dir(arg: &[u8]) {
+    let mut dir_buf = [0u8; 128];
+    let dlen = resolve_dir(arg, &mut dir_buf);
+    let dir = &dir_buf[..dlen];
+    if dlen > 0 {
+        // stat() resolves relative paths against cwd, so ask with an
+        // absolute path built from the already-normalized directory.
+        let mut abs = [0u8; 128];
+        abs[0] = b'/';
+        abs[1..1 + dlen].copy_from_slice(dir);
+        let path = as_str(&abs[..1 + dlen]);
+        match rt::stat(path) {
+            Some((1, _)) => {}
+            Some(_) => {
+                rt::print("ls: ");
+                rt::write_bytes(dir);
+                rt::println(": not a directory");
+                return;
+            }
+            None => {
+                rt::print("ls: ");
+                if !arg.is_empty() {
+                    rt::write_bytes(arg);
+                } else {
+                    rt::write_bytes(dir);
+                }
+                rt::println(": no such file or directory");
+                return;
+            }
+        }
+    }
+    let mut i = 0u64;
+    let mut col = 0usize;
+    let mut shown = 0usize;
+    loop {
+        let mut entry = rt::ListEntry::new();
+        if rt::list(i, &mut entry) < 0 {
+            break;
+        }
+        i += 1;
+        let full = entry.name_str().as_bytes();
+        let Some(child) = child_name(dir, full) else {
+            continue;
+        };
+        if shown > 0 {
+            rt::print("  ");
+            col += 2;
+        }
+        rt::print(ls_color(dir, child, entry.kind));
+        rt::write_bytes(child);
+        if entry.kind == 2 {
+            rt::print("/");
+        }
+        rt::print("\x1b[0m");
+        col += child.len() + if entry.kind == 2 { 1 } else { 0 };
+        shown += 1;
+        if col >= 72 {
+            rt::print("\n");
+            col = 0;
+            shown = 0;
+        }
+    }
+    if shown > 0 || col > 0 {
+        rt::print("\n");
+    }
 }
 
 fn split2(s: &[u8]) -> (&[u8], &[u8]) {
@@ -264,7 +445,7 @@ fn cmd_cube() {
     rt::raw_mode(false);
     rt::fb_release();
     rt::print("\x1b[2J\x1b[H");
-    banner();
+    banner_compact();
     let secs = (rt::time_ms() - start) as f64 / 1000.0;
     rt::print("cube: ");
     rt::print_u64(frames);
@@ -275,18 +456,18 @@ fn cmd_cube() {
     rt::print(" fps)\n");
 }
 
-/// Prompt: bold green rattleos, bold blue cwd, $.
+/// Prompt: terracotta name, muted colon, cream cwd, terracotta $.
 fn print_prompt() {
     let mut cwd = [0u8; 128];
     let n = rt::getcwd(&mut cwd);
-    rt::print("\x1b[01;32mrattleos\x1b[0m:\x1b[01;34m");
+    rt::print("\x1b[38;2;217;119;87mrattleos\x1b[0m\x1b[38;2;163;158;147m:\x1b[0m\x1b[38;2;240;238;230m");
     if n <= 0 {
         rt::print("~");
     } else {
         rt::print("/");
         rt::write_bytes(&cwd[..n as usize]);
     }
-    rt::print("\x1b[0m$ ");
+    rt::print("\x1b[0m\x1b[38;2;217;119;87m$\x1b[0m ");
 }
 
 fn main() {
@@ -311,7 +492,7 @@ fn main() {
                 rt::println("commands:");
                 rt::println("  help                 this list");
                 rt::println("  echo <text>          print text");
-                rt::println("  ls                   list ramfs files and programs (colored)");
+                rt::println("  ls [dir]             list the current directory or dir");
                 rt::println("  cd <dir> / pwd       change / print working directory");
                 rt::println("  sh                   bash-subset shell (PS1, ls/grep/diff --color)");
                 rt::println("  cat <file>           print file");
@@ -326,8 +507,7 @@ fn main() {
                 rt::println("  threads              native thread spawn/join demo");
                 rt::println("  bench                quick CPU bench");
                 rt::println("  cube                 3D cube (any key exits)");
-                rt::println("  pi mock              pi coding agent (mock model)");
-                rt::println("  pi https             pi coding agent (TLS direct)");
+                rt::println("  pi [task]            pi coding agent (interactive)");
                 rt::println("  netping [host]       network info + ping");
                 rt::println("  nethttp [url]        HTTP GET");
                 rt::println("  clear                clear screen");
@@ -339,30 +519,7 @@ fn main() {
                 rt::print("\n");
             }
             "ls" => {
-                let mut i = 0u64;
-                loop {
-                    let mut entry = rt::ListEntry::new();
-                    if rt::list(i, &mut entry) < 0 {
-                        break;
-                    }
-                    rt::print_u64_w(entry.size, 8);
-                    rt::print("  ");
-                    // GNU ls colors: /bin programs bold green, dirs
-                    // bold blue, archives red
-                    let name = entry.name_str();
-                    if name.starts_with("bin/") {
-                        rt::print("\x1b[01;32m");
-                    } else if entry.kind == 2 || name.ends_with('/') {
-                        rt::print("\x1b[01;34m");
-                    } else if name.ends_with(".tar.gz") || name.ends_with(".zip") {
-                        rt::print("\x1b[01;31m");
-                    } else if name.ends_with(".md") || name.ends_with(".txt") {
-                        rt::print("\x1b[36m");
-                    }
-                    rt::print(name);
-                    rt::println("\x1b[0m");
-                    i += 1;
-                }
+                list_dir(arg);
             }
             "cd" => {
                 let target = if arg.is_empty() { "/" } else { as_str(arg) };

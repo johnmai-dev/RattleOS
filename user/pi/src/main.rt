@@ -15,21 +15,28 @@
 //     JSONL entries with id/parentId, one per message
 // Model transports: built-in mock script (same tool protocol) or
 // HTTPS direct (TLS 1.3 in this crate) to an OpenAI-compatible
-// endpoint. Interactive TUI, extensions, compaction, branching
-// UI and multi-provider support are not implemented.
-// Usage: run pi mock|https[:ip:port:host] [key=value ...] [task...]
+// endpoint. The interactive TUI follows upstream pi's layout
+// (startup header, transcript, editor, footer). Extensions,
+// compaction, branching UI and multi-provider support are not
+// implemented.
+// Usage: pi            interactive session (config from /etc/pi.cfg)
+//        pi <task...>  one-shot task
+//        pi --mock [task...]   hidden scripted model (tests)
+//        pi https[:ip:port:host] [task...]  legacy explicit form
 // Config keys (/etc/pi.cfg, then pi.cfg, then args): provider
 // (pollinations|deepseek), model, base_url, cwd, timeout,
 // task_file. api_key is read only from the config files (never
 // from argv, never logged); DeepSeek needs it, Pollinations does
 // not. DeepSeek: base_url https://api.deepseek.com, model
-// deepseek-chat (or deepseek-reasoner), OpenAI-compatible. With no task argument the task is read from task_file
-// in the cwd (default task.txt, seeded in work/).
+// deepseek-chat (or deepseek-reasoner), OpenAI-compatible.
+// Interactive: type a prompt, Enter runs a turn (tools included),
+// /exit or Ctrl-C quits; history persists across prompts.
 #![dialect(Rust)]
 
 mod crypto;
 mod roots;
 mod tls;
+mod tui;
 mod x509;
 
 #[global_allocator]
@@ -787,6 +794,75 @@ fn system_prompt(cfg: &Config) -> alloc::vec::Vec<u8> {
     p
 }
 
+fn ui_show(ui: &mut tui::Tui, cfg: &Config) {
+    if tui::is_active() {
+        tui::render(ui, &cfg.model[..cfg.model_len], &cfg.cwd[..cfg.cwd_len]);
+    }
+}
+
+fn ui_line(ui: &mut tui::Tui, cfg: &Config, kind: u8, text: &[u8]) {
+    if tui::is_active() {
+        ui.push_line(kind, text);
+        ui.history_bytes = ui.history_bytes.saturating_add(text.len());
+        ui_show(ui, cfg);
+    } else {
+        rt::write_bytes(text);
+        rt::print("\n");
+    }
+}
+
+fn run_turn(
+    cfg: &Config,
+    https: &mut Option<Https>,
+    mock: &mut Mock,
+    history: &mut History,
+    ui: &mut tui::Tui,
+) -> bool {
+    let mut n_calls = 0u64;
+    loop {
+        if n_calls >= 50 {
+            ui_line(ui, cfg, 5, b"pi: turn limit reached");
+            return false;
+        }
+        n_calls += 1;
+        let mut reply = ModelReply::new();
+        let got = if let Some(h) = https.as_mut() {
+            h.query(cfg, history, &mut reply)
+        } else {
+            mock.query(&mut reply);
+            true
+        };
+        if !got {
+            ui_line(ui, cfg, 5, b"pi: model error");
+            return false;
+        }
+        if !reply.content.slice().is_empty() {
+            ui_line(ui, cfg, 2, reply.content.slice());
+        }
+        history.push_assistant(&reply);
+        if reply.n_actions == 0 {
+            // pi: an assistant message without tool calls ends the turn
+            if !tui::is_active() {
+                rt::print("pi: done (");
+                rt::print_u64(n_calls);
+                rt::print(" model calls, session pi-session.jsonl)\n");
+            }
+            return true;
+        }
+        for a in 0..reply.n_actions {
+            let mut head = alloc::vec::Vec::new();
+            head.extend_from_slice(reply.name(a));
+            head.push(b' ');
+            head.extend_from_slice(&reply.args(a)[..reply.args(a).len().min(200)]);
+            ui_line(ui, cfg, 3, &head);
+            let result = execute_tool(cfg, reply.name(a), reply.args(a));
+            let shown = result.len().min(512);
+            ui_line(ui, cfg, 4, &result[..shown]);
+            history.push_tool_msg(reply.id(a), reply.name(a), &result);
+        }
+    }
+}
+
 fn main() {
     let mut arg = [0u8; 1024];
     let arg_len = if rt::argc() > 1 { rt::arg_copy(1, &mut arg) } else { 0 };
@@ -807,7 +883,6 @@ fn main() {
             ntokens += 1;
         }
     }
-    let mode: &[u8] = if ntokens > 0 { &tokens[0][..token_lens[0]] } else { b"mock" };
 
     let mut cfg = Config::new();
     for cfg_path in [b"/etc/pi.cfg".as_slice(), b"pi.cfg".as_slice()] {
@@ -825,10 +900,34 @@ fn main() {
             }
         }
     }
-    // key=value tokens configure; the rest is the task prompt
+    // pi            -> interactive (https via config)
+    // pi <task...>  -> one-shot
+    // pi --mock     -> hidden scripted model (tests)
+    // pi mock|https[:ip:port:host] -> legacy explicit forms
+    let mut use_mock = false;
+    let mut legacy_oneshot = false;
+    let mut https_arg = [0u8; 256];
+    let mut https_arg_len = 0usize;
     let mut task_arg = alloc::vec::Vec::new();
-    for t in 1..ntokens {
+    for t in 0..ntokens {
         let tok = &tokens[t][..token_lens[t]];
+        if tok == b"--mock" {
+            use_mock = true;
+            continue;
+        }
+        if t == 0 && tok == b"mock" {
+            use_mock = true;
+            legacy_oneshot = true;
+            continue;
+        }
+        if t == 0 && (tok == b"https" || tok.starts_with(b"https:")) {
+            https_arg[..tok.len()].copy_from_slice(tok);
+            https_arg_len = tok.len();
+            if tok.starts_with(b"https:") {
+                legacy_oneshot = true; // explicit endpoint: test form
+            }
+            continue;
+        }
         let key = match tok.iter().position(|&b| b == b'=') {
             Some(eq) => &tok[..eq],
             None => tok,
@@ -845,8 +944,16 @@ fn main() {
             task_arg.extend_from_slice(tok);
         }
     }
+    let interactive = task_arg.is_empty() && !legacy_oneshot;
 
-    let mut https = if mode == b"https" || mode.starts_with(b"https:") {
+    let mut https = if use_mock {
+        None
+    } else {
+        let mode: &[u8] = if https_arg_len > 0 {
+            &https_arg[..https_arg_len]
+        } else {
+            b"https"
+        };
         match parse_https_arg(mode, &cfg) {
             Some(h) => Some(h),
             None => {
@@ -854,25 +961,106 @@ fn main() {
                 rt::exit(1);
             }
         }
-    } else {
-        None
     };
     let mut mock = Mock { step: 0 };
 
-    rt::print("pi (RattleOS) pid=");
-    rt::print_i64(rt::getpid());
-    rt::print(if https.is_some() { " mode=https" } else { " mode=mock" });
-    rt::print(" model=");
-    rt::write_bytes(&cfg.model[..cfg.model_len]);
-    rt::print(" cwd=/");
-    rt::write_bytes(&cfg.cwd[..cfg.cwd_len]);
-    rt::print("\n");
+    if !interactive {
+        rt::print("pi (RattleOS) pid=");
+        rt::print_i64(rt::getpid());
+        rt::print(if https.is_some() { " mode=https" } else { " mode=mock" });
+        rt::print(" model=");
+        rt::write_bytes(&cfg.model[..cfg.model_len]);
+        rt::print(" cwd=/");
+        rt::write_bytes(&cfg.cwd[..cfg.cwd_len]);
+        rt::print("\n");
+    }
 
     if cfg.cwd_len > 0 && rt::chdir(as_str(&cfg.cwd[..cfg.cwd_len])) != 0 {
         rt::print("pi: cannot chdir to /");
         rt::write_bytes(&cfg.cwd[..cfg.cwd_len]);
         rt::print("\n");
         rt::exit(1);
+    }
+
+    let mut history = History::new();
+    history.push_msg("system", &system_prompt(&cfg));
+    let mut ui = tui::Tui::new();
+
+    if interactive {
+        tui::enter();
+        ui_show(&mut ui, &cfg);
+        loop {
+            match tui::read_key() {
+                tui::Key::Char(ch) => {
+                    ui.insert(ch);
+                    ui_show(&mut ui, &cfg);
+                }
+                tui::Key::Backspace => {
+                    ui.backspace();
+                    ui_show(&mut ui, &cfg);
+                }
+                tui::Key::Left => {
+                    ui.left();
+                    ui_show(&mut ui, &cfg);
+                }
+                tui::Key::Right => {
+                    ui.right();
+                    ui_show(&mut ui, &cfg);
+                }
+                tui::Key::CtrlO => {
+                    ui.expanded = !ui.expanded;
+                    ui.tools_expanded = ui.expanded;
+                    ui_show(&mut ui, &cfg);
+                }
+                tui::Key::CtrlC => {
+                    if ui.input_len > 0 {
+                        ui.clear_input();
+                        ui.ctrl_c_armed = true;
+                        ui_show(&mut ui, &cfg);
+                    } else if ui.ctrl_c_armed {
+                        break;
+                    } else {
+                        ui.ctrl_c_armed = true;
+                        ui.set_status(b"ctrl+c again to exit");
+                        ui_show(&mut ui, &cfg);
+                    }
+                }
+                tui::Key::CtrlD => {
+                    if ui.input_len == 0 {
+                        break;
+                    }
+                }
+                tui::Key::Enter => {
+                    if ui.input_len == 0 {
+                        continue;
+                    }
+                    let mut prompt = alloc::vec::Vec::new();
+                    prompt.extend_from_slice(&ui.input[..ui.input_len]);
+                    if prompt.as_slice() == b"/exit" || prompt.as_slice() == b"exit" || prompt.as_slice() == b"/quit" {
+                        break;
+                    }
+                    ui.clear_input();
+                    ui.ctrl_c_armed = false;
+                    ui.clear_status();
+                    ui.push_line(1, prompt.as_slice());
+                    ui_show(&mut ui, &cfg);
+                    history.push_msg("user", prompt.as_slice());
+                    ui.busy = true;
+                    ui.set_status(b"waiting for model");
+                    ui_show(&mut ui, &cfg);
+                    if !run_turn(&cfg, &mut https, &mut mock, &mut history, &mut ui) {
+                        ui.push_line(5, b"turn failed");
+                    }
+                    ui.busy = false;
+                    ui.clear_status();
+                    ui_show(&mut ui, &cfg);
+                }
+                _ => {}
+            }
+        }
+        tui::leave();
+        rt::println("pi: bye");
+        rt::exit(0);
     }
 
     let mut task = Buf::new();
@@ -883,55 +1071,11 @@ fn main() {
     {
         task.set(b"Fix calc.txt so that the calc self-check passes.");
     }
-
-    let mut history = History::new();
-    history.push_msg("system", &system_prompt(&cfg));
     history.push_msg("user", trim(task.slice()));
-
-    let mut n_calls = 0u64;
-    loop {
-        if n_calls >= 50 {
-            rt::println("pi: turn limit reached");
-            rt::exit(1);
-        }
-        n_calls += 1;
-        let mut reply = ModelReply::new();
-        let got = if let Some(h) = &mut https {
-            h.query(&cfg, &history, &mut reply)
-        } else {
-            mock.query(&mut reply);
-            true
-        };
-        if !got {
-            rt::print("pi: model error after ");
-            rt::print_u64(n_calls);
-            rt::print(" calls\n");
-            rt::exit(1);
-        }
-        if !reply.content.slice().is_empty() {
-            rt::write_bytes(reply.content.slice());
-            rt::print("\n");
-        }
-        history.push_assistant(&reply);
-        if reply.n_actions == 0 {
-            // pi: an assistant message without tool calls ends the turn
-            rt::print("pi: done (");
-            rt::print_u64(n_calls);
-            rt::print(" model calls, session pi-session.jsonl)\n");
-            rt::exit(0);
-        }
-        for a in 0..reply.n_actions {
-            rt::print("pi tool ");
-            rt::write_bytes(reply.name(a));
-            rt::print(" ");
-            rt::write_bytes(&reply.args(a)[..reply.args(a).len().min(200)]);
-            rt::print("\n");
-            let result = execute_tool(&cfg, reply.name(a), reply.args(a));
-            rt::write_bytes(&result[..result.len().min(512)]);
-            if result.len() > 512 { rt::print("..."); }
-            rt::print("\n");
-            history.push_tool_msg(reply.id(a), reply.name(a), &result);
-        }
+    if run_turn(&cfg, &mut https, &mut mock, &mut history, &mut ui) {
+        rt::exit(0);
+    } else {
+        rt::exit(1);
     }
 }
 struct TcpTransport {
@@ -1009,7 +1153,9 @@ fn load_roots() -> x509::CertList {
                     roots.push(c);
                 }
             }
-            rt::println("pi https: ca.pem trust anchors added");
+            if !tui::is_active() {
+                rt::println("pi https: ca.pem trust anchors added");
+            }
         }
     }
     roots
@@ -1059,19 +1205,21 @@ impl Https {
             rt::tcp_close(id);
             return Err(str_cat(&["TLS handshake: ", &e]));
         }
-        rt::print("pi https: TLS ok alpn=");
-        match &client.alpn {
-            Some(a) => rt::write_bytes(a.as_bytes()),
-            None => rt::print("-"),
-        }
-        rt::print(" chain=");
-        for (i, s) in client.chain_subjects.as_slice().iter().enumerate() {
-            if i > 0 {
-                rt::print(" <- ");
+        if !tui::is_active() {
+            rt::print("pi https: TLS ok alpn=");
+            match &client.alpn {
+                Some(a) => rt::write_bytes(a.as_bytes()),
+                None => rt::print("-"),
             }
-            rt::write_bytes(s.as_bytes());
+            rt::print(" chain=");
+            for (i, s) in client.chain_subjects.as_slice().iter().enumerate() {
+                if i > 0 {
+                    rt::print(" <- ");
+                }
+                rt::write_bytes(s.as_bytes());
+            }
+            rt::print("\n");
         }
-        rt::print("\n");
         // request body supplied by query()
         let mut req = alloc::vec::Vec::new();
         req.extend_from_slice(b"POST ");
@@ -1188,20 +1336,26 @@ impl Https {
         loop {
             attempt += 1;
             if self.requests > 0 && self.host_str() == "text.pollinations.ai" {
-                rt::println("pi https: spacing 46s (anonymous rate limit)");
+                if !tui::is_active() {
+                    rt::println("pi https: spacing 46s (anonymous rate limit)");
+                }
                 rt::sleep_ms(46000);
             }
             self.requests += 1;
             match self.round_trip(&body) {
                 Ok((status, resp_body, retry_after)) => {
-                    rt::print("pi https: HTTP ");
-                    rt::print_u64(status);
-                    rt::print(" body=");
-                    rt::print_u64(resp_body.len() as u64);
-                    rt::print("\n");
+                    if !tui::is_active() {
+                        rt::print("pi https: HTTP ");
+                        rt::print_u64(status);
+                        rt::print(" body=");
+                        rt::print_u64(resp_body.len() as u64);
+                        rt::print("\n");
+                    }
                     if status == 402 || status == 429 || status == 503 {
                         if attempt >= 8 {
-                            rt::println("pi https: rate limited, giving up");
+                            if !tui::is_active() {
+                                rt::println("pi https: rate limited, giving up");
+                            }
                             return false;
                         }
                         let wait = if retry_after > 0 {
@@ -1209,25 +1363,31 @@ impl Https {
                         } else {
                             46
                         };
-                        rt::print("pi https: rate limited, waiting ");
-                        rt::print_u64(wait);
-                        rt::print("s\n");
+                        if !tui::is_active() {
+                            rt::print("pi https: rate limited, waiting ");
+                            rt::print_u64(wait);
+                            rt::print("s\n");
+                        }
                         rt::sleep_ms(wait * 1000);
                         continue;
                     }
                     if status != 200 {
-                        rt::print("pi https: error body: ");
-                        rt::write_bytes(&resp_body[..resp_body.len().min(512)]);
-                        rt::print("\n");
+                        if !tui::is_active() {
+                            rt::print("pi https: error body: ");
+                            rt::write_bytes(&resp_body[..resp_body.len().min(512)]);
+                            rt::print("\n");
+                        }
                         return false;
                     }
                     parse_reply(&resp_body, reply);
                     return true;
                 }
                 Err(e) => {
-                    rt::print("pi https: ");
-                    rt::write_bytes(e.as_bytes());
-                    rt::print("\n");
+                    if !tui::is_active() {
+                        rt::print("pi https: ");
+                        rt::write_bytes(e.as_bytes());
+                        rt::print("\n");
+                    }
                     return false;
                 }
             }

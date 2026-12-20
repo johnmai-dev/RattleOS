@@ -8,29 +8,29 @@ Archive JetBrainsMono-2.304.zip SHA-256:
 6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf
 
 Usage: gen_font.py /path/to/JetBrainsMono-Regular.ttf
-Output: 10x20 grayscale alpha glyphs for ASCII 0x20..0x7e,
-rendered at 16px with Pillow. Host-side generation only; the
+Output: 20x40 grayscale alpha glyphs for ASCII 0x20..0x7e,
+rendered at 32px with Pillow. Host-side generation only; the
 console renderer itself is Rattle (kernel/src/console.rt).
 """
 import sys
 from PIL import Image, ImageDraw, ImageFont
 
-CELL_W, CELL_H, SIZE, Y_OFF = 10, 20, 16, -1
+CELL_W, CELL_H, SIZE, Y_OFF = 20, 40, 32, -2
 
 def main():
     font = ImageFont.truetype(sys.argv[1], SIZE)
     out = []
-    out.append("// JetBrains Mono 2.304 Regular, rasterized to 10x20")
-    out.append("// grayscale alpha glyphs (ASCII 0x20..0x7e) at 16px.")
+    out.append("// JetBrains Mono 2.304 Regular, rasterized to 20x40")
+    out.append("// grayscale alpha glyphs (ASCII 0x20..0x7e) at 32px.")
     out.append("// Font license: SIL Open Font License 1.1, see")
     out.append("// licenses/JetBrainsMono-OFL.txt. Source and archive")
     out.append("// hash: tools/gen_font.py. Generated data; do not edit.")
     out.append("#![dialect(Rust)]")
     out.append("")
-    out.append("pub const CELL_W: usize = 10;")
-    out.append("pub const CELL_H: usize = 20;")
+    out.append(f"pub const CELL_W: usize = {CELL_W};")
+    out.append(f"pub const CELL_H: usize = {CELL_H};")
     out.append("pub const FIRST: u8 = 0x20;")
-    out.append("pub const GLYPHS: [[u8; 200]; 95] = [")
+    out.append(f"pub const GLYPHS: [[u8; {CELL_W * CELL_H}]; 95] = [")
     for code in range(0x20, 0x7f):
         ch = chr(code)
         img = Image.new("L", (CELL_W, CELL_H), 0)

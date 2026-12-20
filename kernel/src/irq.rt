@@ -246,7 +246,7 @@ pub fn exception(frame: *mut Frame) -> ! {
             buf[i] = b"0123456789abcdef"[n];
         }
         buf[16] = b' ';
-        crate::console::write(&buf);
+        crate::console::kwrite(&buf);
         for i in (0..16).rev() {
             let n = ((v >> (i * 4)) & 15) as usize;
             prim::outb(0xe9, b"0123456789abcdef"[n]);

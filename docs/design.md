@@ -39,10 +39,11 @@ unchanged.
 - Identity map 0–4 GiB (2 MiB pages, RWX). Kernel image at
   `0x100000`, main stack `[0x1800000, 0x2000000)`, arena from
   32 MiB: page bitmap bottom-up, mmap regions top-down.
-- Graphical console: Bochs VBE 1024×768 framebuffer, JetBrains
-  Mono 2.304 (OFL) glyphs rasterized into `kernel/src/font.rt`,
+- Graphical console: Bochs VBE 2048×1536 framebuffer, JetBrains
+  Mono 2.304 (OFL) 20×40 glyphs rasterized into `kernel/src/font.rt`,
   ANSI SGR incl. 256-color/truecolor, VGA text fallback, serial
-  mirror with ANSI stripped.
+  mirror with ANSI stripped. Boot draws a centered lockup from
+  `kernel/src/lockup.rt` (moose mark, `RattleOS` wordmark, caption).
 - Networking (`kernel/src/net.rt`): e1000 polling driver,
   Ethernet/ARP/IPv4/ICMP/UDP, DHCP, DNS A records, TCP client
   (retransmit, window, in-order FIN, max 4 connections). Polling
@@ -69,12 +70,13 @@ ABI; each program's asm stub only does entry, the `syscall`
 instruction, and foreign-to-native forwarding.
 
 Programs: `shell` (login shell + cube), `sh` (bash subset +
-coreutils equivalents), `pi` (coding agent + TLS 1.3),
+coreutils equivalents), `pi` (interactive coding agent + TLS 1.3),
 `calc`, `hello`, `threads`, `bench`, `crash`, `execer`,
 `netping`, `nethttp` — all Rattle. They are not embedded in the
 kernel: `tools/mkinitramfs.py` packs them as `bin/<prog>` into a
 ustar initramfs (proved ELFs from `proved/` for
-shell/hello/bench/execer), QEMU passes it as a multiboot module
+hello/bench/execer; the current shell is packed from the rebuilt
+unproved `build/user/shell.elf`), QEMU passes it as a multiboot module
 (`-initrd`), and the kernel unpacks it into the ramfs at boot.
 Spawn/exec resolve names like a shell: bare names via `/bin`
 (PATH), `./prog` and `/bin/prog` as paths.
@@ -120,9 +122,13 @@ early-boot asm answering those slots before `main`.
   prompt (role, tools, guidelines, cwd), and the loop that runs
   tool calls and appends text tool results until a reply has no
   tool calls. Sessions append to `pi-session.jsonl` (id/parentId
-  JSONL). Mock and HTTPS (OpenAI-compatible) modes. Not
-  implemented: interactive TUI, extensions, compaction, session
-  branching UI, multi-provider/streaming support.
+  JSONL). Bare `pi` starts an interactive session and opens a
+  full-screen TUI (startup header, transcript, editor, footer).
+  That TUI is an in-progress Rattle port, not a finished upstream
+  pi interface. `pi <task>` runs one-shot. Mock and HTTPS
+  (OpenAI-compatible) modes remain. Not implemented: extensions,
+  compaction, session branching UI, multi-provider/streaming
+  support.
 - TLS 1.3 client in the pi crate: single suite
   `TLS_CHACHA20_POLY1305_SHA256` + X25519 + HKDF-SHA256, all
   primitives from scratch, X.509 chain verification to 30 built-in
@@ -133,9 +139,10 @@ early-boot asm answering those slots before `main`.
 
 ## Proof status
 
-`shell`/`hello`/`bench`/`execer` carry proved verdicts (modulo
+`hello`/`bench`/`execer` carry proved verdicts (modulo
 5 `rt` asm-boundary axioms, ELFs in `proved/`) and are packed
-in the initramfs; the kernel is unproved (67 open goals:
+in the initramfs. The current `shell` is unproved; the previous
+proved shell ELF remains in `proved/`. The kernel is unproved (67 open goals:
 raw-pointer/cast goals, 9 `UnsafeCell` statics needing
 hand-written separation-logic models, 22 unanswered function
 goals). Everything else (network, TLS, pi, sh, console) is

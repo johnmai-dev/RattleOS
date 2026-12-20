@@ -69,7 +69,7 @@ pub fn seed() -> usize {
         b"Welcome to RattleOS.\nThe shell runs as a ring3 user process on the\n\
           native RattleOS syscall ABI; kernel, shell, ramfs and programs\n\
           are all Rattle code.\nTry: ls, cat README, write hello.txt hi there, ps, mem,\n\
-          threads, bench, cube, hello, pi mock, sh ls -la work\n",
+          threads, bench, cube, hello, pi, sh ls -la work\n",
     );
     init_entry(&mut all[1], KIND_FILE, b"hello.txt", b"hello from the ramfs\n");
     // pi working directory: the calc
@@ -98,6 +98,8 @@ pub fn seed() -> usize {
           # model=deepseek-chat\n\
           # api_key=<your DeepSeek API key>\n",
     );
+    init_entry(&mut all[8], KIND_DIR, b"dev", b"");
+    init_entry(&mut all[9], KIND_FILE, b"dev/null", b"");
     unpack_initramfs()
 }
 

@@ -301,14 +301,16 @@ fn push_ls_name(sh: &Shell, out: &mut Buf, name: &[u8], kind: u64, color: bool) 
     if kind == 2 {
         clen = ls_colors_value(sh, b"di", &mut code);
         if clen == 0 {
-            code[..5].copy_from_slice(b"01;34");
-            clen = 5;
+            let dflt = b"38;2;217;119;87";
+            code[..dflt.len()].copy_from_slice(dflt);
+            clen = dflt.len();
         }
     } else if kind == 1 {
         clen = ls_colors_value(sh, b"ex", &mut code);
         if clen == 0 {
-            code[..5].copy_from_slice(b"01;32");
-            clen = 5;
+            let dflt = b"38;2;212;165;116";
+            code[..dflt.len()].copy_from_slice(dflt);
+            clen = dflt.len();
         }
     } else {
         // extension classes like GNU dircolors defaults
@@ -326,7 +328,9 @@ fn push_ls_name(sh: &Shell, out: &mut Buf, name: &[u8], kind: u64, color: bool) 
                     | b"7z" | b"rar" => b"01;31",
                     b"png" | b"jpg" | b"jpeg" | b"gif" | b"bmp" | b"ppm"
                     | b"svg" | b"mp3" | b"mp4" | b"wav" | b"ogg" => b"01;35",
-                    b"sh" | b"rt" | b"py" | b"rs" | b"c" | b"h" | b"md" => b"00;36",
+                    b"txt" | b"md" => b"38;2;163;158;147",
+                    b"cfg" => b"38;2;196;181;160",
+                    b"sh" | b"rt" | b"py" | b"rs" | b"c" | b"h" => b"38;2;212;165;116",
                     _ => b"",
                 };
                 code[..dflt.len()].copy_from_slice(dflt);
@@ -335,6 +339,11 @@ fn push_ls_name(sh: &Shell, out: &mut Buf, name: &[u8], kind: u64, color: bool) 
         }
         if clen == 0 {
             clen = ls_colors_value(sh, b"fi", &mut code);
+        }
+        if clen == 0 {
+            let dflt = b"38;2;240;238;230";
+            code[..dflt.len()].copy_from_slice(dflt);
+            clen = dflt.len();
         }
     }
     if clen > 0 && &code[..clen] != b"0" && &code[..clen] != b"00" {
@@ -981,13 +990,32 @@ fn push_var(sh: &Shell, name: &[u8], buf: &mut Buf) {
 
 // ---------- builtins / coreutils equivalents ----------
 const PROGRAMS: [&str; 11] = [
-    "shell", "hello", "threads", "bench", "crash", "execer", "agent", "calc",
+    "shell", "hello", "threads", "bench", "crash", "execer", "pi", "calc",
     "netping", "nethttp", "sh",
 ];
 
 fn is_program(name: &[u8]) -> bool {
-    let n = if name.starts_with(b"bin/") { &name[4..] } else { name };
-    PROGRAMS.iter().any(|p| p.as_bytes() == n)
+    let n = if name.starts_with(b"bin/") {
+        &name[4..]
+    } else if name.starts_with(b"/bin/") {
+        &name[5..]
+    } else {
+        name
+    };
+    if PROGRAMS.iter().any(|p| p.as_bytes() == n) {
+        return true;
+    }
+    // Fall back to the ramfs file so a renamed /bin entry still resolves.
+    let mut path = [0u8; 128];
+    if n.len() + 5 > path.len() {
+        return false;
+    }
+    path[..5].copy_from_slice(b"/bin/");
+    path[5..5 + n.len()].copy_from_slice(n);
+    match core::str::from_utf8(&path[..5 + n.len()]) {
+        Ok(p) => rt::stat(p).is_some(),
+        Err(_) => false,
+    }
 }
 
 fn lines_of<'a>(data: &'a [u8], starts: &mut [usize; 1024], lens: &mut [usize; 1024]) -> usize {
@@ -1195,12 +1223,6 @@ fn ls_children(sh: &Shell, dir: &[u8], long: bool, recursive: bool, color: bool,
             }
         }
     }
-    if dir.is_empty() && count < 64 {
-        names[count][..3].copy_from_slice(b"bin");
-        kinds[count] = 2;
-        sizes[count] = 0;
-        count += 1;
-    }
     // simple sort by name
     for a in 0..count {
         for b in a + 1..count {
@@ -1229,7 +1251,8 @@ fn ls_children(sh: &Shell, dir: &[u8], long: bool, recursive: bool, color: bool,
             stdout.push(sz.slice());
             stdout.push(b" ");
         }
-        push_ls_name(sh, stdout, name, kinds[i], color);
+        let kind = if kinds[i] != 2 && dir == b"bin" { 1 } else { kinds[i] };
+        push_ls_name(sh, stdout, name, kind, color);
         if kinds[i] == 2 {
             stdout.push(b"/");
         }
@@ -1284,16 +1307,6 @@ fn builtin_ls(sh: &Shell, words: &Words, stdout: &mut Buf, stderr: &mut Buf) -> 
         let mut abs = [0u8; 128];
         let alen = normalize(target, &mut abs);
         let dir = &abs[..alen];
-        if dir == b"bin" {
-            for p in PROGRAMS {
-                if long {
-                    stdout.push(b"-rwxr-xr-x        0 ");
-                }
-                push_ls_name(sh, stdout, p.as_bytes(), 1, color);
-                stdout.push(b"\n");
-            }
-            continue;
-        }
         match rt::stat(as_str(target)) {
             Some((1, _)) => {
                 if targets.n > 1 {
@@ -3278,11 +3291,11 @@ fn main() {
     sh.set_var(b"HOME", b"/");
     sh.set_var(
         b"PS1",
-        b"\\[\\e[01;32m\\]\\h\\[\\e[0m\\]:\\[\\e[01;34m\\]\\w\\[\\e[0m\\]\\$ ",
+        b"\\[\\e[38;2;217;119;87m\\]\\h\\[\\e[0m\\]:\\[\\e[38;2;240;238;230m\\]\\w\\[\\e[0m\\]\\$ ",
     );
     sh.set_var(
         b"LS_COLORS",
-        b"di=01;34:ln=01;36:ex=01;32:fi=0:*.tar=01;31:*.gz=01;31:*.zip=01;31:*.png=01;35:*.jpg=01;35",
+        b"di=01;37:ln=01;36:ex=01;33:fi=0:*.tar=01;31:*.gz=01;31:*.zip=01;31:*.png=01;35:*.jpg=01;35",
     );
     if arg_len > 0 {
         let mut cmd = Buf::new();

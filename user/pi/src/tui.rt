@@ -1,0 +1,368 @@
+// Interactive TUI for the RattleOS pi port. Layout follows upstream
+// pi interactive mode: startup header, transcript, editor, footer.
+// The console font is ASCII, so the half-block pi logo is drawn with
+// the same brand colors on block cells instead of U+2580/U+2588.
+#![dialect(Rust)]
+
+const COLS: usize = 100;
+const ROWS: usize = 37;
+const TRANSCRIPT_TOP: usize = 9;
+const TRANSCRIPT_ROWS: usize = 22;
+const EDITOR_ROW: usize = 32;
+const FOOTER_ROW: usize = 35;
+
+static ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub fn is_active() -> bool {
+    ACTIVE.load(core::sync::atomic::Ordering::SeqCst)
+}
+
+pub struct Tui {
+    pub lines: alloc::vec::Vec<u8>,
+    pub kinds: alloc::vec::Vec<u8>,
+    pub input: [u8; 512],
+    pub input_len: usize,
+    pub cursor: usize,
+    pub expanded: bool,
+    pub tools_expanded: bool,
+    pub busy: bool,
+    pub status: [u8; 80],
+    pub status_len: usize,
+    pub history_bytes: usize,
+    pub ctrl_c_armed: bool,
+}
+
+impl Tui {
+    pub fn new() -> Tui {
+        Tui {
+            lines: alloc::vec::Vec::new(),
+            kinds: alloc::vec::Vec::new(),
+            input: [0; 512],
+            input_len: 0,
+            cursor: 0,
+            expanded: false,
+            tools_expanded: false,
+            busy: false,
+            status: [0; 80],
+            status_len: 0,
+            history_bytes: 0,
+            ctrl_c_armed: false,
+        }
+    }
+
+    pub fn set_status(&mut self, s: &[u8]) {
+        let n = s.len().min(80);
+        self.status[..n].copy_from_slice(&s[..n]);
+        self.status_len = n;
+    }
+
+    pub fn clear_status(&mut self) {
+        self.status_len = 0;
+    }
+
+    pub fn push_line(&mut self, kind: u8, text: &[u8]) {
+        let mut i = 0usize;
+        if text.is_empty() {
+            self.kinds.push(kind);
+            self.lines.push(b'\n');
+            return;
+        }
+        while i < text.len() {
+            let mut end = i;
+            let mut col = 0usize;
+            while end < text.len() && text[end] != b'\n' && col < 96 {
+                end += 1;
+                col += 1;
+            }
+            self.kinds.push(kind);
+            self.lines.extend_from_slice(&text[i..end]);
+            self.lines.push(b'\n');
+            if end < text.len() && text[end] == b'\n' {
+                i = end + 1;
+            } else {
+                i = end;
+            }
+        }
+    }
+
+    pub fn clear_input(&mut self) {
+        self.input_len = 0;
+        self.cursor = 0;
+    }
+
+    pub fn insert(&mut self, ch: u8) {
+        if self.input_len >= self.input.len() || ch < 0x20 || ch > 0x7e {
+            return;
+        }
+        let mut i = self.input_len;
+        while i > self.cursor {
+            self.input[i] = self.input[i - 1];
+            i -= 1;
+        }
+        self.input[self.cursor] = ch;
+        self.cursor += 1;
+        self.input_len += 1;
+        self.ctrl_c_armed = false;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let mut i = self.cursor - 1;
+        while i + 1 < self.input_len {
+            self.input[i] = self.input[i + 1];
+            i += 1;
+        }
+        self.cursor -= 1;
+        self.input_len -= 1;
+    }
+
+    pub fn left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+        }
+    }
+
+    pub fn right(&mut self) {
+        if self.cursor < self.input_len {
+            self.cursor += 1;
+        }
+    }
+}
+
+pub fn enter() {
+    ACTIVE.store(true, core::sync::atomic::Ordering::SeqCst);
+    rt::raw_mode(true);
+    rt::print("\x1b[2J\x1b[H\x1b[?25l");
+}
+
+pub fn leave() {
+    rt::print("\x1b[0m\x1b[2J\x1b[H\x1b[?25h");
+    rt::raw_mode(false);
+    ACTIVE.store(false, core::sync::atomic::Ordering::SeqCst);
+}
+
+fn goto(row: usize, col: usize) {
+    rt::print("\x1b[");
+    rt::print_u64((row + 1) as u64);
+    rt::print(";");
+    rt::print_u64((col + 1) as u64);
+    rt::print("H");
+}
+
+fn write_n(bytes: &[u8], max: usize) {
+    let n = bytes.len().min(max);
+    rt::write_bytes(&bytes[..n]);
+}
+
+fn logo() {
+    // Brand cells matching upstream pi colors: coral, blue, yellow.
+    rt::print("\x1b[48;2;228;138;122m  \x1b[0m\x1b[48;2;228;138;122m  \x1b[0m\x1b[48;2;228;138;122m  \x1b[0m ");
+    goto(2, 0);
+    rt::print("\x1b[48;2;79;142;179m  \x1b[0m\x1b[48;2;79;142;179m  \x1b[0m  \x1b[48;2;234;182;93m  \x1b[0m");
+}
+
+pub fn render(tui: &Tui, model: &[u8], cwd: &[u8]) {
+    rt::print("\x1b[0m\x1b[2J");
+    goto(0, 0);
+    logo();
+    goto(0, 6);
+    rt::print("\x1b[2mRattleOS\x1b[0m");
+    goto(1, 6);
+    if tui.expanded {
+        rt::print("escape interrupt");
+    } else {
+        rt::print("\x1b[2mescape\x1b[0m interrupt \x1b[2m·\x1b[0m \x1b[2mctrl+c/ctrl+d\x1b[0m clear/exit \x1b[2m·\x1b[0m \x1b[2m/\x1b[0m commands \x1b[2m·\x1b[0m \x1b[2m!\x1b[0m bash \x1b[2m·\x1b[0m \x1b[2mctrl+o\x1b[0m more");
+    }
+    goto(3, 0);
+    if tui.expanded {
+        rt::print("\x1b[2mescape to interrupt\x1b[0m\n");
+        rt::print("\x1b[2mctrl+c to clear\x1b[0m\n");
+        rt::print("\x1b[2mctrl+c twice to exit\x1b[0m\n");
+        rt::print("\x1b[2mctrl+d to exit when the editor is empty\x1b[0m\n");
+        rt::print("\x1b[2m/ for commands\x1b[0m\n");
+        rt::print("\x1b[2m! to run bash\x1b[0m\n");
+        rt::print("\x1b[2mctrl+o to collapse help and tool output\x1b[0m");
+    } else {
+        rt::print("\x1b[2mPress ctrl+o to show full startup help and loaded resources.\x1b[0m");
+        goto(5, 0);
+        rt::print("\x1b[2mPi can explain its own features and look up its docs. Ask it how to use or extend Pi.\x1b[0m");
+    }
+
+    // Transcript: last TRANSCRIPT_ROWS wrapped lines.
+    let mut starts = [0usize; 256];
+    let mut lens = [0usize; 256];
+    let mut kinds = [0u8; 256];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let mut line_i = 0usize;
+    while i <= tui.lines.len() && count < 256 {
+        if i == tui.lines.len() || tui.lines[i] == b'\n' {
+            starts[count] = line_i;
+            lens[count] = i - line_i;
+            kinds[count] = if count < tui.kinds.len() { tui.kinds[count] } else { 0 };
+            count += 1;
+            line_i = i + 1;
+        }
+        i += 1;
+    }
+    let skip = if count > TRANSCRIPT_ROWS { count - TRANSCRIPT_ROWS } else { 0 };
+    let mut row = TRANSCRIPT_TOP;
+    let mut n = skip;
+    while n < count && row < TRANSCRIPT_TOP + TRANSCRIPT_ROWS {
+        goto(row, 0);
+        let text = &tui.lines[starts[n]..starts[n] + lens[n]];
+        match kinds[n] {
+            1 => {
+                rt::print("\x1b[48;2;40;44;52m\x1b[38;2;230;237;243m ");
+                write_n(text, 96);
+                rt::print(" \x1b[0m");
+            }
+            2 => {
+                rt::print("\x1b[38;2;230;237;243m");
+                write_n(text, 98);
+                rt::print("\x1b[0m");
+            }
+            3 => {
+                rt::print("\x1b[48;2;33;38;45m\x1b[38;2;139;148;158m ");
+                write_n(text, 96);
+                if !tui.tools_expanded {
+                    rt::print(" (ctrl+o to expand)");
+                }
+                rt::print(" \x1b[0m");
+            }
+            4 => {
+                if tui.tools_expanded {
+                    rt::print("\x1b[38;2;139;148;158m");
+                    write_n(text, 98);
+                    rt::print("\x1b[0m");
+                }
+            }
+            5 => {
+                rt::print("\x1b[38;2;248;81;73m");
+                write_n(text, 98);
+                rt::print("\x1b[0m");
+            }
+            _ => {
+                rt::print("\x1b[2m");
+                write_n(text, 98);
+                rt::print("\x1b[0m");
+            }
+        }
+        row += 1;
+        n += 1;
+    }
+
+    // Editor
+    goto(EDITOR_ROW, 0);
+    rt::print("\x1b[38;2;88;166;255m");
+    let mut c = 0usize;
+    while c < COLS - 1 {
+        rt::print("-");
+        c += 1;
+    }
+    rt::print("\x1b[0m");
+    goto(EDITOR_ROW + 1, 0);
+    if tui.busy {
+        rt::print("\x1b[2m Working...\x1b[0m");
+        if tui.status_len > 0 {
+            rt::print(" ");
+            write_n(&tui.status[..tui.status_len], 80);
+        }
+    } else {
+        rt::print(" ");
+        let shown = tui.input_len.min(96);
+        let mut k = 0usize;
+        while k < shown {
+            if k == tui.cursor {
+                rt::print("\x1b[7m");
+                rt::write_bytes(&tui.input[k..k + 1]);
+                rt::print("\x1b[0m");
+            } else {
+                rt::write_bytes(&tui.input[k..k + 1]);
+            }
+            k += 1;
+        }
+        if tui.cursor >= shown {
+            rt::print("\x1b[7m \x1b[0m");
+        }
+    }
+    goto(EDITOR_ROW + 2, 0);
+    rt::print("\x1b[38;2;88;166;255m");
+    c = 0;
+    while c < COLS - 1 {
+        rt::print("-");
+        c += 1;
+    }
+    rt::print("\x1b[0m");
+
+    // Footer: cwd, then context estimate and model.
+    goto(FOOTER_ROW, 0);
+    rt::print("\x1b[2m/");
+    write_n(cwd, 40);
+    rt::print("\x1b[0m");
+    goto(FOOTER_ROW + 1, 0);
+    let tokens = tui.history_bytes / 4;
+    let window = 64000usize;
+    let pct_tenths = if window == 0 { 0 } else { tokens * 1000 / window };
+    rt::print("\x1b[2m");
+    rt::print_u64((pct_tenths / 10) as u64);
+    rt::print(".");
+    rt::print_u64((pct_tenths % 10) as u64);
+    rt::print("%/64k (auto)\x1b[0m");
+    let model_len = model.len().min(40);
+    let col = COLS.saturating_sub(model_len + 1);
+    goto(FOOTER_ROW + 1, col);
+    rt::print("\x1b[38;2;139;148;158m");
+    write_n(model, model_len);
+    rt::print("\x1b[0m");
+}
+
+pub enum Key {
+    Char(u8),
+    Enter,
+    Backspace,
+    Left,
+    Right,
+    Escape,
+    CtrlC,
+    CtrlD,
+    CtrlO,
+    Other,
+}
+
+pub fn read_key() -> Key {
+    let mut b = [0u8; 1];
+    if rt::read_raw(&mut b) <= 0 {
+        return Key::CtrlD;
+    }
+    match b[0] {
+        b'\n' | b'\r' => Key::Enter,
+        0x7f | 0x08 => Key::Backspace,
+        0x03 => Key::CtrlC,
+        0x04 => Key::CtrlD,
+        0x0f => Key::CtrlO,
+        0x1b => {
+            rt::sleep_ms(30);
+            let mut one = [0u8; 1];
+            if !rt::poll_key(&mut one) {
+                return Key::Escape;
+            }
+            if one[0] != b'[' {
+                return Key::Escape;
+            }
+            if !rt::poll_key(&mut one) {
+                return Key::Escape;
+            }
+            match one[0] {
+                b'C' => Key::Right,
+                b'D' => Key::Left,
+                _ => Key::Other,
+            }
+        }
+        ch if ch >= 0x20 && ch <= 0x7e => Key::Char(ch),
+        _ => Key::Other,
+    }
+}

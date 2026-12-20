@@ -4,8 +4,10 @@
 The kernel unpacks this multiboot module (QEMU -initrd) into the
 ramfs at boot, so programs are real files: /bin/shell, /bin/hello,
 /bin/pi, ... The proved-verdict ELFs from proved/ are used for
-shell/hello/bench/execer when present; the rest come from
-build/user/. Usage: mkinitramfs.py [output]
+hello/bench/execer when present. shell is packed from
+build/user/shell.elf after the help-text change (unproved until
+a new verdict). The rest come from build/user/.
+Usage: mkinitramfs.py [output]
 """
 import hashlib
 import io
@@ -17,7 +19,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build", "initramfs.tar")
 PROGRAMS = ["shell", "hello", "threads", "bench", "crash", "execer",
             "pi", "calc", "netping", "nethttp", "sh"]
-PROVED = {"shell", "hello", "bench", "execer"}
+PROVED = {"hello", "bench", "execer"}
 
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 with tarfile.open(OUT, "w", format=tarfile.USTAR_FORMAT) as tar:

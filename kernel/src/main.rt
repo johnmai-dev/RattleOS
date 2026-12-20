@@ -9,6 +9,7 @@
 mod abi;
 mod console;
 mod font;
+mod lockup;
 mod fs;
 mod gfx;
 mod irq;
@@ -67,6 +68,7 @@ fn main() {
             }
             None => {
                 console::kprint("RattleOS: cannot spawn shell\n");
+                console::write(b"RattleOS: cannot spawn shell\n");
                 sched::sleep_ms(1000);
             }
         }

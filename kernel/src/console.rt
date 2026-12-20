@@ -1,5 +1,5 @@
 // Console: COM1 serial mirrored to a framebuffer graphical console
-// (1024x768 Bochs VBE, JetBrains Mono 10x20 grayscale glyphs from
+// (2048x1536 Bochs VBE, JetBrains Mono 20x40 grayscale glyphs from
 // font.rt, SIL OFL 1.1) with VGA text fallback when no VBE exists.
 // Rendering, scrolling, cursor and ANSI handling are all Rattle.
 // Input ring fed by the keyboard and serial IRQs.
@@ -8,13 +8,15 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::{font, gfx, prim};
+use crate::{font, gfx, lockup, prim};
 
 const COM1: u16 = 0x3f8;
 const VGA: u64 = 0xb8000;
-const COLS: usize = 100; // (1024 - 2*8 margin) / 10
-const ROWS: usize = 37; // (768 - 2*8 margin) / 20
-const MARGIN: usize = 8;
+const FB_W: usize = 2048;
+const FB_H: usize = 1536;
+const COLS: usize = 100; // (2048 - 2*16 margin) / 20
+const ROWS: usize = 37; // (1536 - 2*16 margin) / 40
+const MARGIN: usize = 16;
 
 struct Console {
     col: usize,
@@ -26,6 +28,7 @@ struct Console {
     fb_pitch: usize,
     fb_on: bool,
     suspended: bool, // cube owns the framebuffer
+    mascot_y: i32, // boot mascot top offset; -10000 = hidden
     grid_ch: [[u8; COLS]; ROWS],
     grid_fg: [[u32; COLS]; ROWS],
     grid_bg: [[u32; COLS]; ROWS],
@@ -46,16 +49,17 @@ unsafe impl Sync for ConsoleCell {}
 static CONSOLE: ConsoleCell = ConsoleCell(UnsafeCell::new(Console {
     col: 0,
     row: 0,
-    fg: 0xe6edf3,
-    bg: 0x0d1117,
+    fg: 0xf0eee6,
+    bg: 0x141413,
     attr: 0,
     fb_addr: 0,
     fb_pitch: 0,
     fb_on: false,
     suspended: false,
+    mascot_y: -10000,
     grid_ch: [[b' '; COLS]; ROWS],
-    grid_fg: [[0xe6edf3; COLS]; ROWS],
-    grid_bg: [[0x0d1117; COLS]; ROWS],
+    grid_fg: [[0xf0eee6; COLS]; ROWS],
+    grid_bg: [[0x141413; COLS]; ROWS],
     grid_attr: [[0; COLS]; ROWS],
     cursor_col: 0,
     cursor_row: 0,
@@ -106,30 +110,31 @@ pub fn serial_try_getc() -> Option<u8> {
     }
 }
 
-/// ANSI palette (GitHub-dark inspired), index = VGA color number.
+/// ANSI palette (Claude warm dark), index = VGA color number.
 fn palette(idx: u8) -> u32 {
     match idx & 15 {
-        0 => 0x0d1117,
-        1 => 0x1f6feb,
-        2 => 0x3fb950,
-        3 => 0x39c5cf,
-        4 => 0xf85149,
-        5 => 0xbc8cff,
-        6 => 0xd29922,
-        7 => 0xe6edf3,
-        8 => 0x6e7681,
-        9 => 0x58a6ff,
-        10 => 0x56d364,
-        11 => 0x56d4dd,
-        12 => 0xff7b72,
-        13 => 0xd2a8ff,
-        14 => 0xe3b341,
-        _ => 0xffffff,
+        0 => 0x141413,
+        1 => 0x8a847a,
+        2 => 0xd97757,
+        3 => 0xc4b5a0,
+        4 => 0xc96442,
+        5 => 0xd97757,
+        6 => 0xd4a574,
+        7 => 0xf0eee6,
+        8 => 0xa39e93,
+        9 => 0xc8c2b6,
+        10 => 0xd97757,
+        11 => 0xe8e6dc,
+        12 => 0xe08a6a,
+        13 => 0xe0a090,
+        14 => 0xe8c9a0,
+        _ => 0xf0eee6,
     }
 }
 
-const DEFAULT_FG: u32 = 0xe6edf3;
-const DEFAULT_BG: u32 = 0x0d1117;
+const DEFAULT_FG: u32 = 0xf0eee6;
+const DEFAULT_BG: u32 = 0x141413;
+const ACCENT: u32 = 0xd97757;
 
 /// xterm 256-color palette entry as RGB.
 fn color256(n: u32) -> u32 {
@@ -264,8 +269,8 @@ fn draw_cursor(c: &mut Console) {
         let x0 = MARGIN + c.col * font::CELL_W;
         let y0 = MARGIN + c.row * font::CELL_H + font::CELL_H - 2;
         for gx in 0..font::CELL_W {
-            fb_pixel(c, x0 + gx, y0, palette(10));
-            fb_pixel(c, x0 + gx, y0 + 1, palette(10));
+            fb_pixel(c, x0 + gx, y0, ACCENT);
+            fb_pixel(c, x0 + gx, y0 + 1, ACCENT);
         }
     } else {
         let pos = (c.row.min(24) * 80 + c.col.min(79)) as u16;
@@ -276,6 +281,156 @@ fn draw_cursor(c: &mut Console) {
     }
 }
 
+// Moose mascot, scheme 3: one-line cream stroke and terracotta eye.
+// Path matches assets/mascot.svg, sampled to a 360x338 polyline.
+// Drawn centered at the top of the boot console above the shell
+// wordmark; scrolls with the text. Serial log is unaffected.
+const MASCOT_PTS: [(i32, i32); 107] = [(142,170),(127,168),(107,165),(90,159),(74,152),(61,142),(51,130),(43,115),(38,100),(35,84),(35,69),(38,55),(42,45),(48,45),(54,56),(60,64),(65,57),(70,45),(76,46),(81,59),(87,68),(93,61),(100,50),(106,52),(110,69),(115,80),(121,74),(129,63),(134,66),(138,83),(143,96),(150,92),(158,84),(163,87),(167,102),(172,117),(179,129),(187,138),(199,139),(215,131),(232,122),(249,113),(265,104),(277,93),(286,79),(289,71),(284,76),(274,84),(268,83),(264,70),(261,62),(256,71),(250,84),(245,85),(239,74),(234,68),(230,77),(227,92),(222,95),(216,87),(210,83),(206,93),(203,109),(207,126),(217,144),(230,162),(244,180),(259,196),(271,211),(280,225),(285,237),(283,248),(276,258),(265,263),(250,264),(236,266),(225,273),(216,282),(-1,-1),(170,168),(160,174),(146,181),(133,185),(118,186),(106,185),(97,178),(90,170),(-1,-1),(162,201),(161,215),(160,236),(162,258),(167,283),(172,297),(179,287),(186,268),(195,265),(205,275),(213,285),(-1,-1),(250,239),(251,245),(253,254),(258,259),(267,260),(273,260),(-1,-1)];
+const MASCOT_EYE: (i32, i32) = (215, 184);
+const MASCOT_OX: i32 = 332; // (1024 - 360) / 2
+const MASCOT_CREAM: u32 = 0xfaf9f5; // lockup white, paired with clay
+
+fn isqrt_i32(n: i32) -> i32 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+fn dist2_seg(px: i32, py: i32, ax: i32, ay: i32, bx: i32, by: i32) -> i64 {
+    let vx = (bx - ax) as i64;
+    let vy = (by - ay) as i64;
+    let wx = (px - ax) as i64;
+    let wy = (py - ay) as i64;
+    let c1 = wx * vx + wy * vy;
+    if c1 <= 0 {
+        return wx * wx + wy * wy;
+    }
+    let c2 = vx * vx + vy * vy;
+    if c2 <= 0 || c2 <= c1 {
+        let dx = (px - bx) as i64;
+        let dy = (py - by) as i64;
+        return dx * dx + dy * dy;
+    }
+    let w2 = wx * wx + wy * wy;
+    w2 - (c1 * c1) / c2
+}
+
+fn mascot_cover(c: &Console, x: i32, y: i32, rgb: u32, alpha: u8) {
+    if x < 0 || y < 0 || x >= FB_W as i32 || y >= FB_H as i32 || alpha == 0 {
+        return;
+    }
+    if alpha >= 250 {
+        fb_pixel(c, x as usize, y as usize, rgb);
+        return;
+    }
+    let addr = c.fb_addr + ((y as usize) * c.fb_pitch + (x as usize) * 4) as u64;
+    let bg = unsafe { prim::mmio_read32(addr) };
+    fb_pixel(c, x as usize, y as usize, blend(rgb, bg, alpha));
+}
+
+fn stroke_coverage(d: i32, radius: i32) -> u8 {
+    let inner = (radius - 1).max(0);
+    let outer = radius + 1;
+    if d <= inner {
+        255
+    } else if d >= outer {
+        0
+    } else {
+        let span = (outer - inner).max(1);
+        (((outer - d) * 255) / span) as u8
+    }
+}
+
+fn stroke_segment(c: &Console, x0: i32, y0: i32, x1: i32, y1: i32, rgb: u32, radius: i32) {
+    let pad = radius + 2;
+    let min_x = (x0.min(x1) - pad).max(0);
+    let max_x = (x0.max(x1) + pad).min(1023);
+    let min_y = (y0.min(y1) - pad).max(0);
+    let max_y = (y0.max(y1) + pad).min(767);
+    let outer2 = ((radius + 1) * (radius + 1)) as i64;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let d2 = dist2_seg(x, y, x0, y0, x1, y1);
+            if d2 < outer2 {
+                let alpha = stroke_coverage(isqrt_i32(d2 as i32), radius);
+                mascot_cover(c, x, y, rgb, alpha);
+            }
+        }
+    }
+}
+
+fn fill_circle_aa(c: &Console, cx: i32, cy: i32, radius: i32, rgb: u32) {
+    let pad = radius + 2;
+    let outer2 = ((radius + 1) * (radius + 1)) as i64;
+    for y in (cy - pad).max(0)..=(cy + pad).min(767) {
+        for x in (cx - pad).max(0)..=(cx + pad).min(1023) {
+            let dx = (x - cx) as i64;
+            let dy = (y - cy) as i64;
+            let d2 = dx * dx + dy * dy;
+            if d2 < outer2 {
+                let alpha = stroke_coverage(isqrt_i32(d2 as i32), radius);
+                mascot_cover(c, x, y, rgb, alpha);
+            }
+        }
+    }
+}
+
+fn draw_glyph_scaled(c: &Console, ch: u8, x: i32, y: i32, scale: i32, rgb: u32) {
+    if !(0x20..=0x7e).contains(&ch) {
+        return;
+    }
+    let glyph = &font::GLYPHS[(ch - font::FIRST) as usize];
+    for gy in 0..font::CELL_H as i32 {
+        for gx in 0..font::CELL_W as i32 {
+            let alpha = glyph[(gy as usize) * font::CELL_W + gx as usize];
+            if alpha == 0 {
+                continue;
+            }
+            for oy in 0..scale {
+                for ox in 0..scale {
+                    mascot_cover(c, x + gx * scale + ox, y + gy * scale + oy, rgb, alpha);
+                }
+            }
+        }
+    }
+}
+
+fn draw_tracked(c: &Console, text: &[u8], y: i32, scale: i32, tracking: i32, rgb: u32) {
+    let advance = font::CELL_W as i32 * scale + tracking;
+    let width = text.len() as i32 * advance - tracking;
+    let mut x = (FB_W as i32 - width) / 2;
+    for &ch in text {
+        draw_glyph_scaled(c, ch, x, y, scale, rgb);
+        x += advance;
+    }
+}
+
+fn draw_mascot(c: &Console) {
+    // One centered lockup: smooth mark, wordmark, caption.
+    if !c.fb_on || c.suspended || c.mascot_y <= -lockup::H {
+        return;
+    }
+    let ox = (FB_W as i32 - lockup::W) / 2;
+    let oy = c.mascot_y;
+    for &(px, py, alpha, kind) in lockup::PIXELS.iter() {
+        let rgb = if kind == 1 {
+            ACCENT
+        } else if kind == 2 {
+            0xa39e93
+        } else {
+            MASCOT_CREAM
+        };
+        mascot_cover(c, ox + px as i32, oy + py as i32, rgb, alpha);
+    }
+}
+
 fn redraw_all(c: &mut Console) {
     if !c.fb_on || c.suspended {
         return;
@@ -283,8 +438,8 @@ fn redraw_all(c: &mut Console) {
     c.cursor_drawn = false;
     // clear margins/background
     let bg = DEFAULT_BG;
-    for y in 0..768usize {
-        for x in 0..1024usize {
+    for y in 0..FB_H {
+        for x in 0..FB_W {
             fb_pixel(c, x, y, bg);
         }
     }
@@ -295,6 +450,7 @@ fn redraw_all(c: &mut Console) {
             }
         }
     }
+    draw_mascot(c);
     draw_cursor(c);
 }
 
@@ -322,6 +478,7 @@ fn cell_put(c: &mut Console, col: usize, row: usize, ch: u8) {
 }
 
 fn scroll(c: &mut Console) {
+    c.mascot_y -= font::CELL_H as i32; // mascot scrolls with text
     for row in 1..ROWS {
         c.grid_ch[row - 1] = c.grid_ch[row];
         c.grid_fg[row - 1] = c.grid_fg[row];
@@ -351,6 +508,9 @@ fn scroll(c: &mut Console) {
         }
         for col in 0..COLS {
             draw_cell(c, col, ROWS - 1);
+        }
+        if c.mascot_y > -lockup::H {
+            redraw_all(c);
         }
     } else if c.fb_on {
         redraw_all(c);
@@ -523,6 +683,7 @@ fn screen_putc(c: &mut Console, ch: u8) {
 }
 
 fn clear_screen(c: &mut Console) {
+    c.mascot_y = -10000; // explicit clear hides the boot mascot
     for row in 0..ROWS {
         c.grid_ch[row] = [b' '; COLS];
         c.grid_fg[row] = [c.fg; COLS];
@@ -552,7 +713,7 @@ pub fn suspend() {
 pub fn restore() {
     let c = console();
     c.suspended = false;
-    if let Some(fb) = gfx::vbe_init(1024, 768) {
+    if let Some(fb) = gfx::vbe_init(FB_W as u16, FB_H as u16) {
         c.fb_addr = fb.addr;
         c.fb_pitch = fb.pitch;
         c.fb_on = true;
@@ -567,12 +728,14 @@ pub fn init() {
     let flags = prim::irq_save();
     let c = console();
     // graphical console when Bochs VBE is present (QEMU default)
-    if let Some(fb) = gfx::vbe_init(1024, 768) {
+    if let Some(fb) = gfx::vbe_init(FB_W as u16, FB_H as u16) {
         c.fb_addr = fb.addr;
         c.fb_pitch = fb.pitch;
         c.fb_on = true;
     }
     clear_screen(c);
+    c.mascot_y = 296;
+    draw_mascot(c);
     draw_cursor(c);
     prim::irq_restore(flags);
 }
@@ -585,39 +748,52 @@ pub fn clear() {
 /// Callers run with interrupts off (syscall path) or take irq_save.
 static SERIAL_ESC: AtomicUsize = AtomicUsize::new(0); // 0 normal, 1 ESC, 2 CSI
 
+fn serial_filter_putc(ch: u8) {
+    // Serial log stays plain text: ANSI escapes go to the screen
+    // only, so test assertions and pi serial output are
+    // unaffected by color.
+    let st = SERIAL_ESC.load(Ordering::SeqCst);
+    match st {
+        1 => SERIAL_ESC.store(if ch == b'[' { 2 } else { 0 }, Ordering::SeqCst),
+        2 => {
+            if (0x40..=0x7e).contains(&ch) {
+                SERIAL_ESC.store(0, Ordering::SeqCst);
+            }
+        }
+        _ => {
+            if ch == 0x1b {
+                SERIAL_ESC.store(1, Ordering::SeqCst);
+            } else {
+                if ch == b'\n' {
+                    serial_putc(b'\r');
+                }
+                serial_putc(ch);
+            }
+        }
+    }
+}
+
 pub fn write(bytes: &[u8]) {
     let c = console();
     for &ch in bytes {
-        // Serial log stays plain text: ANSI escapes go to the screen
-        // only, so test assertions and pi serial output are
-        // unaffected by color.
-        let st = SERIAL_ESC.load(Ordering::SeqCst);
-        match st {
-            1 => SERIAL_ESC.store(if ch == b'[' { 2 } else { 0 }, Ordering::SeqCst),
-            2 => {
-                if (0x40..=0x7e).contains(&ch) {
-                    SERIAL_ESC.store(0, Ordering::SeqCst);
-                }
-            }
-            _ => {
-                if ch == 0x1b {
-                    SERIAL_ESC.store(1, Ordering::SeqCst);
-                } else {
-                    if ch == b'\n' {
-                        serial_putc(b'\r');
-                    }
-                    serial_putc(ch);
-                }
-            }
-        }
+        serial_filter_putc(ch);
         screen_putc(c, ch);
     }
     draw_cursor(c);
 }
 
+/// Kernel diagnostics: serial only, so the first shell screen stays
+/// a designed welcome instead of a boot log.
+pub fn kwrite(bytes: &[u8]) {
+    serial_init();
+    for &ch in bytes {
+        serial_filter_putc(ch);
+    }
+}
+
 pub fn kprint(s: &str) {
     let flags = prim::irq_save();
-    write(s.as_bytes());
+    kwrite(s.as_bytes());
     prim::irq_restore(flags);
 }
 
@@ -683,7 +859,7 @@ pub fn kprint_u64(mut v: u64) {
         v /= 10;
     }
     let flags = prim::irq_save();
-    write(&buf[i..]);
+    kwrite(&buf[i..]);
     prim::irq_restore(flags);
 }
 pub fn kprint_i64(v: i64) {
@@ -702,7 +878,7 @@ pub fn kprint_hex(v: u64) {
         if n != 0 || started || i == 0 {
             started = true;
             let flags = prim::irq_save();
-            write(&[b"0123456789abcdef"[n]]);
+            kwrite(&[b"0123456789abcdef"[n]]);
             prim::irq_restore(flags);
         }
     }
