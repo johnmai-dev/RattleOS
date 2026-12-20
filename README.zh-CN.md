@@ -8,9 +8,9 @@
 
 用 Rattle 从零写成的操作系统。
 
-> 研究预览。欢迎任何形式的贡献。
-
 </div>
+
+> <small>研究预览。欢迎任何形式的贡献。</small>
 
 ![RattleOS 启动画面](tests/screenshot.png)
 

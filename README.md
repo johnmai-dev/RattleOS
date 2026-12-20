@@ -8,9 +8,9 @@
 
 A from-scratch operating system, written in Rattle.
 
-> Research preview. Contributions of any kind are welcome.
-
 </div>
+
+> <small>Research preview. Contributions of any kind are welcome.</small>
 
 ![RattleOS boot screen](tests/screenshot.png)
 
