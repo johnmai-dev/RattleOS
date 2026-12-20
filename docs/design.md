@@ -149,6 +149,25 @@ goals). Everything else (network, TLS, pi, sh, console) is
 unproved. Re-running the pipeline (`tools/proved/`) needs a
 large-memory host — core theorem peaked at ~5.3 GiB RSS.
 
+
+## Layout
+
+```
+kernel/src/   kernel (console, sched, proc, fs, net, syscall)
+stub/         kernel asm machine boundary
+user/rt/      rattleos-rt user runtime (core+alloc)
+user/shell/   login shell and cube
+user/sh/      bash-subset shell
+user/pi/      coding agent and TLS 1.3
+user/*/       hello, bench, calc, and the other user programs
+proved/       proved ELFs and axioms
+licenses/     JetBrains Mono license (OFL)
+assets/       logo and lockup sources
+tools/        build, run, and test
+tests/        screenshots
+docs/         this document
+```
+
 ## Limitations
 
 Single CPU, no SMP/disk/demand paging; user pages RWX, `mprotect`
