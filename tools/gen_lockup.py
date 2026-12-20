@@ -164,18 +164,7 @@ def main():
     lines.append("];")
     open(out, "w").write("\n".join(lines) + "\n")
 
-    preview = Image.new("RGB", (width, height), (20, 20, 19))
-    colors = {0: (250, 249, 245), 1: (217, 119, 87), 2: (163, 158, 147)}
-    pp = preview.load()
-    for x, y, alpha, kind in pixels:
-        fg = colors[kind]
-        bg = (20, 20, 19)
-        a = alpha / 255
-        pp[x, y] = tuple(int(fg[i] * a + bg[i] * (1 - a)) for i in range(3))
-    preview_path = os.path.join(ROOT, "assets", "lockup-preview.png")
-    preview.save(preview_path)
     print(f"wrote {out}: {width}x{height}, {len(pixels)} pixels")
-    print(f"preview {preview_path}")
 
 
 if __name__ == "__main__":
