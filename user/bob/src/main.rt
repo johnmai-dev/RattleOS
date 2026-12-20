@@ -1,0 +1,73 @@
+// Bob on RattleOS: 3D modeling, lighting and rendering, ported from Bndrwe/bob.
+// Bob is MIT-licensed; see user/bob/LICENSE.
+// The modeling and path tracer are bob's Rattle sources. std I/O is replaced
+// by rattleos-rt because RattleOS user programs have no std and no Linux ABI.
+#![dialect(Rust)]
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+use crate::string::String;
+
+/// Concatenates its pieces into a `String`, one call to `text::Piece::put` for each.
+macro_rules! cat {
+    ($($piece:expr),* $(,)?) => {{
+        #[allow(unused_imports)]
+        use crate::text::Piece as _;
+        let mut out = String::new();
+        $( ($piece).put_to(&mut out); )*
+        out
+    }};
+}
+
+/// Appends its pieces to a `String`, with no `String` in between.
+macro_rules! put {
+    ($out:expr, $($piece:expr),* $(,)?) => {{
+        #[allow(unused_imports)]
+        use crate::text::Piece as _;
+        let out: &mut String = &mut $out;
+        $( ($piece).put_to(out); )*
+    }};
+}
+
+macro_rules! vec {
+    () => { alloc::vec::Vec::new() };
+    ($elem:expr; $n:expr) => {{
+        let mut v = alloc::vec::Vec::new();
+        let mut i = 0usize;
+        let n = $n;
+        let item = $elem;
+        while i < n {
+            v.push(item.clone());
+            i += 1;
+        }
+        v
+    }};
+    ($($x:expr),+ $(,)?) => {{
+        let mut v = alloc::vec::Vec::new();
+        $(v.push($x);)+
+        v
+    }};
+}
+
+mod at;
+mod cli;
+mod conv;
+mod csg;
+mod export;
+mod host;
+mod kernel;
+mod lang;
+mod math;
+mod mesh;
+mod ops;
+mod real;
+mod render;
+mod string;
+mod text;
+
+#[unconfined]
+fn main() {
+    cli::run();
+    rt::exit(0);
+}

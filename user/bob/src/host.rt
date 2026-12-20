@@ -1,0 +1,281 @@
+// RattleOS replacements for the std I/O, time, and formatting bob uses.
+use crate::string::String;
+use alloc::vec::Vec;
+
+pub fn push_usize(out: &mut String, mut n: u64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = 20usize;
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    while i < 20 {
+        out.push(buf[i] as char);
+        i += 1;
+    }
+}
+
+pub fn push_i64(out: &mut String, n: i64) {
+    if n < 0 {
+        out.push('-');
+        push_usize(out, (n as u64).wrapping_neg());
+    } else {
+        push_usize(out, n as u64);
+    }
+}
+
+pub fn push_f64(out: &mut String, x: f64) {
+    if x.is_nan() {
+        out.push_str("NaN");
+        return;
+    }
+    if x.is_infinite() {
+        out.push_str(if x < 0.0 { "-inf" } else { "inf" });
+        return;
+    }
+    // Enough digits for bob's JSON and messages, without std fmt.
+    let neg = x < 0.0;
+    let mut v = if neg { -x } else { x };
+    if neg {
+        out.push('-');
+    }
+    let whole = v as u64;
+    push_usize(out, whole);
+    v -= whole as f64;
+    if v <= 0.0 {
+        return;
+    }
+    out.push('.');
+    let mut n = 0;
+    while n < 12 && v > 0.0 {
+        v *= 10.0;
+        let d = v as u64;
+        out.push((b'0' + (d % 10) as u8) as char);
+        v -= d as f64;
+        n += 1;
+    }
+    // Trim trailing zeros left by the fixed digit budget.
+    while out.as_bytes().last() == Some(&b'0') {
+        out.pop();
+    }
+    if out.as_bytes().last() == Some(&b'.') {
+        out.pop();
+    }
+}
+
+pub fn push_fixed(out: &mut String, x: f64, decimals: usize) {
+    if x.is_nan() || x.is_infinite() {
+        push_f64(out, x);
+        return;
+    }
+    let neg = x < 0.0;
+    let mut v = if neg { -x } else { x };
+    if neg {
+        out.push('-');
+    }
+    let mut scale = 1u64;
+    let mut i = 0usize;
+    while i < decimals {
+        scale *= 10;
+        i += 1;
+    }
+    let scaled = (v * scale as f64 + 0.5) as u64;
+    let whole = if scale == 0 { scaled } else { scaled / scale };
+    let frac = if scale == 0 { 0 } else { scaled % scale };
+    push_usize(out, whole);
+    if decimals == 0 {
+        return;
+    }
+    out.push('.');
+    let mut div = scale / 10;
+    let mut left = decimals;
+    while left > 0 {
+        let d = if div == 0 { 0 } else { (frac / div) % 10 };
+        out.push((b'0' + d as u8) as char);
+        if div > 0 {
+            div /= 10;
+        }
+        left -= 1;
+    }
+}
+
+fn write_fd(fd: i64, bytes: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let n = rt::write(fd, &bytes[off..]);
+        if n <= 0 {
+            return false;
+        }
+        off += n as usize;
+    }
+    true
+}
+
+pub fn say(s: &str) {
+    if !write_fd(1, s.as_bytes()) {
+        rt::write_bytes(s.as_bytes());
+    }
+}
+
+pub fn complain(s: &str) {
+    if !write_fd(2, s.as_bytes()) {
+        rt::write_bytes(s.as_bytes());
+    }
+}
+
+pub fn read_all(fd: i64) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = rt::read(fd, &mut buf);
+        if n == -11 {
+            rt::sleep_ms(5);
+            continue;
+        }
+        if n < 0 {
+            return Err(String::from("read failed"));
+        }
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    Ok(out)
+}
+
+pub fn read_stdin() -> Result<String, String> {
+    let data = read_all(0)?;
+    Ok(String::from_utf8_lossy(&data))
+}
+
+pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    let fd = rt::open(path, rt::OPEN_READ);
+    if fd < 0 {
+        return Err(crate::text::st("not found"));
+    }
+    let data = read_all(fd);
+    rt::close(fd);
+    data
+}
+
+pub fn read_text(path: &str) -> Result<String, String> {
+    let data = read_file(path)?;
+    Ok(String::from_utf8_lossy(&data))
+}
+
+pub fn write_file(path: &str, data: &[u8], append: bool) -> Result<(), String> {
+    let flags = if append { rt::OPEN_APPEND } else { rt::OPEN_WRITE };
+    let fd = rt::open(path, flags);
+    if fd < 0 {
+        return Err(String::from("open failed"));
+    }
+    let ok = write_fd(fd, data);
+    rt::close(fd);
+    if ok { Ok(()) } else { Err(String::from("write failed")) }
+}
+
+pub fn args() -> Vec<String> {
+    let mut out = Vec::new();
+    let n = rt::argc();
+    let mut i = 0usize;
+    while i < n {
+        let mut buf = [0u8; 4096];
+        let k = rt::arg_copy(i, &mut buf);
+        out.push(String::from_utf8_lossy(&buf[..k]));
+        i += 1;
+    }
+    // RattleOS shells pass the whole command tail as argv[1].
+    if out.len() == 2 {
+        let tail = out[1].clone();
+        if tail.as_bytes().iter().any(|b| *b == b' ') {
+            out.pop();
+            let bytes = tail.as_bytes();
+            let mut start = 0usize;
+            let mut j = 0usize;
+            while j <= bytes.len() {
+                if j == bytes.len() || bytes[j] == b' ' {
+                    if j > start {
+                        out.push(String::from_utf8_lossy(&bytes[start..j]));
+                    }
+                    start = j + 1;
+                }
+                j += 1;
+            }
+        }
+    }
+    out
+}
+
+pub fn now_ms() -> u64 {
+    rt::time_ms()
+}
+
+/// Paint an RGB picture on the RattleOS framebuffer, scaled to fit.
+/// The image stays up until a key arrives or twelve seconds pass, so a
+/// QEMU screendump can catch the model after bob returns the PNG.
+pub fn show_rgb(w: usize, h: usize, rgb: &[u8]) {
+    if w == 0 || h == 0 || rgb.len() < w.saturating_mul(h).saturating_mul(3) {
+        return;
+    }
+    let Some(fb) = rt::fb_acquire() else { return; };
+    let fw = fb.width as usize;
+    let fh = fb.height as usize;
+    let pitch = fb.pitch;
+    let mut y = 0usize;
+    while y < fh {
+        let mut x = 0usize;
+        while x < fw {
+            rt::poke32(fb.addr + (y as u64) * pitch + (x as u64) * 4, 0x0014_1413);
+            x += 1;
+        }
+        y += 1;
+    }
+    // Fit the whole picture on the framebuffer. Integer upscale stays
+    // sharp for small previews; larger renders are sampled down to fit.
+    let mut dw = fw;
+    let mut dh = h.saturating_mul(fw) / w;
+    if dh > fh {
+        dh = fh;
+        dw = w.saturating_mul(fh) / h;
+    }
+    if dw == 0 {
+        dw = 1;
+    }
+    if dh == 0 {
+        dh = 1;
+    }
+    let ox = (fw - dw) / 2;
+    let oy = (fh - dh) / 2;
+    y = 0;
+    while y < dh {
+        let sy = (y.saturating_mul(h) / dh).min(h - 1);
+        let mut x = 0usize;
+        while x < dw {
+            let sx = (x.saturating_mul(w) / dw).min(w - 1);
+            let i = (sy * w + sx) * 3;
+            let color = ((rgb[i] as u32) << 16) | ((rgb[i + 1] as u32) << 8) | (rgb[i + 2] as u32);
+            rt::poke32(
+                fb.addr + ((oy + y) as u64) * pitch + ((ox + x) as u64) * 4,
+                color,
+            );
+            x += 1;
+        }
+        y += 1;
+    }
+    rt::raw_mode(true);
+    let start = rt::time_ms();
+    let mut key = [0u8; 1];
+    while rt::time_ms().saturating_sub(start) < 12000 {
+        if rt::poll_key(&mut key) {
+            break;
+        }
+        rt::sleep_ms(20);
+    }
+    rt::raw_mode(false);
+    rt::fb_release();
+}

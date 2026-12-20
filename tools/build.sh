@@ -15,7 +15,7 @@ mkdir -p "$BUILD/lib" "$BUILD/user"
 LIBCRATES="core os access heap global alloc"
 declare -A DEPS=( [core]="" [os]="core" [access]="core os" \
   [heap]="core access os" [global]="core" [alloc]="core global" )
-USER_PROGRAMS="shell hello threads bench crash execer agent mcpserve calc netping nethttp ping curl sh"
+USER_PROGRAMS="shell hello threads bench crash execer agent mcpserve bobmcp calc netping nethttp ping curl sh bob"
 
 if [ ! -x "$RATTLE_BIN" ]; then
   echo "rattle compiler not found at $RATTLE_BIN (see README.md)" >&2

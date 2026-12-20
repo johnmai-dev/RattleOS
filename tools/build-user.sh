@@ -40,8 +40,12 @@ for prog in "$@"; do
     $ifaces \
     --interface "$BUILD/user/rt.rti" --codegen-interface "$BUILD/user/rt.rtc" \
     "user/$prog/src/main.rt"
+  o3=""
+  if [ "$prog" = bob ]; then
+    o3="-O3"
+  fi
   "$RATTLE_BIN" object --crate-name "$prog" \
-    --output "$BUILD/user/$prog.rts" "$BUILD/user/$prog.rtb" \
+    --output "$BUILD/user/$prog.rts" $o3 "$BUILD/user/$prog.rtb" \
     $exports "$BUILD/user/rt.rtg"
   "$RATTLE_BIN" imports --crate-name "$prog" \
     --output "$BUILD/user/$prog-imports.o" \

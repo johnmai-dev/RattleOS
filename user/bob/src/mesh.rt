@@ -1,0 +1,1752 @@
+use crate::string::String;
+use alloc::vec::Vec;
+// Polygon meshes, primitives and mesh diagnostics.
+
+use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
+use crate::at::{At, AtMut};
+use crate::math::*;
+use crate::render::value_noise;
+use crate::text::{is, st};
+
+/// A picture read from a file, linear RGB, top row first.
+#[derive(Drop, Clone)]
+pub struct Img {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<V3>,
+}
+
+#[derive(Drop)]
+pub struct Material {
+    pub name: String,
+    pub color: V3,
+    pub alpha: Real,
+    pub metallic: Real,
+    pub roughness: Real,
+    pub emissive: V3,
+    pub emission_strength: Real,
+    pub transmission: Real,
+    pub ior: Real,
+    /// Absorption distance for transmission: light takes on `color` after this many metres
+    /// inside. 0 tints once per surface crossed.
+    pub depth: Real,
+    pub clearcoat: Real,
+    pub sheen: Real,
+    /// Procedural shader: "" | checker | noise | marble | wood | gradient | brick | voronoi | wave | stripes
+    pub shader: String,
+    /// `shader` as one of the SH_ kinds: 0 = none, SH_OTHER = a name Bob has no pattern for.
+    pub sk: u8,
+    pub color2: V3,
+    pub shader_scale: Real,
+    /// Bump strength from the procedural pattern.
+    pub bump: Real,
+    /// Snow line (world z) of the alpine shader; 0 = 35% above the part's middle. Wood shader:
+    /// plank width in metres (0 = one solid board).
+    pub snow: Real,
+    /// Windows shader: fraction of windows lit. Other shaders: > 0 makes only the light
+    /// parts of the pattern glow.
+    pub lit: Real,
+    /// Surface finish: x = radius in metres over which hard edges shade as rounded (0 =
+    /// render(round=)), y = use marks (smudges, uneven gloss, fine grain) 0..1, z = dirt 0..1.
+    pub fx: V3,
+    /// Metal edge tint (Gulbrandsen 2014): reflectance near grazing angles; zero = Schlick.
+    pub edge: V3,
+    /// Brushed metal: 0..1 anisotropy of the roughness, grooves along the part's height.
+    pub aniso: Real,
+    /// Photo textures: colour, roughness and height pictures, each 1 + its index in
+    /// `Scene::tex` (0 = none), boxed onto the surface in world space in tiles `tscale` metres
+    /// wide.
+    pub tscale: Real,
+    pub ti: [u8; 3],
+    /// Subsurface scattering: weight 0..1 of the random walk that replaces the diffuse lobe,
+    /// mean free path per channel in metres, and colour (zero = `color`).
+    pub sss: Real,
+    pub sss_radius: V3,
+    pub sss_color: V3,
+}
+
+impl Clone for Material {
+    /// Field by field, with the two names copied through `st` (a derived clone inlines an
+    /// allocation and a copy for each at every call). A new field goes here too.
+    #[inline(never)]
+    fn clone(&self) -> Material {
+        Material {
+            name: st(&self.name),
+            color: self.color,
+            alpha: self.alpha,
+            metallic: self.metallic,
+            roughness: self.roughness,
+            emissive: self.emissive,
+            emission_strength: self.emission_strength,
+            transmission: self.transmission,
+            ior: self.ior,
+            depth: self.depth,
+            clearcoat: self.clearcoat,
+            sheen: self.sheen,
+            shader: st(&self.shader),
+            sk: self.sk,
+            color2: self.color2,
+            shader_scale: self.shader_scale,
+            bump: self.bump,
+            snow: self.snow,
+            lit: self.lit,
+            fx: self.fx,
+            edge: self.edge,
+            aniso: self.aniso,
+            tscale: self.tscale,
+            ti: self.ti,
+            sss: self.sss,
+            sss_radius: self.sss_radius,
+            sss_color: self.sss_color,
+        }
+    }
+}
+
+pub const SH_CHECKER: u8 = 1;
+pub const SH_NOISE: u8 = 2;
+pub const SH_MARBLE: u8 = 3;
+pub const SH_WOOD: u8 = 4;
+pub const SH_GRADIENT: u8 = 5;
+pub const SH_BRICK: u8 = 6;
+pub const SH_VORONOI: u8 = 7;
+pub const SH_WAVE: u8 = 8;
+pub const SH_STRIPES: u8 = 9;
+pub const SH_ALPINE: u8 = 10;
+pub const SH_WINDOWS: u8 = 11;
+pub const SH_RIPPLE: u8 = 12;
+pub const SH_OTHER: u8 = 13;
+
+/// The name of shader kind `k` (SH_CHECKER..=SH_RIPPLE): the one copy of each name.
+#[inline(never)]
+pub fn shader_name(k: u8) -> &'static str {
+    match k {
+        SH_CHECKER => "checker",
+        SH_NOISE => "noise",
+        SH_MARBLE => "marble",
+        SH_WOOD => "wood",
+        SH_GRADIENT => "gradient",
+        SH_BRICK => "brick",
+        SH_VORONOI => "voronoi",
+        SH_WAVE => "wave",
+        SH_STRIPES => "stripes",
+        SH_ALPINE => "alpine",
+        SH_WINDOWS => "windows",
+        SH_RIPPLE => "ripple",
+        _ => "",
+    }
+}
+
+/// The SH_ kind of shader name `s`: 0 for "", SH_OTHER for a name without a pattern.
+#[inline(never)]
+pub fn shader_kind(s: &str) -> u8 {
+    if s.is_empty() {
+        return 0;
+    }
+    let mut k = SH_CHECKER;
+    while k < SH_OTHER && !is(shader_name(k), s) {
+        k += 1;
+    }
+    k
+}
+
+impl Material {
+    /// Sets the procedural shader by name.
+    #[inline(never)]
+    pub fn set_shader(&mut self, s: &str) {
+        self.shader = st(s);
+        self.sk = shader_kind(s);
+    }
+
+    /// Sets the procedural shader by kind (SH_CHECKER..=SH_RIPPLE).
+    #[inline(never)]
+    pub fn set_shader_kind(&mut self, k: u8) {
+        self.shader = st(shader_name(k));
+        self.sk = k;
+    }
+
+    #[inline(never)]
+    pub fn default_mat() -> Material {
+        Material {
+            name: st("default"),
+            color: vf(0.8, 0.8, 0.8),
+            alpha: rl(1.0),
+            metallic: rl(0.0),
+            roughness: rl(0.5),
+            emissive: V3::zero(),
+            emission_strength: rl(1.0),
+            transmission: rl(0.0),
+            ior: rl(1.45),
+            depth: rl(0.0),
+            clearcoat: rl(0.0),
+            sheen: rl(0.0),
+            shader: String::new(),
+            sk: 0,
+            color2: vf(0.1, 0.1, 0.1),
+            shader_scale: rl(4.0),
+            bump: rl(0.0),
+            snow: rl(0.0),
+            lit: rl(0.0),
+            fx: V3::zero(),
+            edge: V3::zero(),
+            aniso: rl(0.0),
+            tscale: rl(1.0),
+            ti: [0; 3],
+            sss: rl(0.0),
+            sss_radius: vf(0.003, 0.0015, 0.001),
+            sss_color: V3::zero(),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Mesh {
+    pub verts: Vec<V3>,
+    pub faces: Vec<Vec<u32>>,
+    pub mat: Material,
+    /// Smooth-shading crease angle in degrees, 0 = flat.
+    pub smooth: Real,
+}
+
+impl Clone for Mesh {
+    /// Field by field and out of line: a derived clone is inlined at every use.
+    #[inline(never)]
+    fn clone(&self) -> Mesh {
+        Mesh { verts: self.verts.clone(), faces: self.faces.clone(), mat: self.mat.clone(), smooth: self.smooth }
+    }
+}
+
+impl Mesh {
+    #[inline(never)]
+    pub fn new() -> Mesh {
+        Mesh { verts: Vec::new(), faces: Vec::new(), mat: Material::default_mat(), smooth: rl(0.0) }
+    }
+
+    /// Turns every face over if the solid is inside out (negative volume).
+    #[inline(never)]
+    pub fn orient(&mut self) {
+        if self.volume() < rl(0.0) {
+            for f in self.faces.iter_mut() {
+                f.reverse();
+            }
+        }
+    }
+
+    /// Adds a face of four corners.
+    #[inline(never)]
+    pub fn quad(&mut self, a: u32, b: u32, c: u32, d: u32) {
+        self.faces.push(vec![a, b, c, d]);
+    }
+
+    /// Adds a triangle.
+    #[inline(never)]
+    pub fn tri(&mut self, a: u32, b: u32, c: u32) {
+        self.faces.push(vec![a, b, c]);
+    }
+
+    #[inline(never)]
+    pub fn add_vert(&mut self, p: V3) -> u32 {
+        self.verts.push(p);
+        (self.verts.len() - 1).u32()
+    }
+
+    pub fn append(&mut self, o: &Mesh) {
+        let base = self.verts.len().u32();
+        for p in &o.verts {
+            self.verts.push(*p);
+        }
+        for f in &o.faces {
+            let mut nf = Vec::with_capacity(f.len());
+            for i in f {
+                nf.push((*i).plus(base));
+            }
+            self.faces.push(nf);
+        }
+    }
+
+    #[inline(never)]
+    pub fn transform(&mut self, m: &Mat) {
+        let mut i = 0;
+        while i < self.verts.len() {
+            self.verts[i] = m.point(self.verts[i]);
+            i += 1;
+        }
+        if m.det() < rl(0.0) {
+            for f in self.faces.iter_mut() {
+                f.reverse();
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub fn transformed(&self, m: &Mat) -> Mesh {
+        let mut c = self.clone();
+        c.transform(m);
+        c
+    }
+
+    pub fn bbox(&self) -> (V3, V3) {
+        let mut lo = V3::splat(rl(1e300));
+        let mut hi = V3::splat(rl(-1e300));
+        for p in &self.verts {
+            lo = lo.min(*p);
+            hi = hi.max(*p);
+        }
+        if self.verts.is_empty() {
+            (V3::zero(), V3::zero())
+        } else {
+            (lo, hi)
+        }
+    }
+
+    #[inline(never)]
+    pub fn face_normal(&self, f: &Vec<u32>) -> V3 {
+        // Newell's method.
+        let mut n = V3::zero();
+        let k = f.len();
+        let mut i = 0;
+        while i < k {
+            let a = (*self.verts.at((*f.at(i)) as usize));
+            let b = (*self.verts.at((*f.at((i + 1) % k)) as usize));
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+            i += 1;
+        }
+        n.norm()
+    }
+
+    /// Triangulates every face. Convex faces with collinear (T-junction)
+    /// vertices are fanned from an added centroid so no triangle is degenerate.
+    pub fn tri_mesh(&self) -> (Vec<V3>, Vec<[u32; 3]>) {
+        let mut verts = self.verts.clone();
+        let mut out = Vec::new();
+        for f in &self.faces {
+            if f.len() < 3 {
+                continue;
+            }
+            if f.len() == 3 {
+                out.push([f[0], f[1], f[2]]);
+                continue;
+            }
+            let w = warped_quad(self, f);
+            if w != 0 {
+                let (a, b) = quad_halves(f, w);
+                out.push(a);
+                out.push(b);
+                continue;
+            }
+            let (convex, collinear) = convexity(self, f);
+            if convex && !collinear {
+                let mut i = 1;
+                while i.plus(1) < f.len() {
+                    out.push([(*f.at(0)), (*f.at(i)), (*f.at(i.plus(1)))]);
+                    i = i.plus(1);
+                }
+            } else if convex {
+                let mut c = V3::zero();
+                for i in f {
+                    c = c.add((*self.verts.at(*i as usize)));
+                }
+                c = c.mul(rl(1.0) / f.len().f64());
+                verts.push(c);
+                let ci = (verts.len() - 1).u32();
+                let k = f.len();
+                let mut i = 0;
+                while i < k {
+                    out.push([ci, f[i], f[(i + 1) % k]]);
+                    i += 1;
+                }
+            } else {
+                ear_clip(self, f, &mut out);
+            }
+        }
+        (verts, out)
+    }
+
+    pub fn triangles(&self) -> Vec<[u32; 3]> {
+        self.tri_mesh().1
+    }
+
+    #[inline(never)]
+    pub fn volume(&self) -> Real {
+        let (vs, ts) = self.tri_mesh();
+        tri_volume(&vs, &ts)
+    }
+
+    pub fn area(&self) -> Real {
+        let (vs, ts) = self.tri_mesh();
+        tri_area(&vs, &ts)
+    }
+}
+
+/// Signed volume enclosed by triangles.
+pub fn tri_volume(vs: &Vec<V3>, ts: &Vec<[u32; 3]>) -> Real {
+    let mut v = rl(0.0);
+    for t in ts {
+        let a = (*vs.at((*t.at(0)) as usize));
+        let b = (*vs.at((*t.at(1)) as usize));
+        let c = (*vs.at((*t.at(2)) as usize));
+        v += a.dot(b.cross(c));
+    }
+    v / 6.0
+}
+
+/// Total area of triangles.
+pub fn tri_area(vs: &Vec<V3>, ts: &Vec<[u32; 3]>) -> Real {
+    let mut s = rl(0.0);
+    for t in ts {
+        let a = (*vs.at((*t.at(0)) as usize));
+        let b = (*vs.at((*t.at(1)) as usize));
+        let c = (*vs.at((*t.at(2)) as usize));
+        s += b.sub(a).cross(c.sub(a)).len() * 0.5;
+    }
+    s
+}
+
+/// 0 unless f is a convex quad that is not planar; then 1 or 2 for the
+/// split from corner 0 or corner 1, whichever diagonal is shorter (as Sculta
+/// splits them; its two triangulations are different surfaces).
+#[inline(never)]
+pub fn warped_quad(m: &Mesh, f: &Vec<u32>) -> usize {
+    if f.len() != 4 || convexity(m, f) != (true, false) {
+        return 0;
+    }
+    let p0 = (*m.verts.at((*f.at(0)) as usize));
+    let p1 = (*m.verts.at((*f.at(1)) as usize));
+    let p2 = (*m.verts.at((*f.at(2)) as usize));
+    let p3 = (*m.verts.at((*f.at(3)) as usize));
+    let (d02, d13) = (p2.sub(p0), p3.sub(p1));
+    let e = d02.len() + d13.len();
+    if p1.sub(p0).dot(d02.cross(p3.sub(p0))).abs() <= rl(1e-6) * e * e * e {
+        return 0;
+    }
+    if d13.dot(d13) < d02.dot(d02) { 2 } else { 1 }
+}
+
+/// The two triangles of quad f split from corner w - 1.
+fn quad_halves(f: &Vec<u32>, w: usize) -> ([u32; 3], [u32; 3]) {
+    let s = w.minus(1);
+    let c = |j: usize| (*f.at((s.plus(j)).modulo(4)));
+    ([c(0), c(1), c(2)], [c(0), c(2), c(3)])
+}
+
+/// m with every warped quad replaced by the two triangles tri_mesh makes.
+#[inline(never)]
+pub fn split_warped(m: &Mesh) -> Mesh {
+    let mut out = m.clone();
+    for f in &m.faces {
+        let w = warped_quad(m, f);
+        if w != 0 {
+            let (a, b) = quad_halves(f, w);
+            let mut fa = Vec::new();
+            fa.extend_from_slice(&a);
+            let mut fb = Vec::new();
+            fb.extend_from_slice(&b);
+            out.faces.push(fa);
+            out.faces.push(fb);
+        }
+    }
+    out.faces.retain(|f| warped_quad(m, f) == 0);
+    out
+}
+
+pub fn face_is_convex(m: &Mesh, f: &Vec<u32>) -> bool {
+    convexity(m, f).0
+}
+
+/// (convex, has collinear vertices)
+fn convexity(m: &Mesh, f: &Vec<u32>) -> (bool, bool) {
+    let n = m.face_normal(f);
+    let k = f.len();
+    let mut collinear = false;
+    let mut i = 0;
+    while i < k {
+        let a = (*m.verts.at((*f.at(i)) as usize));
+        let b = (*m.verts.at((*f.at((i + 1) % k)) as usize));
+        let c = (*m.verts.at((*f.at((i + 2) % k)) as usize));
+        let e1 = b.sub(a);
+        let e2 = c.sub(b);
+        let cr = e1.cross(e2).dot(n);
+        let scale = e1.len() * e2.len();
+        if cr < rl(-1e-9) * scale {
+            return (false, collinear);
+        }
+        if cr <= rl(1e-9) * scale {
+            collinear = true;
+        }
+        i += 1;
+    }
+    (true, collinear)
+}
+
+#[inline(never)]
+fn ear_clip(m: &Mesh, f: &Vec<u32>, out: &mut Vec<[u32; 3]>) {
+    let n = m.face_normal(f);
+    let mut idx: Vec<u32> = f.clone();
+    let mut guard = 0;
+    while idx.len() > 3 && guard < 10000 {
+        guard += 1;
+        let k = idx.len();
+        let mut found = false;
+        let mut i = 0;
+        while i < k {
+            let ia = idx[(i + k - 1) % k];
+            let ib = idx[i];
+            let ic = idx[(i + 1) % k];
+            let a = (*m.verts.at(ia as usize));
+            let b = (*m.verts.at(ib as usize));
+            let c = (*m.verts.at(ic as usize));
+            if b.sub(a).cross(c.sub(b)).dot(n) > rl(1e-14) {
+                let mut inside = false;
+                let mut j = 0;
+                while j < k {
+                    let q = idx[j];
+                    if q != ia && q != ib && q != ic {
+                        let p = (*m.verts.at(q as usize));
+                        if point_in_tri(p, a, b, c, n) {
+                            inside = true;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if !inside {
+                    out.push([ia, ib, ic]);
+                    idx.remove(i);
+                    found = true;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if !found {
+            // Degenerate: fall back to a fan.
+            let mut j = 1;
+            while j.plus(1) < idx.len() {
+                out.push([(*idx.at(0)), (*idx.at(j)), (*idx.at(j.plus(1)))]);
+                j = j.plus(1);
+            }
+            return;
+        }
+    }
+    if idx.len() == 3 {
+        out.push([idx[0], idx[1], idx[2]]);
+    }
+}
+
+#[inline(never)]
+fn point_in_tri(p: V3, a: V3, b: V3, c: V3, n: V3) -> bool {
+    let e0 = b.sub(a).cross(p.sub(a)).dot(n);
+    let e1 = c.sub(b).cross(p.sub(b)).dot(n);
+    let e2 = a.sub(c).cross(p.sub(c)).dot(n);
+    e0 >= rl(0.0) && e1 >= rl(0.0) && e2 >= rl(0.0)
+}
+
+// ---------------------------------------------------------------- primitives
+
+pub fn make_box(sx: Real, sy: Real, sz: Real) -> Mesh {
+    let mut m = Mesh::new();
+    let (hx, hy, hz) = (sx * 0.5, sy * 0.5, sz * 0.5);
+    let mut i = 0;
+    while i < 8 {
+        let x = if i & 1 != 0 { hx } else { -hx };
+        let y = if i & 2 != 0 { hy } else { -hy };
+        let z = if i & 4 != 0 { hz } else { -hz };
+        m.add_vert(v3(x, y, z));
+        i += 1;
+    }
+    m.quad(0, 2, 3, 1); // -z
+    m.quad(4, 5, 7, 6); // +z
+    m.quad(0, 1, 5, 4); // -y
+    m.quad(2, 6, 7, 3); // +y
+    m.quad(0, 4, 6, 2); // -x
+    m.quad(1, 3, 7, 5); // +x
+    m
+}
+
+/// Surface of revolution around Z from a profile of (r, z) points, bottom to top.
+/// Points with r == 0 become poles. Returns a closed mesh when the profile starts
+/// and ends on the axis, otherwise caps both ends with flat discs.
+pub fn revolve(profile: &Vec<(Real, Real)>, segs: usize, phase: Real) -> Mesh {
+    let mut m = Mesh::new();
+    let mut n = profile.len();
+    if n < 2 || segs < 3 {
+        return m;
+    }
+    // A profile that ends where it starts turns into a ring with no caps.
+    let closed = n > 3 && profile[0] == profile[n - 1];
+    if closed {
+        n -= 1;
+    }
+    let mut ring_start: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let (r, z) = profile[i];
+        if r.abs() < rl(1e-12) {
+            let id = m.add_vert(v3(rl(0.0), rl(0.0), z));
+            ring_start.push(-(id as i64) - 1);
+        } else {
+            let base = m.verts.len() as i64;
+            let mut j = 0;
+            while j < segs {
+                let a = phase + 2.0 * PI * (j.f64()) / (segs.f64());
+                m.add_vert(v3(r * a.cos(), r * a.sin(), z));
+                j += 1;
+            }
+            ring_start.push(base);
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i.plus(1) < n || (closed && i < n) {
+        let a = (*ring_start.at(i));
+        let b = (*ring_start.at(i.plus(1) % n));
+        let mut j = 0;
+        while j < segs {
+            let jn = (j + 1) % segs;
+            if a < 0 && b < 0 {
+                break;
+            } else if a < 0 {
+                let p = (0i64.minus(a).minus(1)).u32();
+                m.faces.push(vec![p, (b.plus(jn.i64())).u32(), (b.plus(j.i64())).u32()]);
+            } else if b < 0 {
+                let p = (0i64.minus(b).minus(1)).u32();
+                m.faces.push(vec![(a.plus(j.i64())).u32(), (a.plus(jn.i64())).u32(), p]);
+            } else {
+                m.faces.push(vec![
+                    a.plus(j.i64()).u32(),
+                    a.plus(jn.i64()).u32(),
+                    b.plus(jn.i64()).u32(),
+                    b.plus(j.i64()).u32(),
+                ]);
+            }
+            j += 1;
+        }
+        i = i.plus(1);
+    }
+    // Caps.
+    let first = (*ring_start.at(0));
+    if first >= 0 && !closed {
+        let mut f = Vec::new();
+        let mut j = segs;
+        while j > 0 {
+            j -= 1;
+            f.push((first.plus(j.i64())).u32());
+        }
+        m.faces.push(f);
+    }
+    let last = (*ring_start.at(n - 1));
+    if last >= 0 && !closed {
+        let mut f = Vec::new();
+        let mut j = 0;
+        while j < segs {
+            f.push((last.plus(j.i64())).u32());
+            j += 1;
+        }
+        m.faces.push(f);
+    }
+    // Orientation: make the volume positive.
+    m.orient();
+    m
+}
+
+pub fn make_cyl(r: Real, h: Real, segs: usize) -> Mesh {
+    revolve(&vec![(r, -h * 0.5), (r, h * 0.5)], segs, rl(0.0))
+}
+
+pub fn make_cone(r0: Real, r1: Real, h: Real, segs: usize) -> Mesh {
+    revolve(&vec![(r0, -h * 0.5), (r1, h * 0.5)], segs, rl(0.0))
+}
+
+/// Sculta's screw thread: a shaft along +z from 0 to `h`, `rings + 1` rings of `segs` points.
+/// The radius rises from `r0` to `r1` over a trapezoid that advances one `p` per turn (root
+/// flat, flank, crest and flank over 0.12, 0.32, 0.12 and 0.32 of it), faded out over 0.35 `p`
+/// at each end so both caps are circles.
+#[inline(never)]
+pub fn make_thread(r0: Real, r1: Real, p: Real, h: Real, segs: usize, rings: usize) -> Mesh {
+    let mut m = Mesh::new();
+    let mut i = 0;
+    while i <= rings {
+        let z = rl(i.f64()) / rings.f64() * h;
+        let fade = clamp(fmin(z, h - z) / (p * 0.35), rl(0.0), rl(1.0));
+        let mut j = 0;
+        while j < segs {
+            let f = rl(j.f64()) / segs.f64();
+            let a = 2.0 * PI * f;
+            let mut ph = z / p - f;
+            ph -= ph.floor();
+            let w = clamp(fmin(ph - 0.12, 0.88 - ph) / 0.32, rl(0.0), rl(1.0));
+            let r = r0 + (r1 - r0) * w * fade;
+            m.add_vert(v3(r * a.cos(), r * a.sin(), z));
+            j += 1;
+        }
+        i = i.plus(1);
+    }
+    let mut i = 0;
+    while i < rings {
+        let mut j = 0;
+        while j < segs {
+            let a = i.times(segs);
+            let b = a.plus(segs);
+            let k = (j.plus(1)) % segs;
+            let q = [a.plus(j), a.plus(k), b.plus(k), b.plus(j)];
+            let p = |t: usize| (*m.verts.at(*q.at(t)));
+            // Split along the shorter diagonal, as Sculta does, since the quads are not flat.
+            let s = if p(0).sub(p(2)).len2() <= p(1).sub(p(3)).len2() { 0 } else { 1 };
+            m.tri(q.at(s).u32(), q.at(s.plus(1)).u32(), q.at(s.plus(2)).u32());
+            m.tri(q.at(s).u32(), q.at(s.plus(2)).u32(), q.at((s.plus(3)) % 4).u32());
+            j += 1;
+        }
+        i += 1;
+    }
+    let top = rings.times(segs);
+    let mut lo = Vec::new();
+    let mut hi = Vec::new();
+    let mut j = 0;
+    while j < segs {
+        lo.push(segs.minus(1).minus(j).u32());
+        hi.push(top.plus(j).u32());
+        j += 1;
+    }
+    m.faces.push(lo);
+    m.faces.push(hi);
+    m
+}
+
+#[inline(never)]
+pub fn make_pipe(ro: Real, ri: Real, h: Real, segs: usize) -> Mesh {
+    let mut m = Mesh::new();
+    let hz = h * 0.5;
+    let mut j = 0;
+    while j < segs {
+        let a = 2.0 * PI * (j.f64()) / (segs.f64());
+        let (c, s) = (a.cos(), a.sin());
+        m.add_vert(v3(ro * c, ro * s, -hz));
+        m.add_vert(v3(ro * c, ro * s, hz));
+        m.add_vert(v3(ri * c, ri * s, -hz));
+        m.add_vert(v3(ri * c, ri * s, hz));
+        j += 1;
+    }
+    let mut j = 0;
+    while j < segs {
+        let a = (j.times(4)).u32();
+        let b = (((j + 1) % segs).times(4)).u32();
+        m.quad(a, b, b.plus(1), a.plus(1)); // outer
+        m.quad(a.plus(2), a.plus(3), b.plus(3), b.plus(2)); // inner
+        m.quad(a.plus(1), b.plus(1), b.plus(3), a.plus(3)); // top
+        m.quad(a, a.plus(2), b.plus(2), b); // bottom
+        j += 1;
+    }
+    m
+}
+
+#[inline(never)]
+pub fn make_sphere(r: Real, segs: usize, rings: usize) -> Mesh {
+    let mut prof = Vec::new();
+    let mut i = 0;
+    while i <= rings {
+        let t = -PI * 0.5 + PI * (i.f64()) / (rings.f64());
+        let rr = if i == 0 || i == rings { rl(0.0) } else { r * t.cos() };
+        prof.push((rr, r * t.sin()));
+        i = i.plus(1);
+    }
+    revolve(&prof, segs, rl(0.0))
+}
+
+/// Heightfield value at (x, y) in noise units: eroded fbm (slopes damp the
+/// finer octaves, as in Quilez's terrain) or a ridged multifractal.
+fn terrain_h(x: Real, y: Real, z: Real, oct: usize, ridged: Real) -> Real {
+    let (mut s, mut a, mut w, mut g) = (rl(0.0), rl(0.5), rl(1.0), V3::zero());
+    let (mut px, mut py) = (x, y);
+    let mut i = 0;
+    while i < oct {
+        let (n, dn) = value_noise(v3(px, py, z));
+        let r = 1.0 - (2.0 * n - 1.0).abs();
+        let r = r * r * w;
+        w = clamp(r * 2.0, rl(0.0), rl(1.0));
+        g = g.add(dn.mul(a));
+        s += a * (ridged * r + (1.0 - ridged) * (2.0 * n - 1.0) / (1.0 + g.x * g.x + g.y * g.y));
+        let qx = px * 1.6 - py * 1.2 + 3.1;
+        py = px * 1.2 + py * 1.6 + 7.7;
+        px = qx;
+        a *= 0.5;
+        i += 1;
+    }
+    s
+}
+
+#[inline(never)]
+pub fn smooth_step(a: Real, b: Real, x: Real) -> Real {
+    let t = clamp((x - a) / (b - a), rl(0.0), rl(1.0));
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Watertight heightfield solid over [-sx/2, sx/2] x [-sy/2, sy/2], peaks at `height`,
+/// flat ground at z = 0 and a thin base below. `falloff` (fraction of the size) fades the
+/// relief to flat ground at the edges; `flat` = (x, y, r) carves a shallow basin. Built as
+/// rows along y, each a closed loop (the profile, then two base corners), joined by quads.
+#[inline(never)]
+pub fn make_terrain(sx: Real, sy: Real, height: Real, res: usize, seed: Real, oct: usize, ridged: Real, falloff: Real, feature: Real, flat: V3) -> Mesh {
+    let long = fmax(sx, sy);
+    let nx = fmax(rl(2.0), (res.f64() * sx / long).round()).to_usize();
+    let ny = fmax(rl(2.0), (res.f64() * sy / long).round()).to_usize();
+    let f = if feature > rl(0.0) { feature } else { long * 0.3 };
+    let dip = if flat.z > rl(0.0) { height * 0.03 } else { rl(0.0) };
+    let zb = -dip - height * 0.005;
+    let w = nx.plus(3);
+    let mut m = Mesh::new();
+    let (mut lo, mut hi) = (rl(1e300), rl(-1e300));
+    let mut k = 0;
+    while k < w.times(ny.plus(1)) {
+        let i = k.modulo(w);
+        let ix = if i > nx { nx.plus(2).minus(i).times(nx) } else { i };
+        let x = sx * (rl(ix.f64()) / nx.f64() - 0.5);
+        let y = sy * (rl(k.over(w).f64()) / ny.f64() - 0.5);
+        let h = if i > nx { zb } else { terrain_h(x / f + 0.37, y / f + 0.61, seed * 3.71 + 0.5, oct, ridged) };
+        if i <= nx {
+            lo = fmin(lo, h);
+            hi = fmax(hi, h);
+        }
+        m.add_vert(v3(x, y, h));
+        k += 1;
+    }
+    let mut k = 0;
+    while k < m.verts.len() {
+        let p = (*m.verts.at(k));
+        if k.modulo(w) <= nx {
+            let mut h = (p.z - lo) / fmax(hi - lo, rl(1e-9));
+            h = h * h.sqrt() * height;
+            let d = fmin(sx * 0.5 - p.x.abs(), sy * 0.5 - p.y.abs()) / fmax(falloff * long, rl(1e-12));
+            h *= smooth_step(rl(0.0), rl(1.0), d);
+            let d = (v3(p.x - flat.x, p.y - flat.y, rl(0.0)).len()) / fmax(flat.z, rl(1e-12));
+            let b = dip * fmax(1.0 - d * d, rl(0.0));
+            (*m.verts.at_mut(k)).z = (h + b) * smooth_step(rl(1.0), rl(2.0), d) - b;
+        }
+        k += 1;
+    }
+    let mut first: Vec<u32> = Vec::with_capacity(w);
+    let mut last: Vec<u32> = Vec::with_capacity(w);
+    let top = ny.times(w).u32();
+    let mut k = 0;
+    while k < w {
+        first.push(w.minus(1).minus(k).u32());
+        last.push(top.plus(k.u32()));
+        let mut j = 0;
+        while j < ny {
+            let a = j.times(w).plus(k).u32();
+            let b = j.times(w).plus(k.plus(1).modulo(w)).u32();
+            m.faces.push(vec![a, b, b.plus(w.u32()), a.plus(w.u32())]);
+            j += 1;
+        }
+        k += 1;
+    }
+    m.faces.push(first);
+    m.faces.push(last);
+    m.smooth = rl(70.0);
+    m
+}
+
+pub fn make_torus(big_r: Real, r: Real, segs: usize, rings: usize) -> Mesh {
+    let mut m = Mesh::new();
+    let mut i = 0;
+    while i < segs {
+        let u = 2.0 * PI * (i.f64()) / (segs.f64());
+        let mut j = 0;
+        while j < rings {
+            let v = 2.0 * PI * (j.f64()) / (rings.f64());
+            let rr = big_r + r * v.cos();
+            m.add_vert(v3(rr * u.cos(), rr * u.sin(), r * v.sin()));
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < segs {
+        let mut j = 0;
+        while j < rings {
+            let a = (i.times(rings).plus(j)).u32();
+            let b = (((i.plus(1)) % segs).times(rings).plus(j)).u32();
+            let c = (((i.plus(1)) % segs).times(rings).plus((j.plus(1)) % rings)).u32();
+            let d = (i.times(rings).plus((j.plus(1)) % rings)).u32();
+            m.quad(a, b, c, d);
+            j += 1;
+        }
+        i += 1;
+    }
+    m.orient();
+    m
+}
+
+#[inline(never)]
+pub fn make_icosphere(r: Real, subdiv: usize) -> Mesh {
+    let t = (1.0 + 5.0f64.sqrt()) / 2.0;
+    let mut verts = vec![
+        v3(rl(-1.0), rl(t), rl(0.0)), v3(rl(1.0), rl(t), rl(0.0)), v3(rl(-1.0), rl(-t), rl(0.0)), v3(rl(1.0), rl(-t), rl(0.0)),
+        v3(rl(0.0), rl(-1.0), rl(t)), v3(rl(0.0), rl(1.0), rl(t)), v3(rl(0.0), rl(-1.0), rl(-t)), v3(rl(0.0), rl(1.0), rl(-t)),
+        v3(rl(t), rl(0.0), rl(-1.0)), v3(rl(t), rl(0.0), rl(1.0)), v3(rl(-t), rl(0.0), rl(-1.0)), v3(rl(-t), rl(0.0), rl(1.0)),
+    ];
+    let mut tris: Vec<[u32; 3]> = vec![
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ];
+    let mut s = 0;
+    while s < subdiv {
+        let mut cache: Vec<(u32, u32, u32)> = Vec::new();
+        let mut nt = Vec::new();
+        for tri in &tris {
+            let mut mids = [0u32; 3];
+            let mut e = 0;
+            while e < 3 {
+                let a = tri[e];
+                let b = tri[(e + 1) % 3];
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                let mut found = u32::MAX;
+                for c in &cache {
+                    if c.0 == lo && c.1 == hi {
+                        found = c.2;
+                        break;
+                    }
+                }
+                if found == u32::MAX {
+                    let p = (*verts.at(lo as usize)).add((*verts.at(hi as usize))).mul(rl(0.5));
+                    verts.push(p);
+                    found = (verts.len() - 1).u32();
+                    cache.push((lo, hi, found));
+                }
+                mids[e] = found;
+                e += 1;
+            }
+            nt.push([tri[0], mids[0], mids[2]]);
+            nt.push([tri[1], mids[1], mids[0]]);
+            nt.push([tri[2], mids[2], mids[1]]);
+            nt.push([mids[0], mids[1], mids[2]]);
+        }
+        tris = nt;
+        s += 1;
+    }
+    let mut m = Mesh::new();
+    for p in &verts {
+        m.add_vert(p.norm().mul(r));
+    }
+    for tri in &tris {
+        m.tri(tri[0], tri[1], tri[2]);
+    }
+    m
+}
+
+/// Prism from a 2D polygon (counter-clockwise), between z0 and z1.
+#[inline(never)]
+pub fn extrude2d(pts: &Vec<(Real, Real)>, z0: Real, z1: Real) -> Mesh {
+    // Bottom below top whichever order they come in, or the solid is inside out.
+    let (z0, z1) = (fmin(z0, z1), fmax(z0, z1));
+    let mut m = Mesh::new();
+    let n = pts.len();
+    let mut area = rl(0.0);
+    let mut i = 0;
+    while i < n {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % n];
+        area += x0 * y1 - x1 * y0;
+        i += 1;
+    }
+    let ccw = area > rl(0.0);
+    let mut i = 0;
+    while i < n {
+        let (x, y) = if ccw { pts[i] } else { pts[n - 1 - i] };
+        m.add_vert(v3(x, y, z0));
+        m.add_vert(v3(x, y, z1));
+        i += 1;
+    }
+    let mut bottom = Vec::new();
+    let mut top = Vec::new();
+    let mut i = 0;
+    while i < n {
+        bottom.push(((n - 1 - i) * 2).u32());
+        top.push((i * 2 + 1).u32());
+        let a = (i * 2).u32();
+        let b = (((i + 1) % n) * 2).u32();
+        m.quad(a, b, b.plus(1), a.plus(1));
+        i += 1;
+    }
+    m.faces.push(bottom);
+    m.faces.push(top);
+    m
+}
+
+/// Circular tube along a polyline path.
+#[inline(never)]
+pub fn tube(path_in: &Vec<V3>, r: Real, segs: usize, closed: bool) -> Mesh {
+    sweep(path_in, &circle(r, segs), &vec![rl(1.0)], rl(0.0), closed, false)
+}
+
+/// `n` points on a circle of radius `r` around the origin, counter-clockwise from +x.
+#[inline(never)]
+pub fn circle(r: Real, n: usize) -> Vec<(Real, Real)> {
+    let mut v = Vec::with_capacity(n);
+    let mut j = 0;
+    while j < n {
+        let a = 2.0 * PI * (j.f64()) / (n.f64());
+        v.push((r * a.cos(), r * a.sin()));
+        j += 1;
+    }
+    v
+}
+
+/// The value at `f` (0..1) of values spread evenly from start to end, linearly between them.
+#[inline(never)]
+fn spread(v: &Vec<Real>, f: Real) -> Real {
+    let n = v.len();
+    if n < 2 {
+        return if n == 1 { *v.at(0) } else { rl(1.0) };
+    }
+    let x = clamp(f, rl(0.0), rl(1.0)) * ((n - 1).f64());
+    let i = if x.to_usize() > n - 2 { n - 2 } else { x.to_usize() };
+    let a = *v.at(i);
+    a + (*v.at(i.plus(1)) - a) * (x - (i.f64()))
+}
+
+/// `v` turned by the rotation that takes direction `a` to `b` (unchanged when they are parallel).
+#[inline(never)]
+pub fn turn(v: V3, a: V3, b: V3) -> V3 {
+    let ax = a.cross(b);
+    let s = ax.len();
+    if s <= rl(1e-9) {
+        return v;
+    }
+    let k = ax.mul(rl(1.0) / s);
+    let g = s.atan2(clamp(a.dot(b), rl(-1.0), rl(1.0)));
+    v.mul(g.cos()).add(k.cross(v).mul(g.sin())).add(k.mul(k.dot(v) * (rl(1.0) - g.cos()))).norm()
+}
+
+/// Sweeps a closed 2D profile along a polyline: the profile's x and y lie across the path and are
+/// carried along it by parallel transport. Ring i of n is scaled by `scale` (values spread evenly
+/// over the points) and turned by `twist` degrees times i / (n - 1). `up` starts the frame as
+/// Sculta does: x along d x Z (d x X when the start is within about 26 degrees of vertical) and y
+/// along d x x, where d is the start direction (p1 - p[n-1] on a closed path).
+#[inline(never)]
+pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twist: Real, closed: bool, up: bool) -> Mesh {
+    // Repeated points have no direction; drop them (and a closing point equal to the first).
+    let mut size = rl(1.0);
+    for p in prof {
+        size = fmax(size, fmax(p.0.abs(), p.1.abs()));
+    }
+    let tol = rl(1e-12) * size;
+    let mut path: Vec<V3> = Vec::with_capacity(path_in.len());
+    for p in path_in {
+        if path.is_empty() || p.sub(*path.at(path.len() - 1)).len() > tol {
+            path.push(*p);
+        }
+    }
+    if closed && path.len() > 2 && path.at(0).sub(*path.at(path.len() - 1)).len() <= tol {
+        path.pop();
+    }
+    let n = path.len();
+    if n < 2 || prof.len() < 3 {
+        return Mesh::new();
+    }
+    let d0 = path.at(1).sub(*path.at(0)).norm();
+    let sd = if closed { path.at(1).sub(*path.at(n - 1)).norm() } else { d0 };
+    let mut prev_u = if !up {
+        perp(d0)
+    } else {
+        sd.cross(if sd.z.abs() < rl(0.9) { vf(0.0, 0.0, 1.0) } else { vf(1.0, 0.0, 0.0) }).norm()
+    };
+    let mut rings: Vec<Vec<V3>> = Vec::with_capacity(n);
+    let mut prev_t = d0;
+    let mut i = 0;
+    while i < n {
+        // Incoming and outgoing directions; an open path's ends have only one.
+        let has_in = closed || i > 0;
+        let has_out = closed || i + 1 < n;
+        let p = *path.at(i);
+        let d_in = if has_in { p.sub(*path.at((i + n - 1) % n)).norm() } else { d0 };
+        let d_out = if has_out { path.at((i + 1) % n).sub(p).norm() } else { d_in };
+        let d_in = if has_in { d_in } else { d_out };
+        let bis = d_in.add(d_out);
+        let t = if bis.len() > rl(1e-9) { bis.norm() } else { d_in };
+        // Mitre a bend: the ring lies in the bisecting plane, stretched along the bend
+        // direction by 1/cos(half angle) so the tube keeps its size on both sides
+        // instead of pinching at the corner. Very sharp bends are capped at 4x.
+        let c = fmax(t.dot(d_in), rl(0.25));
+        let bend = d_out.sub(d_in);
+        let k = if bend.len() > rl(1e-9) { bend.norm() } else { V3::zero() };
+        // Parallel transport of the frame: projected for tubes, turned with the path for sweeps
+        // (which keeps it through a square corner, as Sculta's frames do).
+        let u = if up && i > 0 { turn(prev_u, prev_t, t) } else { prev_u.sub(t.mul(prev_u.dot(t))).norm() };
+        prev_t = t;
+        let w = t.cross(u);
+        prev_u = u;
+        let f = rl(i.f64()) / (n - 1).f64();
+        let s = spread(scale, f);
+        let ang = deg(twist) * f;
+        let mut ring = Vec::with_capacity(prof.len());
+        for pp in prof {
+            let (x, y) = if ang == rl(0.0) { *pp } else { (pp.0 * ang.cos() - pp.1 * ang.sin(), pp.0 * ang.sin() + pp.1 * ang.cos()) };
+            let q = u.mul(x).add(w.mul(y)).mul(s);
+            let q = q.add(k.mul(q.dot(k) * (rl(1.0) / c - rl(1.0))));
+            ring.push(p.add(q));
+        }
+        rings.push(ring);
+        i += 1;
+    }
+    skin(&rings, closed)
+}
+
+/// Joins loops of points, all the same length, into a solid: quads between neighbours and flat caps
+/// at the ends, or the last loop joined back to the first when `closed`.
+#[inline(never)]
+pub fn skin(rings: &Vec<Vec<V3>>, closed: bool) -> Mesh {
+    let mut m = Mesh::new();
+    let n = rings.len();
+    let k = if n > 0 { rings.at(0).len() } else { 0 };
+    if n < 2 || k < 3 || rings.iter().any(|r| r.len() != k) {
+        return m;
+    }
+    for r in rings {
+        for p in r {
+            m.add_vert(*p);
+        }
+    }
+    let spans = if closed { n } else { n - 1 };
+    let mut i = 0;
+    while i < spans {
+        let a = i.times(k);
+        let b = (i.plus(1) % n).times(k);
+        let mut j = 0;
+        while j < k {
+            let jn = j.plus(1) % k;
+            m.quad(a.plus(j).u32(), a.plus(jn).u32(), b.plus(jn).u32(), b.plus(j).u32());
+            j += 1;
+        }
+        i += 1;
+    }
+    if !closed {
+        let mut f0 = Vec::new();
+        let mut f1 = Vec::new();
+        let mut j = 0;
+        while j < k {
+            f0.push((k - 1 - j).u32());
+            f1.push((n - 1).times(k).plus(j).u32());
+            j += 1;
+        }
+        m.faces.push(f0);
+        m.faces.push(f1);
+    }
+    m.orient();
+    m
+}
+
+/// Vertex of grid point (r, c) in `thicken`: its front, or with `back` its back.
+#[inline(never)]
+fn gid(cols: usize, r: usize, c: usize, back: usize) -> u32 {
+    r.times(cols).plus(c).times(2).plus(back).u32()
+}
+
+/// The (unnormalised) normal of quad (r, c) of a grid: from point (r, c) to (r + 1, c + 1), the
+/// last column wrapping round; zero when there is no such quad (`c` from `nu` up, or the last row).
+#[inline(never)]
+fn quad_n(g: &Vec<Vec<V3>>, r: usize, c: usize, nu: usize) -> V3 {
+    if r >= g.len().saturating_sub(1) || c >= nu {
+        return V3::zero();
+    }
+    let (a, b) = (g.at(r), g.at(r.plus(1)));
+    let cn = c.plus(1).modulo(a.len());
+    let p0 = *a.at(c);
+    let p2 = b.at(cn).sub(p0);
+    a.at(cn).sub(p0).cross(p2).add(p2.cross(b.at(c).sub(p0)))
+}
+
+/// Thickens a grid of points (rows of one length) into a solid: each point moves `a` along its
+/// normal for the front and `b` against it for the back, and rims join the two round the edge.
+/// `wrap` joins each row's last point to its first. Sculta's sheet, and its loft with a wall.
+#[inline(never)]
+pub fn thicken(g: &Vec<Vec<V3>>, a: Real, b: Real, wrap: bool) -> Mesh {
+    let rows = g.len();
+    let cols = if rows > 0 { g.at(0).len() } else { 0 };
+    let mut m = Mesh::new();
+    if rows < 2 || cols < 2 || (wrap && cols < 3) || g.iter().any(|r| r.len() != cols) {
+        return m;
+    }
+    // Each point's normal: the sum of its quads' normals, as Sculta takes it.
+    let nu = if wrap { cols } else { cols - 1 };
+    let mut nrm = Vec::with_capacity(rows.times(cols));
+    let mut any = V3::zero();
+    let mut r = 0;
+    while r < rows {
+        let mut c = 0;
+        while c < cols {
+            let cm = if c > 0 { c - 1 } else if wrap { cols - 1 } else { cols };
+            let n = quad_n(g, r, c, nu).add(quad_n(g, r, cm, nu)).add(quad_n(g, r.wrapping_sub(1), c, nu)).add(quad_n(g, r.wrapping_sub(1), cm, nu));
+            if any.len() == rl(0.0) && n.len() > rl(1e-12) {
+                any = n;
+            }
+            nrm.push(n);
+            c += 1;
+        }
+        r += 1;
+    }
+    let mut k = 0;
+    for row in g {
+        for p in row {
+            let n = if nrm.at(k).len() > rl(1e-12) { *nrm.at(k) } else { any }.norm();
+            m.add_vert(p.add(n.mul(a)));
+            m.add_vert(p.sub(n.mul(b)));
+            k = k.plus(1);
+        }
+    }
+    let l = rows - 1;
+    let mut c = 0;
+    while c < nu {
+        let cn = c.plus(1) % cols;
+        let mut r = 0;
+        while r < l {
+            m.quad(gid(cols, r, c, 0), gid(cols, r, cn, 0), gid(cols, r + 1, cn, 0), gid(cols, r + 1, c, 0));
+            m.quad(gid(cols, r, c, 1), gid(cols, r + 1, c, 1), gid(cols, r + 1, cn, 1), gid(cols, r, cn, 1));
+            r += 1;
+        }
+        m.quad(gid(cols, 0, c, 0), gid(cols, 0, c, 1), gid(cols, 0, cn, 1), gid(cols, 0, cn, 0));
+        m.quad(gid(cols, l, c, 0), gid(cols, l, cn, 0), gid(cols, l, cn, 1), gid(cols, l, c, 1));
+        c += 1;
+    }
+    let mut r = 0;
+    while r < l && !wrap {
+        m.quad(gid(cols, r, 0, 0), gid(cols, r + 1, 0, 0), gid(cols, r + 1, 0, 1), gid(cols, r, 0, 1));
+        m.quad(gid(cols, r, nu, 0), gid(cols, r, nu, 1), gid(cols, r + 1, nu, 1), gid(cols, r + 1, nu, 0));
+        r += 1;
+    }
+    m.orient();
+    m
+}
+
+/// A loft section as Sculta takes it: counter-clockwise (keeping the first point) and with points
+/// added along its longest edges up to `n`, so its corners stay.
+#[inline(never)]
+fn loft_ring(p: &Vec<(Real, Real)>, n: usize) -> Vec<V3> {
+    let m = p.len();
+    let mut a2 = rl(0.0);
+    let mut i = 0;
+    while i < m {
+        let (x0, y0) = *p.at(i);
+        let (x1, y1) = *p.at(i.plus(1) % m);
+        a2 += x0 * y1 - x1 * y0;
+        i += 1;
+    }
+    let mut q: Vec<V3> = Vec::with_capacity(m);
+    let mut i = 0;
+    while i < m {
+        let (x, y) = *p.at(if a2 < rl(0.0) { (m - i) % m } else { i });
+        q.push(v3(x, y, rl(0.0)));
+        i += 1;
+    }
+    let mut cnt = vec![1usize; m];
+    let mut extra = m;
+    while extra < n {
+        let mut best = 0;
+        let mut step = rl(-1.0);
+        let mut i = 0;
+        while i < m {
+            let s = q.at(i.plus(1) % m).sub(*q.at(i)).len() / (cnt.at(i).f64());
+            if s > step {
+                step = s;
+                best = i;
+            }
+            i += 1;
+        }
+        *cnt.at_mut(best) = cnt.at(best).plus(1);
+        extra += 1;
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < m {
+        let c = *cnt.at(i);
+        let mut k = 0;
+        while k < c {
+            out.push(q.at(i).lerp(*q.at(i.plus(1) % m), rl(k.f64()) / c.f64()));
+            k += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `cur` turned round (its start moved) to lie closest to `prev`, both about their centres.
+#[inline(never)]
+fn align_ring(prev: &Vec<V3>, cur: &Vec<V3>) -> Vec<V3> {
+    let n = prev.len();
+    let (mut pc, mut cc) = (V3::zero(), V3::zero());
+    let mut i = 0;
+    while i < n {
+        pc = pc.add(*prev.at(i));
+        cc = cc.add(*cur.at(i));
+        i += 1;
+    }
+    let (pc, cc) = (pc.mul(rl(1.0) / n.f64()), cc.mul(rl(1.0) / n.f64()));
+    let mut best = 0;
+    let mut best_cost = rl(1e300);
+    let mut s = 0;
+    while s < n {
+        let mut cost = rl(0.0);
+        let mut i = 0;
+        while i < n && cost < best_cost {
+            cost += cur.at(i.plus(s) % n).sub(cc).sub(prev.at(i).sub(pc)).len2();
+            i += 1;
+        }
+        if cost < best_cost - rl(1e-12) {
+            best_cost = cost;
+            best = s;
+        }
+        s += 1;
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        out.push(*cur.at(i.plus(best) % n));
+        i += 1;
+    }
+    out
+}
+
+/// Sculta's loft: sections (z, profile) in rising z, each with `n` points or more (shorter ones
+/// gain points along their edges), turned to line up with the one below when `align`, and joined
+/// with flat caps, or as an open wall `t` thick.
+#[inline(never)]
+pub fn loft_z(zs: &Vec<(Real, Vec<(Real, Real)>)>, n: usize, t: Real, align: bool) -> Mesh {
+    let mut rings: Vec<Vec<V3>> = Vec::new();
+    for (z, p) in zs {
+        if p.len() < 3 {
+            return Mesh::new();
+        }
+        let mut r = loft_ring(p, n);
+        if align && !rings.is_empty() {
+            r = align_ring(rings.at(rings.len() - 1), &r);
+        }
+        for q in r.iter_mut() {
+            q.z = *z;
+        }
+        rings.push(r);
+    }
+    if t > rl(1e-9) { thicken(&rings, rl(0.0), t, true) } else { skin(&rings, false) }
+}
+
+/// The characters of Sculta's 5x7 text font, and each one's 7 rows (top first), 5 bits a row
+/// (left in the high bit), stored as 48 + bits.
+pub const FONT_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._:";
+const FONT: &str = ">AAOAAANAANAAN?@@@@@?NAAAAANO@@N@@OO@@N@@@?@@GAA>AAAOAAAO44444O7222BB<ABDHDBA@@@@@@OAKEEAAAAIECAAA>AAAAA>NAAN@@@>AAAEB=NAANDBA?@@>11NO444444AAAAAA>AAAAA:4AAAEEKAAA:4:AAAA:4444O1248@O>ACEIA>4<4444>>A168@ON11>11NBBBO222O@N11A>>@NAAA>O124888>AA>AA>>AA?11>000O00000000<<000000O0440440";
+
+/// Where byte `b` (upper-cased) is in `FONT_CHARS`, or 99 for a byte not there.
+#[inline(never)]
+pub fn glyph(b: u8) -> usize {
+    let u = if b >= b'a' && b <= b'z' { b - 32 } else { b };
+    FONT_CHARS.as_bytes().iter().position(|x| *x == u).unwrap_or(99)
+}
+
+/// Sculta's text3d: each row run of a glyph a box, a cell (`h` / 7) high less a 4% gap, `d` deep
+/// on z = 0, glyphs 6 cells apart and the line centred on the origin. A space, or any other byte
+/// not in `FONT_CHARS`, leaves a blank cell.
+#[inline(never)]
+pub fn text3d(s: &str, h: Real, d: Real) -> Mesh {
+    let cell = h / 7.0;
+    let mut gx = (cell - rl(s.len().f64()) * cell * 6.0) * 0.5;
+    let mut out = Mesh::new();
+    for ch in s.as_bytes() {
+        let k = glyph(*ch);
+        let mut r = 0;
+        while r < 7 && k < 99 {
+            let bits = FONT.as_bytes().get(k.times(7).plus(r)).map(|b| (*b as usize).minus(48)).unwrap_or(0);
+            let mut c: usize = 0;
+            while c < 5 {
+                let a = c;
+                while c < 5 && bits & (16usize >> (c & 7)) != 0 {
+                    c += 1;
+                }
+                if c > a {
+                    let w = rl(c.minus(a).f64());
+                    let p = v3(gx + (rl(a.f64()) + w * 0.5) * cell, (rl(3.0) - rl(r.f64())) * cell, d * 0.5);
+                    let mut b = make_box(w * cell - cell * 0.04, cell * 0.96, d);
+                    b.transform(&Mat::translate(p));
+                    out.append(&b);
+                } else {
+                    c += 1;
+                }
+            }
+            r += 1;
+        }
+        gx += cell * 6.0;
+    }
+    out
+}
+
+/// A smooth curve through the points (centripetal Catmull-Rom, which neither loops nor overshoots
+/// at uneven spacing), `n` points per span; `closed` runs back to the first point.
+#[inline(never)]
+pub fn spline(p: &Vec<V3>, n: usize, closed: bool) -> Vec<V3> {
+    let m = p.len();
+    if m < 3 || n < 2 {
+        return p.clone();
+    }
+    let spans = if closed { m } else { m - 1 };
+    let mut out = Vec::with_capacity(spans.times(n).plus(1));
+    let mut i = 0;
+    while i < spans {
+        let p1 = *p.at(i);
+        let p2 = *p.at(i.plus(1) % m);
+        // Past an open end, mirror the neighbour so the curve runs straight out.
+        let p0 = if closed || i > 0 { *p.at((i + m - 1) % m) } else { p1.mul(rl(2.0)).sub(p2) };
+        let p3 = if closed || i.plus(2) < m { *p.at(i.plus(2) % m) } else { p2.mul(rl(2.0)).sub(p1) };
+        let t1 = fmax(p1.sub(p0).len().sqrt(), rl(1e-9));
+        let t2 = t1 + fmax(p2.sub(p1).len().sqrt(), rl(1e-9));
+        let t3 = t2 + fmax(p3.sub(p2).len().sqrt(), rl(1e-9));
+        let mut j = 0;
+        while j < n {
+            let t = t1 + (t2 - t1) * (j.f64()) / (n.f64());
+            let a1 = p0.lerp(p1, t / t1);
+            let a2 = p1.lerp(p2, (t - t1) / (t2 - t1));
+            let a3 = p2.lerp(p3, (t - t2) / (t3 - t2));
+            let b1 = a1.lerp(a2, t / t2);
+            let b2 = a2.lerp(a3, (t - t1) / (t3 - t1));
+            out.push(b1.lerp(b2, (t - t1) / (t2 - t1)));
+            j += 1;
+        }
+        i += 1;
+    }
+    if !closed {
+        out.push(*p.at(m - 1));
+    }
+    out
+}
+
+// ------------------------------------------------------------- diagnostics
+
+/// Spatial hash of points.
+#[derive(Drop)]
+pub struct PGrid {
+    pub h: Real,
+    keys: Vec<(i64, i64, i64)>,
+    slot: Vec<u32>,
+    buckets: Vec<Vec<u32>>,
+    mask: usize,
+}
+
+impl PGrid {
+    pub fn new(h: Real) -> PGrid {
+        PGrid::with_capacity(h, 64)
+    }
+    pub fn with_capacity(h: Real, n: usize) -> PGrid {
+        let mut cap = 64;
+        while cap < n.times(2) {
+            cap = cap.times(2);
+        }
+        PGrid { h: if h > rl(0.0) { h } else { rl(1.0) }, keys: Vec::new(), slot: vec![u32::MAX; cap], buckets: Vec::new(), mask: cap.minus(1) }
+    }
+    #[inline(never)]
+    pub fn key(&self, p: V3) -> (i64, i64, i64) {
+        (((p.x / self.h).floor()).to_i64() as i64, ((p.y / self.h).floor()).to_i64() as i64, ((p.z / self.h).floor()).to_i64() as i64)
+    }
+    fn hash(k: (i64, i64, i64)) -> usize {
+        let mut h = k.0.cast_unsigned().wrapping_mul(0x9E3779B97F4A7C15);
+        h ^= k.1.cast_unsigned().wrapping_mul(0xC2B2AE3D27D4EB4F);
+        h ^= k.2.cast_unsigned().wrapping_mul(0x165667B19E3779F9);
+        h ^= h >> 29;
+        h as usize
+    }
+    #[inline]
+    fn find(&self, k: (i64, i64, i64)) -> usize {
+        let mut i = PGrid::hash(k) & self.mask;
+        // The table is never more than half full, so this ends at a free slot; the count only
+        // bounds the walk if that ever failed to hold.
+        let mut n = 0;
+        loop {
+            let s = (*self.slot.at(i));
+            if s == u32::MAX || (*self.keys.at(s as usize)) == k || n > self.mask {
+                return i;
+            }
+            i = (i.plus(1)) & self.mask;
+            n = n.plus(1);
+        }
+    }
+    #[inline]
+    pub fn get(&self, k: (i64, i64, i64)) -> Option<&Vec<u32>> {
+        let s = (*self.slot.at(self.find(k)));
+        if s == u32::MAX { None } else { Some(&(*self.buckets.at(s as usize))) }
+    }
+    pub fn insert(&mut self, p: V3, id: u32) {
+        let k = self.key(p);
+        let i = self.find(k);
+        let s = (*self.slot.at(i));
+        if s != u32::MAX {
+            (*self.buckets.at_mut(s as usize)).push(id);
+            return;
+        }
+        (*self.slot.at_mut(i)) = self.keys.len().u32();
+        self.keys.push(k);
+        self.buckets.push(vec![id]);
+        if self.keys.len() * 2 > self.slot.len() {
+            let cap = self.slot.len() * 2;
+            self.slot = vec![u32::MAX; cap];
+            self.mask = cap.minus(1);
+            let mut j = 0;
+            while j < self.keys.len() {
+                let pos = self.find(self.keys[j]);
+                (*self.slot.at_mut(pos)) = j.u32();
+                j += 1;
+            }
+        }
+    }
+}
+
+/// Drops spikes x, y, x from a face loop. Their two edges cancel, but they pair up with
+/// other faces' edges at x-y, so the edge would look non-manifold.
+pub fn drop_spikes(nf: &mut Vec<u32>) {
+    let mut k = 0;
+    while k < nf.len() && nf.len() >= 3 {
+        let t = k.plus(1).modulo(nf.len());
+        let j = k.plus(2).modulo(nf.len());
+        if (*nf.at(k)) == (*nf.at(j)) {
+            let mut out = Vec::with_capacity(nf.len());
+            let mut i = 0;
+            while i < nf.len() {
+                if i != t && i != j {
+                    out.push(*nf.at(i));
+                }
+                i += 1;
+            }
+            *nf = out;
+            k = 0;
+        } else {
+            k += 1;
+        }
+    }
+}
+
+/// Merge coincident vertices (within eps) and drop degenerate faces.
+pub fn weld(m: &mut Mesh, eps: Real) {
+    let n = m.verts.len();
+    let mut grid = PGrid::with_capacity(eps * 4.0, n);
+    let mut remap: Vec<u32> = vec![u32::MAX; n];
+    let mut newv: Vec<V3> = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        let p = m.verts[i];
+        let (x0, y0, z0) = grid.key(p.sub(V3::splat(eps)));
+        let (x1, y1, z1) = grid.key(p.add(V3::splat(eps)));
+        let mut found = u32::MAX;
+        let mut kx = x0;
+        while kx <= x1 && found == u32::MAX {
+            let mut ky = y0;
+            while ky <= y1 && found == u32::MAX {
+                let mut kz = z0;
+                while kz <= z1 && found == u32::MAX {
+                    if let Some(list) = grid.get((kx, ky, kz)) {
+                        for id in list {
+                            if (*newv.at(*id as usize)).sub(p).len2() <= eps * eps {
+                                found = *id;
+                                break;
+                            }
+                        }
+                    }
+                    kz = kz.plus(1);
+                }
+                ky = ky.plus(1);
+            }
+            kx = kx.plus(1);
+        }
+        if found == u32::MAX {
+            found = newv.len().u32();
+            newv.push(p);
+            grid.insert(p, found);
+        }
+        (*remap.at_mut(i)) = found;
+        i += 1;
+    }
+    let mut faces = Vec::with_capacity(m.faces.len());
+    for f in &m.faces {
+        let mut nf: Vec<u32> = Vec::with_capacity(f.len());
+        for i in f {
+            let r = (*remap.at(*i as usize));
+            if nf.is_empty() || *nf.last().unwrap() != r {
+                nf.push(r);
+            }
+        }
+        while nf.len() > 1 && nf[0] == *nf.last().unwrap() {
+            nf.pop();
+        }
+        if nf.len() >= 3 {
+            faces.push(nf);
+        }
+    }
+    m.verts = newv;
+    m.faces = faces;
+}
+
+#[derive(Drop)]
+pub struct Report {
+    pub verts: usize,
+    pub faces: usize,
+    pub tris: usize,
+    pub boundary_edges: usize,
+    pub nonmanifold_edges: usize,
+    pub watertight: bool,
+    pub volume: Real,
+    pub area: Real,
+    pub genus: i64,
+    pub shells: usize,
+    /// The middle of the first open or non-manifold edge, to say where a leak is.
+    pub open_at: V3,
+}
+
+/// Watertightness on the triangulation: every directed edge must be matched by
+/// exactly one reverse edge.
+pub fn report(m: &Mesh) -> Report {
+    let (tv, tris) = m.tri_mesh();
+    let nverts = tv.len();
+    // Undirected edge keys, split by direction (a->b with a < b, or not);
+    // an edge's two counts are its run lengths in the two sorted lists.
+    let mut fk: Vec<u64> = Vec::with_capacity(tris.len().times(3));
+    let mut bk: Vec<u64> = Vec::with_capacity(tris.len().times(3));
+    for t in &tris {
+        let (a, b, c) = (t[0], t[1], t[2]);
+        if a < b {
+            fk.push(pkey(a, b));
+        } else {
+            bk.push(pkey(b, a));
+        }
+        if b < c {
+            fk.push(pkey(b, c));
+        } else {
+            bk.push(pkey(c, b));
+        }
+        if c < a {
+            fk.push(pkey(c, a));
+        } else {
+            bk.push(pkey(a, c));
+        }
+    }
+    sort_keys(&mut fk);
+    sort_keys(&mut bk);
+    let mut boundary = 0;
+    let mut nonman = 0;
+    let mut n_edges = 0i64;
+    let mut open_at = V3::zero();
+    let mut i = 0;
+    let mut j = 0;
+    while i < fk.len() || j < bk.len() {
+        let key = if j >= bk.len() || (i < fk.len() && (*fk.at(i)) <= (*bk.at(j))) { (*fk.at(i)) } else { (*bk.at(j)) };
+        let mut fw = 0usize;
+        while i < fk.len() && (*fk.at(i)) == key {
+            fw = fw.plus(1);
+            i = i.plus(1);
+        }
+        let mut bw = 0usize;
+        while j < bk.len() && (*bk.at(j)) == key {
+            bw = bw.plus(1);
+            j = j.plus(1);
+        }
+        n_edges = n_edges.plus(1);
+        let bad = boundary.plus(nonman) == 0;
+        if fw.plus(bw) == 1 {
+            boundary = boundary.plus(1);
+        } else if !(fw == 1 && bw == 1) {
+            nonman = nonman.plus(1);
+        }
+        if bad && boundary.plus(nonman) > 0 {
+            open_at = tv.at((key >> 32) as usize).lerp(*tv.at((key & 0xffff_ffff) as usize), rl(0.5));
+        }
+    }
+    // Shells via union-find on triangle vertices.
+    let mut parent: Vec<usize> = Vec::with_capacity(nverts);
+    let mut i = 0;
+    while i < nverts {
+        parent.push(i);
+        i += 1;
+    }
+    let mut used = flags(nverts, false);
+    for t in &tris {
+        (*used.at_mut((*t.at(0)) as usize)) = true;
+        (*used.at_mut((*t.at(1)) as usize)) = true;
+        (*used.at_mut((*t.at(2)) as usize)) = true;
+        let a = find(&mut parent, t[0] as usize);
+        let b = find(&mut parent, t[1] as usize);
+        if a != b {
+            (*parent.at_mut(a)) = b;
+        }
+        let a = find(&mut parent, t[1] as usize);
+        let c = find(&mut parent, t[2] as usize);
+        if a != c {
+            (*parent.at_mut(a)) = c;
+        }
+    }
+    let mut shells = 0;
+    let mut nv = 0i64;
+    let mut i = 0;
+    while i < nverts {
+        if (*used.at(i)) {
+            nv = nv.plus(1);
+            if find(&mut parent, i) == i {
+                shells = shells.plus(1);
+            }
+        }
+        i += 1;
+    }
+    let chi = nv.minus(n_edges).plus(tris.len().i64());
+    let genus = (2.times(shells.i64()).minus(chi)) / 2;
+    Report {
+        verts: m.verts.len(),
+        faces: m.faces.len(),
+        tris: tris.len(),
+        boundary_edges: boundary,
+        nonmanifold_edges: nonman,
+        watertight: closed(&tris, tv.len(), boundary == 0 && nonman == 0),
+        volume: tri_volume(&tv, &tris),
+        area: tri_area(&tv, &tris),
+        genus,
+        shells,
+        open_at,
+    }
+}
+
+/// The number of separate pieces: groups of faces joined through shared corners.
+#[inline(never)]
+pub fn shells(m: &Mesh) -> usize {
+    let mut p = iota(m.verts.len());
+    let mut used = flags(m.verts.len(), false);
+    for f in &m.faces {
+        for v in f {
+            let (a, b) = (find(&mut p, *v as usize), find(&mut p, *f.at(0) as usize));
+            (*p.at_mut(a)) = b;
+            (*used.at_mut(*v as usize)) = true;
+        }
+    }
+    let mut n = 0;
+    let mut i = 0;
+    while i < p.len() {
+        if *used.at(i) && find(&mut p, i) == i {
+            n = n.plus(1);
+        }
+        i += 1;
+    }
+    n
+}
+
+/// `report(m).watertight` without the counts, volume and area.
+#[inline(never)]
+pub fn is_watertight(m: &Mesh) -> bool {
+    let (tv, tris) = m.tri_mesh();
+    closed(&tris, tv.len(), true)
+}
+
+/// The kernel's proved check. It agrees with the edge counts above, which `bob check` also reports.
+fn closed(tris: &Vec<[u32; 3]>, nverts: usize, _counted: bool) -> bool {
+    nverts <= u32::MAX as usize && crate::kernel::is_closed(tris, nverts as u32)
+}
+
+#[inline]
+fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
+    while (*p.at(x)) != x {
+        let g = (*p.at((*p.at(x))));
+        (*p.at_mut(x)) = g;
+        x = g;
+    }
+    x
+}

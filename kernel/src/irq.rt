@@ -16,7 +16,9 @@ pub fn idt_init() {
     let idt = unsafe { &mut *IDT.0.get() };
     for vector in 0..256u64 {
         let handler = prim::trap_stub(vector);
-        let dpl: u64 = if vector == 0x81 { 3 } else { 0 };
+        // Breakpoint and overflow are raised by user code (int3 /
+        // stack-overflow checks). A DPL0 gate turns those into #GP.
+        let dpl: u64 = if vector == 0x81 || vector == 3 || vector == 4 { 3 } else { 0 };
         // interrupt gate: selector 0x08, type 0xE, present
         idt[(vector * 2) as usize] = (handler & 0xffff)
             | (0x08 << 16)
@@ -31,6 +33,10 @@ pub fn idt_init() {
     idtr[1] = 0x0f; // limit 4095
     idtr[2..10].copy_from_slice(&base.to_le_bytes());
     prim::lidt(idtr.as_ptr());
+}
+
+pub fn idt_ptr() -> u64 {
+    unsafe { (*IDT.0.get()).as_ptr() as u64 }
 }
 
 pub fn pic_init() {

@@ -161,11 +161,92 @@ static CURRENT: AtomicUsize = AtomicUsize::new(0);
 struct CurrentCell(UnsafeCell<usize>);
 unsafe impl Sync for CurrentCell {}
 static CURRENT_IDX: CurrentCell = CurrentCell(UnsafeCell::new(0));
+fn current_index() -> usize {
+    prim::cpu_current()
+}
+static CPU_TASK: [AtomicUsize; 8] = [
+    AtomicUsize::new(0), AtomicUsize::new(0),
+    AtomicUsize::new(0), AtomicUsize::new(0),
+    AtomicUsize::new(0), AtomicUsize::new(0),
+    AtomicUsize::new(0), AtomicUsize::new(0),
+];
 fn set_current(idx: usize) {
     CURRENT.store(idx, Ordering::SeqCst);
+    prim::set_cpu_current(idx);
     unsafe { *CURRENT_IDX.0.get() = idx };
+    let cpu = prim::cpu_index();
+    if cpu < 8 {
+        CPU_TASK[cpu].store(idx, Ordering::SeqCst);
+    }
+}
+
+/// True when another CPU is still running a task in this address space.
+/// Page tables must not be freed or reused until that CPU schedules away.
+pub fn cr3_active_elsewhere(cr3: u64) -> bool {
+    if cr3 == 0 {
+        return false;
+    }
+    let me = prim::cpu_index();
+    let n = crate::smp::cpu_count().min(8);
+    let mut cpu = 0usize;
+    while cpu < n {
+        if cpu != me {
+            let idx = CPU_TASK[cpu].load(Ordering::SeqCst);
+            if idx < MAX_TASKS {
+                let t = &tasks()[idx];
+                if t.state != TaskState::Free && t.cr3 == cr3 {
+                    return true;
+                }
+            }
+        }
+        cpu += 1;
+    }
+    false
+}
+
+/// Wake parents waiting on a child that has already become a zombie.
+/// Used when collection was deferred until other CPUs left that address space.
+pub fn wake_zombie_child_waiters() {
+    for t in tasks().iter_mut() {
+        if t.state == TaskState::Waiting && t.wait == WaitKind::Child {
+            let child = t.wait_pid;
+            if child > 0 && proc::child_is_zombie(t.pid, child) {
+                t.state = TaskState::Ready;
+                t.wait = WaitKind::None;
+            }
+        }
+    }
 }
 static IDLE: AtomicUsize = AtomicUsize::new(usize::MAX);
+static CPU_IDLE: [AtomicUsize; 8] = [
+    AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX),
+    AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX),
+    AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX),
+    AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX),
+];
+fn idle_index() -> usize {
+    let cpu = prim::cpu_index();
+    if cpu < 8 {
+        let idx = CPU_IDLE[cpu].load(Ordering::SeqCst);
+        if idx != usize::MAX {
+            return idx;
+        }
+    }
+    IDLE.load(Ordering::SeqCst)
+}
+fn is_idle_task(idx: usize) -> bool {
+    if idx == IDLE.load(Ordering::SeqCst) {
+        return true;
+    }
+    let mut cpu = 0usize;
+    while cpu < 8 {
+        if CPU_IDLE[cpu].load(Ordering::SeqCst) == idx {
+            return true;
+        }
+        cpu += 1;
+    }
+    false
+}
 static NEXT_TID: AtomicUsize = AtomicUsize::new(1);
 static NEXT_KEY: AtomicUsize = AtomicUsize::new(0);
 pub static INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -184,14 +265,14 @@ pub fn uptime_ms() -> u64 {
     ticks() * 10
 }
 pub fn current_tid() -> i32 {
-    let t = tasks()[CURRENT.load(Ordering::SeqCst)].tid;
+    let t = tasks()[current_index()].tid;
     if t == 0 { 1 } else { t }
 }
 pub fn current_pid() -> i32 {
-    tasks()[CURRENT.load(Ordering::SeqCst)].pid
+    tasks()[current_index()].pid
 }
 pub fn current_proc_idx() -> i32 {
-    tasks()[CURRENT.load(Ordering::SeqCst)].proc_idx
+    tasks()[current_index()].proc_idx
 }
 pub fn boot_cr3() -> u64 {
     BOOT_CR3.load(Ordering::SeqCst)
@@ -212,8 +293,8 @@ fn copy_xsave(dst: *mut u8, src: *const u8) {
 
 /// Switch from the interrupted task to the next ready one.
 fn schedule(frame: *mut Frame, xsave_area: *mut u8) -> TrapResult {
-    let cur_idx = CURRENT.load(Ordering::SeqCst);
-    let idle_idx = IDLE.load(Ordering::SeqCst);
+    let cur_idx = current_index();
+    let idle_idx = idle_index();
     let all = tasks();
     all[cur_idx].frame = unsafe { *frame };
     copy_xsave(all[cur_idx].xsave.as_mut_ptr(), xsave_area);
@@ -224,7 +305,7 @@ fn schedule(frame: *mut Frame, xsave_area: *mut u8) -> TrapResult {
     let mut next = usize::MAX;
     for i in 1..=MAX_TASKS {
         let idx = (cur_idx + i) % MAX_TASKS;
-        if idx == idle_idx {
+        if idx == idle_idx || is_idle_task(idx) {
             continue;
         }
         if all[idx].state == TaskState::Ready {
@@ -254,8 +335,7 @@ fn schedule(frame: *mut Frame, xsave_area: *mut u8) -> TrapResult {
     // identity mappings are present (supervisor) in every process
     // page table, so the handler keeps working across the switch.
     let next_cr3 = if all[next].cr3 != 0 { all[next].cr3 } else { boot_cr3() };
-    if CURRENT_CR3.load(Ordering::SeqCst) != next_cr3 {
-        CURRENT_CR3.store(next_cr3, Ordering::SeqCst);
+    if prim::read_cr3() != next_cr3 {
         prim::write_cr3(next_cr3);
     }
     if all[next].kernel_stack_top != 0 {
@@ -283,7 +363,7 @@ fn free_task_resources(t: &mut Task) {
 }
 
 fn reap_zombies(except: usize) {
-    let idle_idx = IDLE.load(Ordering::SeqCst);
+    let idle_idx = idle_index();
     let all = tasks();
     for i in 0..MAX_TASKS {
         if i == except || i == idle_idx {
@@ -299,11 +379,11 @@ fn reap_zombies(except: usize) {
 }
 
 fn any_ready() -> bool {
-    let idle_idx = IDLE.load(Ordering::SeqCst);
+    let idle_idx = idle_index();
     tasks()
         .iter()
         .enumerate()
-        .any(|(i, t)| i != idle_idx && t.state == TaskState::Ready)
+        .any(|(i, t)| i != idle_idx && !is_idle_task(i) && t.state == TaskState::Ready)
 }
 
 pub fn wake_input() {
@@ -369,7 +449,7 @@ pub fn block_syscall(
     futex_addr: u64,
     deadline_tick: u64,
 ) -> TrapResult {
-    let cur = CURRENT.load(Ordering::SeqCst);
+    let cur = current_index();
     let all = tasks();
     all[cur].state = TaskState::Waiting;
     all[cur].wait = kind;
@@ -384,7 +464,7 @@ pub fn block_syscall(
 }
 
 pub fn block_child(frame: *mut Frame, xsave_area: *mut u8, pid: i32) -> TrapResult {
-    let cur = CURRENT.load(Ordering::SeqCst);
+    let cur = current_index();
     tasks()[cur].wait_pid = pid;
     block_syscall(frame, xsave_area, WaitKind::Child, 0, 0)
 }
@@ -398,22 +478,22 @@ pub fn block_child_timeout(
     pid: i32,
     deadline_tick: u64,
 ) -> TrapResult {
-    let cur = CURRENT.load(Ordering::SeqCst);
+    let cur = current_index();
     tasks()[cur].wait_pid = pid;
     tasks()[cur].wait_deadline = deadline_tick;
     block_syscall(frame, xsave_area, WaitKind::Child, 0, deadline_tick)
 }
 
 pub fn wait_deadline() -> u64 {
-    tasks()[CURRENT.load(Ordering::SeqCst)].wait_deadline
+    tasks()[current_index()].wait_deadline
 }
 
 pub fn clear_wait_deadline() {
-    tasks()[CURRENT.load(Ordering::SeqCst)].wait_deadline = 0;
+    tasks()[current_index()].wait_deadline = 0;
 }
 
 pub fn block_join(frame: *mut Frame, xsave_area: *mut u8, tid: i32) -> TrapResult {
-    let cur = CURRENT.load(Ordering::SeqCst);
+    let cur = current_index();
     tasks()[cur].join_tid = tid;
     block_syscall(frame, xsave_area, WaitKind::Join, 0, 0)
 }
@@ -428,14 +508,14 @@ pub fn schedule_now(frame: *mut Frame, xsave_area: *mut u8) -> TrapResult {
 }
 
 pub fn take_futex_timed_out() -> bool {
-    let cur = CURRENT.load(Ordering::SeqCst);
+    let cur = current_index();
     let v = tasks()[cur].futex_timed_out;
     tasks()[cur].futex_timed_out = false;
     v
 }
 
 pub fn set_clear_tid(addr: u64) {
-    let cur = CURRENT.load(Ordering::SeqCst);
+    let cur = current_index();
     tasks()[cur].clear_tid_addr = addr;
 }
 
@@ -449,13 +529,43 @@ pub fn sleep_ms(ms: u64) {
         task_yield();
         return;
     }
-    let cur = CURRENT.load(Ordering::SeqCst);
+    let cur = current_index();
     tasks()[cur].state = TaskState::Sleeping;
     tasks()[cur].wake_tick = ticks() + (ms + 9) / 10;
     prim::int81();
 }
 
 extern "C" fn idle_loop(_arg: u64) {
+    loop {
+        prim::sti();
+        prim::hlt();
+    }
+}
+
+/// Bring up one application processor as a scheduler CPU.
+pub fn ap_boot() {
+    let cpu = prim::cpu_index();
+    let tid = task_create(
+        unsafe { core::mem::transmute::<extern "C" fn(u64), u64>(idle_loop) },
+        0,
+        "idle",
+        65536,
+    )
+    .expect("ap idle");
+    for i in 0..MAX_TASKS {
+        if tasks()[i].tid == tid {
+            if cpu < 8 {
+                CPU_IDLE[cpu].store(i, Ordering::SeqCst);
+            }
+            set_current(i);
+            tasks()[i].state = TaskState::Running;
+            prim::set_tss_rsp0(tasks()[i].kernel_stack_top);
+            prim::set_syscall_stack(tasks()[i].kernel_stack_top);
+        }
+    }
+    prim::set_in_trap(0);
+    crate::smp::mark_online(cpu);
+    crate::smp::start_timer();
     loop {
         prim::sti();
         prim::hlt();
@@ -610,11 +720,11 @@ pub fn kill_process_tasks_except(pid: i32, except_tid: i32, code: i32) {
     }
 }
 
-/// Exit the current thread. If it is a process main thread, the
-/// whole process exits (handled by the caller via proc::exit).
-pub fn task_exit(code: i32) -> ! {
+/// Mark the current thread exited and wake its joiners. The caller
+/// must already be in a trap, or must schedule afterwards.
+pub fn finish_task_exit(code: i32) {
     let flags = prim::irq_save();
-    let cur = CURRENT.load(Ordering::SeqCst);
+    let cur = current_index();
     let all = tasks();
     all[cur].exit_code = code;
     all[cur].state = TaskState::Zombie;
@@ -632,6 +742,16 @@ pub fn task_exit(code: i32) -> ! {
         futex_wake(pid, clear, 1);
     }
     wake_joiners(tid);
+}
+
+/// Exit the current thread. If it is a process main thread, the
+/// whole process exits (handled by the caller via proc::exit).
+/// Kernel trampolines call this outside a trap, so it schedules with
+/// int 0x81. A user thread exit is already inside the syscall trap
+/// and must schedule there: a nested int 0x81 would drop only one
+/// kernel-lock depth and leave the lock held.
+pub fn task_exit(code: i32) -> ! {
+    finish_task_exit(code);
     prim::int81();
     loop {
         prim::cli();
@@ -676,14 +796,13 @@ pub fn set_detached(tid: i32) {
 
 /// Reset the current task for exec: new image, same kernel stack.
 pub fn exec_reset(frame: *mut Frame, entry: u64, rsp: u64, cr3: u64, name: &[u8]) {
-    let cur = CURRENT.load(Ordering::SeqCst);
+    let cur = current_index();
     let all = tasks();
     all[cur].cr3 = cr3;
     all[cur].pthread_keys = [0; 32];
     all[cur].clear_tid_addr = 0;
     all[cur].fs_base = 0;
     set_name(&mut all[cur], name);
-    CURRENT_CR3.store(cr3, Ordering::SeqCst);
     prim::write_cr3(cr3);
     prim::wrmsr(0xc0000100, 0);
     unsafe {
@@ -709,6 +828,12 @@ pub fn adopt_early_keys() {
 }
 
 /// Dedicated kernel thread state for _enter in trap context.
+static KERNEL_STATE: AtomicU64 = AtomicU64::new(0);
+
+pub fn kernel_state() -> u64 {
+    KERNEL_STATE.load(Ordering::SeqCst)
+}
+
 pub fn init_kernel_state() {
     let main_state = (tasks()[0].pthread_keys[0] as u64) & !1;
     if main_state == 0 {
@@ -726,6 +851,7 @@ pub fn init_kernel_state() {
             prim::mmio_write64(addr + 16, 0);
         }
         prim::register_kernel_state(addr | 1);
+        KERNEL_STATE.store(addr, Ordering::SeqCst);
     }
 }
 
@@ -734,7 +860,6 @@ pub fn init() {
         return;
     }
     BOOT_CR3.store(prim::read_cr3(), Ordering::SeqCst);
-    CURRENT_CR3.store(boot_cr3(), Ordering::SeqCst);
     let all = tasks();
     let keys = all[0].pthread_keys;
     let clear = all[0].clear_tid_addr;
@@ -760,6 +885,7 @@ pub fn init() {
     for i in 0..MAX_TASKS {
         if tasks()[i].tid == idle_tid {
             IDLE.store(i, Ordering::SeqCst);
+            CPU_IDLE[0].store(i, Ordering::SeqCst);
         }
     }
 }
@@ -842,7 +968,7 @@ pub extern "C" fn trap_dispatch(frame: *mut Frame, xsave_area: *mut u8) -> TrapR
             0 => {
                 TICKS.fetch_add(1, Ordering::SeqCst);
                 let now = ticks();
-                let cur = CURRENT.load(Ordering::SeqCst);
+                let cur = current_index();
                 let all = tasks();
                 all[cur].cpu_ticks += 1;
                 for t in all.iter_mut() {
@@ -860,16 +986,17 @@ pub extern "C" fn trap_dispatch(frame: *mut Frame, xsave_area: *mut u8) -> TrapR
                     }
                 }
                 all[cur].quantum -= 1;
+                wake_zombie_child_waiters();
                 if all[cur].quantum <= 0 && any_ready() {
                     need_sched = true;
                 }
-                if cur == IDLE.load(Ordering::SeqCst) && any_ready() {
+                if cur == idle_index() && any_ready() {
                     need_sched = true;
                 }
             }
             1 => {
                 irq::keyboard_irq();
-                if CURRENT.load(Ordering::SeqCst) == IDLE.load(Ordering::SeqCst)
+                if current_index() == idle_index()
                     && any_ready()
                 {
                     need_sched = true;
@@ -882,7 +1009,7 @@ pub extern "C" fn trap_dispatch(frame: *mut Frame, xsave_area: *mut u8) -> TrapR
                 while let Some(ch) = console::serial_try_getc() {
                     console::input_push(if ch == b'\r' { b'\n' } else { ch });
                 }
-                if CURRENT.load(Ordering::SeqCst) == IDLE.load(Ordering::SeqCst)
+                if current_index() == idle_index()
                     && any_ready()
                 {
                     need_sched = true;
@@ -892,6 +1019,31 @@ pub extern "C" fn trap_dispatch(frame: *mut Frame, xsave_area: *mut u8) -> TrapR
         }
         irq::pic_eoi(irq_no);
         if need_sched {
+            return schedule(frame, xsave_area);
+        }
+        return TrapResult { frame, xsave: xsave_area };
+    }
+    if vector == 0x40 {
+        // Local APIC timer. Each CPU uses it to pick up ready tasks.
+        crate::smp::lapic_eoi();
+        let cur = current_index();
+        let all = tasks();
+        all[cur].cpu_ticks += 1;
+        if all[cur].quantum > 0 {
+            all[cur].quantum -= 1;
+        }
+        wake_zombie_child_waiters();
+        if (all[cur].quantum == 0 || cur == idle_index()) && any_ready() {
+            return schedule(frame, xsave_area);
+        }
+        return TrapResult { frame, xsave: xsave_area };
+    }
+    if vector == 0x41 {
+        // Reschedule IPI. An idle CPU takes a ready thread immediately
+        // instead of waiting for the next local-APIC tick.
+        crate::smp::lapic_eoi();
+        let cur = current_index();
+        if cur == idle_index() && any_ready() {
             return schedule(frame, xsave_area);
         }
         return TrapResult { frame, xsave: xsave_area };
@@ -980,13 +1132,13 @@ pub fn getspecific(key: u32) -> usize {
     if key >= 32 {
         return 0;
     }
-    let cur = CURRENT.load(Ordering::SeqCst);
+    let cur = current_index();
     tasks()[cur].pthread_keys[key as usize]
 }
 
 pub fn setspecific(key: u32, value: usize) {
     if key < 32 {
-        let cur = CURRENT.load(Ordering::SeqCst);
+        let cur = current_index();
         tasks()[cur].pthread_keys[key as usize] = value;
     }
 }

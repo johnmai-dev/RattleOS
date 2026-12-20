@@ -89,6 +89,8 @@ unsafe extern "C" {
     #[unconfined]
     safe fn asm_write_cr3(value: u64);
     #[unconfined]
+    safe fn asm_invlpg(va: u64);
+    #[unconfined]
     safe fn asm_boot_pml4() -> u64;
     #[unconfined]
     safe fn asm_boot_pdpt() -> u64;
@@ -96,6 +98,32 @@ unsafe extern "C" {
     safe fn asm_set_tss_rsp0(value: u64);
     #[unconfined]
     safe fn asm_set_syscall_stack(value: u64);
+    #[unconfined]
+    safe fn asm_cpu_index() -> u64;
+    #[unconfined]
+    safe fn asm_lapic_ready();
+    #[unconfined]
+    safe fn asm_cpu_map_set(apic: u64, index: u64);
+    #[unconfined]
+    safe fn asm_set_cpu_current(index: u64);
+    #[unconfined]
+    safe fn asm_cpu_current() -> u64;
+    #[unconfined]
+    safe fn asm_prepare_cpu_gdt(index: u64);
+    #[unconfined]
+    safe fn asm_load_cpu_gdt(index: u64);
+    #[unconfined]
+    safe fn asm_ap_trampoline_addr() -> u64;
+    #[unconfined]
+    safe fn asm_ap_trampoline_end_addr() -> u64;
+    #[unconfined]
+    safe fn asm_set_cpu_kernel_state(index: u64, value: u64);
+    #[unconfined]
+    safe fn asm_set_ap_idt(ptr: u64);
+    #[unconfined]
+    safe fn asm_kernel_lock();
+    #[unconfined]
+    safe fn asm_kernel_unlock();
 }
 
 pub fn inb(port: u16) -> u8 { unsafe { asm_inb(port) } }
@@ -186,7 +214,21 @@ pub unsafe fn mmio_write64(addr: u64, value: u64) {
 
 pub fn read_cr3() -> u64 { unsafe { asm_read_cr3() } }
 pub fn write_cr3(value: u64) { unsafe { asm_write_cr3(value) } }
+pub fn invlpg(va: u64) { unsafe { asm_invlpg(va) } }
 pub fn boot_pml4() -> u64 { unsafe { asm_boot_pml4() } }
 pub fn boot_pdpt() -> u64 { unsafe { asm_boot_pdpt() } }
 pub fn set_tss_rsp0(value: u64) { unsafe { asm_set_tss_rsp0(value) } }
 pub fn set_syscall_stack(value: u64) { unsafe { asm_set_syscall_stack(value) } }
+pub fn cpu_index() -> usize { unsafe { asm_cpu_index() as usize } }
+pub fn lapic_ready() { unsafe { asm_lapic_ready() } }
+pub fn cpu_map_set(apic: u8, index: u8) { unsafe { asm_cpu_map_set(apic as u64, index as u64) } }
+pub fn set_cpu_current(index: usize) { unsafe { asm_set_cpu_current(index as u64) } }
+pub fn cpu_current() -> usize { unsafe { asm_cpu_current() as usize } }
+pub fn prepare_cpu_gdt(index: usize) { unsafe { asm_prepare_cpu_gdt(index as u64) } }
+pub fn load_cpu_gdt(index: usize) { unsafe { asm_load_cpu_gdt(index as u64) } }
+pub fn ap_trampoline() -> u64 { unsafe { asm_ap_trampoline_addr() } }
+pub fn ap_trampoline_end() -> u64 { unsafe { asm_ap_trampoline_end_addr() } }
+pub fn set_cpu_kernel_state(index: usize, value: u64) { unsafe { asm_set_cpu_kernel_state(index as u64, value) } }
+pub fn set_ap_idt(ptr: u64) { unsafe { asm_set_ap_idt(ptr) } }
+pub fn kernel_lock() { unsafe { asm_kernel_lock() } }
+pub fn kernel_unlock() { unsafe { asm_kernel_unlock() } }

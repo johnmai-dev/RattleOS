@@ -229,6 +229,18 @@ long_mode:
 trap_common:
     cmpb $0, rattle_ready(%rip)
     je early_trap
+    cmpq $0x42, 120(%rsp)
+    jne 22f
+    /* TLB shootdown. Must not take the kernel lock: the sender holds it. */
+    movq %cr3, %rax
+    movq %rax, %cr3
+    lock incq tlb_shoot_done(%rip)
+    movq $0xfee000b0, %rax
+    movl $0, (%rax)
+    POP_REGS
+    addq $16, %rsp
+    iretq
+22: call kernel_lock_acquire
     movq %rsp, %rbx           /* frame */
     subq $1152, %rsp
     movq %rsp, %rsi
@@ -246,11 +258,16 @@ trap_common:
     xsave (%rsi)
     movq %rbx, %rdi
     andq $-16, %rsp
-    incq in_trap(%rip)
+    call cpu_in_trap_ptr
+    incq (%rax)
+    movq %rbx, %rdi
     call trap_dispatch
-    decq in_trap(%rip)
-    movq %rax, %rsp           /* frame to resume */
-    movq %rdx, %rcx
+    movq %rax, %rbx
+    movq %rdx, %r12
+    call cpu_in_trap_ptr
+    decq (%rax)
+    movq %rbx, %rsp           /* frame to resume */
+    movq %r12, %rcx
     movl $7, %eax
     xorl %edx, %edx
     xrstor (%rcx)             /* SIMD state the scheduler selected */
@@ -258,9 +275,11 @@ trap_common:
     cmpq $257, (%rsp)         /* fabricated task-start frame? */
     je 4f
     addq $16, %rsp            /* skip vector, error */
+    call kernel_lock_release
     iretq
 4:  movq 16(%rsp), %rcx       /* rip */
     movq 40(%rsp), %rsp       /* new stack */
+    call kernel_lock_release
     jmp *%rcx
 
 .macro STUB vec, has_error
@@ -348,17 +367,58 @@ syscall_entry:
     movq %rax, 160(%rsp)      /* original rsp */
     jmp trap_common
 user_syscall_entry:
-    movq %rsp, user_rsp_scratch(%rip)
-    movq syscall_kernel_stack(%rip), %rsp
+    /* Save every register the trap frame needs, then switch to this
+     * CPU's kernel stack. The helper calls clobber registers, so the
+     * frame is rebuilt from the user-stack save area. */
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %rbp
+    pushq %rbx
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    movq %rsp, %r12
+    addq $120, %r12           /* original user rsp */
+    call cpu_user_rsp_ptr
+    movq %r12, (%rax)
+    call cpu_syscall_stack_ptr
+    movq (%rax), %rsp
+    call cpu_user_rsp_ptr
+    movq (%rax), %r12         /* original user rsp */
+    movq %r12, %r13
+    subq $120, %r13           /* base of the save area */
     pushq $0x23               /* user ss */
-    pushq user_rsp_scratch(%rip)
-    pushq %r11                /* rflags */
+    pushq %r12                /* user rsp */
+    pushq 64(%r13)            /* rflags, saved r11 */
     pushq $0x1b               /* user cs */
-    pushq %rcx                /* rip */
+    pushq 24(%r13)            /* rip, saved rcx */
     pushq $0                  /* error */
     pushq $256                /* vector */
-    PUSH_REGS
+    pushq 0(%r13)             /* rdi */
+    pushq 8(%r13)             /* rsi */
+    pushq 16(%r13)            /* rdx */
+    pushq 24(%r13)            /* rcx */
+    pushq 32(%r13)            /* rax */
+    pushq 40(%r13)            /* r8 */
+    pushq 48(%r13)            /* r9 */
+    pushq 56(%r13)            /* r10 */
+    pushq 64(%r13)            /* r11 */
+    pushq 72(%r13)            /* rbx */
+    pushq 80(%r13)            /* rbp */
+    pushq 88(%r13)            /* r12 */
+    pushq 96(%r13)            /* r13 */
+    pushq 104(%r13)           /* r14 */
+    pushq 112(%r13)           /* r15 */
     jmp trap_common
+
 
 /* ---------------- runtime foreign trampolines ----------------
  * The Rattle runtime imports these names; Rattle code may not export
@@ -419,9 +479,14 @@ pthread_getspecific:
      * the handler's _enter adopt recursively on every syscall. */
     testq %rdi, %rdi
     jnz 12f
-    cmpq $0, in_trap(%rip)
-    je 12f
-    movq kernel_state_value(%rip), %rax
+    pushq %rdi
+    call cpu_in_trap_ptr
+    movq (%rax), %rax
+    testq %rax, %rax
+    popq %rdi
+    jz 12f
+    call cpu_kernel_state_ptr
+    movq (%rax), %rax
     testq %rax, %rax
     jz 12f
     ret
@@ -429,11 +494,13 @@ pthread_getspecific:
     /* tasks[current].pthread_keys[key], layout registered by Rattle.
      * This must not call Rattle code: _enter calls getspecific, and
      * every Rattle export entry goes through _enter. */
-    movq key_current_ptr(%rip), %rax
+    pushq %rdi
+    call cpu_current_ptr
     movq (%rax), %rax
     imulq key_stride(%rip), %rax
     addq key_tasks_base(%rip), %rax
     addq key_keys_offset(%rip), %rax
+    popq %rdi
     movq (%rax,%rdi,8), %rax
     ret
 10: leaq early_keys(%rip), %rax
@@ -446,11 +513,15 @@ pthread_setspecific:
     jae 9f
     cmpb $0, rattle_ready(%rip)
     je 11f
-    movq key_current_ptr(%rip), %rax
+    pushq %rdi
+    pushq %rsi
+    call cpu_current_ptr
     movq (%rax), %rax
     imulq key_stride(%rip), %rax
     addq key_tasks_base(%rip), %rax
     addq key_keys_offset(%rip), %rax
+    popq %rsi
+    popq %rdi
     movq %rsi, (%rax,%rdi,8)
     xorl %eax, %eax
     ret
@@ -478,14 +549,21 @@ asm_register_foreign:
     ret
     .globl asm_get_in_trap, asm_set_in_trap
 asm_get_in_trap:
-    movq in_trap(%rip), %rax
+    call cpu_in_trap_ptr
+    movq (%rax), %rax
     ret
 asm_set_in_trap:
-    movq %rdi, in_trap(%rip)
+    pushq %rdi
+    call cpu_in_trap_ptr
+    popq %rdi
+    movq %rdi, (%rax)
     ret
     .globl asm_register_kernel_state
 asm_register_kernel_state:
-    movq %rdi, kernel_state_value(%rip)
+    pushq %rdi
+    call cpu_kernel_state_ptr
+    popq %rdi
+    movq %rdi, (%rax)
     ret
     .globl asm_register_key_storage
 asm_register_key_storage:
@@ -515,8 +593,22 @@ asm_outl: movl %edi, %edx; movl %esi, %eax; outl %eax, %dx; ret
 asm_mb_info:    movl mb_info, %eax; ret
 asm_mb_magic:   movl mb_magic, %eax; ret
 asm_kernel_end: movq $_kernel_end, %rax; ret
-asm_trap_stub:  leaq trap_stub_table(%rip), %rax
-                movq (%rax,%rdi,8), %rax; ret
+asm_trap_stub:
+    cmpq $64, %rdi
+    je 20f
+    cmpq $65, %rdi
+    je 21f
+    cmpq $66, %rdi
+    je 23f
+    leaq trap_stub_table(%rip), %rax
+    movq (%rax,%rdi,8), %rax
+    ret
+20: leaq trap_stub_64(%rip), %rax
+    ret
+21: leaq trap_stub_65(%rip), %rax
+    ret
+23: leaq trap_stub_66(%rip), %rax
+    ret
 
     .globl asm_lidt, asm_cli, asm_sti, asm_hlt, asm_pause, asm_int81
     .globl asm_irq_save, asm_irq_restore
@@ -536,8 +628,18 @@ asm_irq_restore: pushq %rdi; popfq; ret
     .globl asm_set_tss_rsp0, asm_set_syscall_stack
 asm_boot_pml4: leaq pml4(%rip), %rax; ret
 asm_boot_pdpt: leaq pdpt(%rip), %rax; ret
-asm_set_tss_rsp0: movq %rdi, tss+4(%rip); ret
-asm_set_syscall_stack: movq %rdi, syscall_kernel_stack(%rip); ret
+asm_set_tss_rsp0:
+    pushq %rdi
+    call cpu_tss_ptr
+    popq %rdi
+    movq %rdi, 4(%rax)
+    ret
+asm_set_syscall_stack:
+    pushq %rdi
+    call cpu_syscall_stack_ptr
+    popq %rdi
+    movq %rdi, (%rax)
+    ret
     .globl asm_set_ready, asm_early_mmap_top
     .globl asm_early_key_count, asm_early_key_value
 asm_set_ready: movb $1, rattle_ready(%rip); ret
@@ -878,7 +980,13 @@ trap_stub_table:
     .quad trap_stub_36, trap_stub_37, trap_stub_38, trap_stub_39
     .quad trap_stub_40, trap_stub_41, trap_stub_42, trap_stub_43
     .quad trap_stub_44, trap_stub_45, trap_stub_46, trap_stub_47
-    .rept 81
+    .rept 16
+    .quad trap_stub_32
+    .endr
+    .quad trap_stub_64
+    .quad trap_stub_65
+    .quad trap_stub_66
+    .rept 62
     .quad trap_stub_32
     .endr
     .quad trap_stub_129
@@ -893,6 +1001,363 @@ user_rsp_scratch: .quad 0
     .balign 16
 tss: .skip 104
 
+    .section .text
+    .code64
+/* ---------------- SMP: per-CPU state, kernel lock, AP startup ---------------- */
+    .globl trap_stub_64, trap_stub_65, trap_stub_66
+trap_stub_64:
+    pushq $0
+    pushq $64
+    PUSH_REGS
+    jmp trap_common
+trap_stub_65:
+    pushq $0
+    pushq $65
+    PUSH_REGS
+    jmp trap_common
+trap_stub_66:
+    pushq $0
+    pushq $66
+    PUSH_REGS
+    jmp trap_common
+
+    .globl asm_tlb_shoot_done, asm_tlb_shoot_clear
+asm_tlb_shoot_done:
+    movq tlb_shoot_done(%rip), %rax
+    ret
+asm_tlb_shoot_clear:
+    movq $0, tlb_shoot_done(%rip)
+    ret
+
+cpu_index:
+    cmpb $0, lapic_ready(%rip)
+    je 30f
+    movq $0xfee00020, %rax
+    movl (%rax), %eax
+    shrl $24, %eax
+    leaq cpu_map(%rip), %rcx
+    movzbq (%rcx,%rax), %rax
+    cmpq $0xff, %rax
+    jne 31f
+30: xorl %eax, %eax
+31: ret
+
+cpu_current_ptr:
+    call cpu_index
+    leaq cpu_current(%rip), %rcx
+    leaq (%rcx,%rax,8), %rax
+    ret
+cpu_syscall_stack_ptr:
+    call cpu_index
+    leaq cpu_syscall_stack(%rip), %rcx
+    leaq (%rcx,%rax,8), %rax
+    ret
+cpu_user_rsp_ptr:
+    call cpu_index
+    leaq cpu_user_rsp(%rip), %rcx
+    leaq (%rcx,%rax,8), %rax
+    ret
+cpu_in_trap_ptr:
+    call cpu_index
+    leaq cpu_in_trap(%rip), %rcx
+    leaq (%rcx,%rax,8), %rax
+    ret
+cpu_kernel_state_ptr:
+    call cpu_index
+    leaq cpu_kernel_state(%rip), %rcx
+    leaq (%rcx,%rax,8), %rax
+    ret
+cpu_tss_ptr:
+    call cpu_index
+    imulq $104, %rax, %rax
+    leaq cpu_tss(%rip), %rcx
+    addq %rcx, %rax
+    ret
+
+kernel_lock_acquire:
+    call cpu_index
+    movl %eax, %ecx
+    cmpl %ecx, kernel_lock_owner(%rip)
+    jne 40f
+    incl kernel_lock_depth(%rip)
+    ret
+40: sti
+    pause
+    cli
+    movl kernel_lock_flag(%rip), %eax
+    testl %eax, %eax
+    jne 40b
+    movl $1, %eax
+    xchgl %eax, kernel_lock_flag(%rip)
+    testl %eax, %eax
+    jne 40b
+    movl %ecx, kernel_lock_owner(%rip)
+    movl $1, kernel_lock_depth(%rip)
+    ret
+
+kernel_lock_release:
+    decl kernel_lock_depth(%rip)
+    cmpl $0, kernel_lock_depth(%rip)
+    jne 41f
+    movl $-1, kernel_lock_owner(%rip)
+    movl $0, kernel_lock_flag(%rip)
+41: ret
+
+    .globl asm_cpu_index, asm_cpu_map_set
+    .globl asm_lapic_ready, asm_set_cpu_current, asm_cpu_current
+    .globl asm_prepare_cpu_gdt, asm_load_cpu_gdt, asm_ap_trampoline
+    .globl asm_ap_trampoline_end
+    .globl asm_ap_trampoline_addr, asm_ap_trampoline_end_addr
+    .globl asm_set_cpu_kernel_state, asm_set_ap_idt
+    .globl asm_kernel_lock, asm_kernel_unlock, asm_ap_setup
+    .globl asm_cpu_gdt_base
+asm_cpu_index:
+    call cpu_index
+    ret
+asm_lapic_ready:
+    movb $1, lapic_ready(%rip)
+    ret
+asm_cpu_map_set:
+    /* rdi = apic id, rsi = cpu index */
+    leaq cpu_map(%rip), %rax
+    movb %sil, (%rax,%rdi)
+    ret
+asm_set_cpu_current:
+    pushq %rdi
+    call cpu_current_ptr
+    popq %rdi
+    movq %rdi, (%rax)
+    ret
+asm_cpu_current:
+    call cpu_current_ptr
+    movq (%rax), %rax
+    ret
+asm_prepare_cpu_gdt:
+    /* rdi = cpu index. Copy the boot GDT and point its TSS descriptor
+     * at this CPU's TSS. */
+    pushq %rbx
+    movq %rdi, %rbx
+    imulq $56, %rbx, %rax
+    leaq cpu_gdt(%rip), %rcx
+    addq %rcx, %rax
+    leaq gdt(%rip), %rsi
+    movq %rax, %rdi
+    movl $7, %ecx
+42: movq (%rsi), %rdx
+    movq %rdx, (%rdi)
+    addq $8, %rsi
+    addq $8, %rdi
+    decl %ecx
+    jnz 42b
+    movq %rbx, %rax
+    imulq $104, %rax, %rax
+    leaq cpu_tss(%rip), %rcx
+    addq %rcx, %rax
+    movq %rbx, %rdx
+    imulq $56, %rdx, %rdx
+    leaq cpu_gdt(%rip), %rcx
+    addq %rcx, %rdx
+    movw %ax, 0x2a(%rdx)
+    shrq $16, %rax
+    movb %al, 0x2c(%rdx)
+    movb %ah, 0x2f(%rdx)
+    shrq $16, %rax
+    movl %eax, 0x30(%rdx)
+    movb $0x89, 0x2d(%rdx)    /* available 64-bit TSS; boot LTR set the busy bit */
+    movq %rbx, %rax
+    imulq $104, %rax, %rax
+    leaq cpu_tss(%rip), %rcx
+    addq %rcx, %rax
+    movw $104, 102(%rax)
+    popq %rbx
+    ret
+asm_set_cpu_kernel_state:
+    /* rdi = cpu index, rsi = state */
+    leaq cpu_kernel_state(%rip), %rax
+    movq %rsi, (%rax,%rdi,8)
+    ret
+asm_set_ap_idt:
+    movq %rdi, ap_idt_ptr(%rip)
+    ret
+asm_kernel_lock:
+    call kernel_lock_acquire
+    ret
+asm_kernel_unlock:
+    call kernel_lock_release
+    ret
+asm_ap_setup:
+    /* Called on an AP in long mode, before any Rattle code. */
+    movq %cr4, %rax
+    orq $0x406a0, %rax
+    movq %rax, %cr4
+    xorl %ecx, %ecx
+    xgetbv
+    orl $7, %eax
+    xsetbv
+    fninit
+    /* SYSCALL is #UD unless EFER.SCE is set on this CPU. */
+    movl $0xc0000080, %ecx
+    rdmsr
+    orl $1, %eax
+    wrmsr
+    movl $0xc0000081, %ecx
+    movl $0, %eax
+    movl $0x00100008, %edx
+    wrmsr
+    movl $0xc0000082, %ecx
+    movq $syscall_entry, %rax
+    movq %rax, %rdx
+    shrq $32, %rdx
+    wrmsr
+    movl $0xc0000084, %ecx
+    movl $0x600, %eax
+    xorl %edx, %edx
+    wrmsr
+    movq ap_idt_ptr(%rip), %rax
+    subq $16, %rsp
+    movw $4095, (%rsp)
+    movq %rax, 2(%rsp)
+    lidt (%rsp)
+    addq $16, %rsp
+    call cpu_index
+    movq %rax, %rdi
+    call asm_load_cpu_gdt
+    /* The trampoline entered 64-bit mode with CS 0x18. The kernel GDT
+     * uses 0x18 for user code, so reload CS as the kernel selector. */
+    pushq $0x08
+    leaq 1f(%rip), %rax
+    pushq %rax
+    lretq
+1:
+    call cpu_in_trap_ptr
+    movq $1, (%rax)
+    ret
+asm_ap_trampoline_addr:
+    leaq asm_ap_trampoline(%rip), %rax
+    ret
+asm_ap_trampoline_end_addr:
+    leaq asm_ap_trampoline_end(%rip), %rax
+    ret
+asm_cpu_gdt_base:
+    imulq $56, %rdi, %rdi
+    leaq cpu_gdt(%rip), %rax
+    addq %rdi, %rax
+    ret
+asm_load_cpu_gdt:
+    /* rdi = cpu index */
+    imulq $56, %rdi, %rdi
+    leaq cpu_gdt(%rip), %rax
+    addq %rdi, %rax
+    subq $16, %rsp
+    movw $55, (%rsp)
+    movq %rax, 2(%rsp)
+    lgdt (%rsp)
+    addq $16, %rsp
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movw $0x28, %ax
+    ltr %ax
+    ret
+
+/* AP trampoline. Copied to 0x8000 before SIPI. Uses fixed addresses
+ * in that page for the temporary GDT and the boot parameters. */
+    .balign 16
+    .code16
+asm_ap_trampoline:
+    cli
+    xorw %ax, %ax
+    movw %ax, %ds
+    lgdtl 0x8180
+    movl %cr0, %eax
+    orl $1, %eax
+    movl %eax, %cr0
+    ljmpl $0x08, $0x8060
+    .balign 16
+    .org asm_ap_trampoline + 0x60
+    .code32
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl %cr4, %eax
+    orl $0x20, %eax
+    movl %eax, %cr4
+    movl 0x81c0, %eax
+    movl %eax, %cr3
+    movl $0xc0000080, %ecx
+    rdmsr
+    orl $0x100, %eax
+    wrmsr
+    movl %cr0, %eax
+    orl $0x80000000, %eax
+    movl %eax, %cr0
+    ljmpl $0x18, $0x80c0
+    .balign 16
+    .org asm_ap_trampoline + 0xc0
+    .code64
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movq 0x81c8, %rsp
+    xorq %rbp, %rbp
+    movq 0x81d8, %rax
+    lgdt (%rax)
+    /* asm_load_cpu_gdt does the LTR. A second LTR of a busy TSS #GPs. */
+    movq $0xfee000f0, %rax
+    movl (%rax), %edx
+    orl $0x1ff, %edx
+    movl %edx, (%rax)
+    /* Absolute call: this blob runs at 0x8000, so a relative call
+     * would land at the wrong address after the copy. */
+    movabs $asm_ap_setup, %rax
+    call *%rax
+    movq 0x81d0, %rax
+    call *%rax
+43: cli
+    hlt
+    jmp 43b
+    .org asm_ap_trampoline + 0x180
+    /* temporary GDT pointer and GDT, copied to 0x8180.
+     * The first far jump enters 32-bit protected mode, so selector
+     * 0x08 is a 32-bit code segment. Selector 0x18 is the 64-bit
+     * code segment used after paging and EFER.LME are on. */
+    .word 31
+    .long 0x8190
+    .org asm_ap_trampoline + 0x190
+    .quad 0
+    .quad 0x00cf9a000000ffff
+    .quad 0x00cf92000000ffff
+    .quad 0x00af9a000000ffff
+    .org asm_ap_trampoline + 0x1c0
+    .quad 0 /* cr3 */
+    .quad 0 /* stack */
+    .quad 0 /* entry */
+    .quad 0 /* gdt pointer */
+asm_ap_trampoline_end:
+
+    .section .data
+    .balign 8
+lapic_ready: .byte 0
+    .balign 8
+cpu_map: .fill 256, 1, 0xff
+cpu_current: .skip 64
+cpu_syscall_stack: .skip 64
+cpu_user_rsp: .skip 64
+cpu_in_trap: .skip 64
+cpu_kernel_state: .skip 64
+    .balign 16
+cpu_tss: .skip 832
+cpu_gdt: .skip 448
+    .globl tlb_shoot_done
+tlb_shoot_done: .quad 0
+kernel_lock_flag: .long 0
+kernel_lock_owner: .long -1
+kernel_lock_depth: .long 0
+ap_idt_ptr: .quad 0
+
     .section .bss
     .balign 4096
 pml4: .skip 4096
@@ -901,5 +1366,6 @@ pd0:  .skip 16384
     .balign 16
 boot_stack: .skip 16384
 boot_stack_top:
+
 
     .section .note.GNU-stack, "", @progbits

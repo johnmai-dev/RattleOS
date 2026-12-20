@@ -8,7 +8,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{console, fs, mem, net, prim, sched};
+use crate::{console, fs, mem, net, prim, sched, smp};
 
 pub const USER_BASE: u64 = 0x1_0000_0000;
 pub const USER_END: u64 = 0x1_4000_0000;
@@ -16,10 +16,11 @@ pub const MMAP_BASE: u64 = 0x1_1000_0000;
 pub const FB_VA: u64 = 0x1_3c00_0000;
 pub const STACK_TOP_VA: u64 = 0x1_3f00_0000;
 pub const MAIN_STACK_LEN: u64 = 2 * 1024 * 1024;
-pub const THREAD_STACK_LEN: u64 = 512 * 1024;
+pub const THREAD_STACK_LEN: u64 = 8 * 1024 * 1024;
 const PAGE: u64 = 4096;
 pub const MAX_PROC: usize = 32;
 const MAX_MAPPINGS: usize = 256;
+const MAX_FREE_VA: usize = 128;
 const MAX_FD: usize = 16;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -36,6 +37,12 @@ struct Mapping {
     pages: u64,
     used: bool,
     owned: bool, // false for framebuffer (device memory)
+}
+
+#[derive(Clone, Copy)]
+struct FreeVa {
+    va: u64,
+    len: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +65,7 @@ struct Process {
     user_pd: u64,
     mappings: [Mapping; MAX_MAPPINGS],
     mmap_bump: u64,
+    free_va: [FreeVa; MAX_FREE_VA],
     next_key: u32,
     fds: [Fd; MAX_FD],
     exit_code: i32,
@@ -81,6 +89,7 @@ impl Process {
             mappings: [Mapping { va: 0, phys: 0, pages: 0, used: false, owned: true };
                 MAX_MAPPINGS],
             mmap_bump: MMAP_BASE,
+            free_va: [FreeVa { va: 0, len: 0 }; MAX_FREE_VA],
             next_key: 0,
             fds: [Fd { kind: 0, file_idx: -1, pos: 0, writable: false }; MAX_FD],
             exit_code: 0,
@@ -242,6 +251,7 @@ fn map_page(p: &mut Process, va: u64, phys: u64, extra_flags: u64) -> Option<()>
     }
     let pt = pd_entry & !0xfff;
     pte_write(pt, pt_idx, (phys & !0xfff) | 7 | extra_flags);
+    prim::invlpg(va);
     Some(())
 }
 
@@ -254,6 +264,9 @@ fn unmap_page(p: &mut Process, va: u64) {
     }
     let pt = pd_entry & !0xfff;
     pte_write(pt, pt_idx, 0);
+    // The TLB may still hold this VA. A later reuse of the same VA
+    // would otherwise keep writing through the old physical page.
+    prim::invlpg(va);
 }
 
 fn record_mapping(p: &mut Process, va: u64, phys: u64, pages: u64, owned: bool) -> bool {
@@ -285,23 +298,113 @@ fn map_fresh(p: &mut Process, va: u64, pages: u64) -> Option<u64> {
     Some(phys)
 }
 
+/// Take `len` bytes of user VA: first fit in a freed hole, else bump.
+fn va_take(p: &mut Process, len: u64) -> Option<u64> {
+    let mut i = 0usize;
+    while i < MAX_FREE_VA {
+        if p.free_va[i].len >= len {
+            let va = p.free_va[i].va;
+            if p.free_va[i].len == len {
+                p.free_va[i] = FreeVa { va: 0, len: 0 };
+            } else {
+                p.free_va[i].va += len;
+                p.free_va[i].len -= len;
+            }
+            return Some(va);
+        }
+        i += 1;
+    }
+    let va = p.mmap_bump;
+    if va + len > FB_VA {
+        return None;
+    }
+    p.mmap_bump = va + len;
+    Some(va)
+}
+
+fn va_clear(p: &mut Process) {
+    let mut i = 0usize;
+    while i < MAX_FREE_VA {
+        p.free_va[i] = FreeVa { va: 0, len: 0 };
+        i += 1;
+    }
+}
+
+/// Return a mmap-window VA range and merge it with adjacent holes.
+/// A hole that reaches the bump pointer is absorbed back into the bump.
+fn va_give(p: &mut Process, va: u64, len: u64) {
+    if len == 0 || va < MMAP_BASE || va + len > FB_VA {
+        return;
+    }
+    let mut slot = MAX_FREE_VA;
+    let mut i = 0usize;
+    while i < MAX_FREE_VA {
+        if p.free_va[i].len == 0 && slot == MAX_FREE_VA {
+            slot = i;
+        }
+        i += 1;
+    }
+    if slot == MAX_FREE_VA {
+        return;
+    }
+    p.free_va[slot] = FreeVa { va, len };
+    let mut merged = true;
+    while merged {
+        merged = false;
+        let mut a = 0usize;
+        while a < MAX_FREE_VA {
+            if p.free_va[a].len != 0 {
+                let mut b = a + 1;
+                while b < MAX_FREE_VA {
+                    if p.free_va[b].len != 0 {
+                        let left_end = p.free_va[a].va + p.free_va[a].len;
+                        let right_end = p.free_va[b].va + p.free_va[b].len;
+                        if left_end == p.free_va[b].va {
+                            p.free_va[a].len += p.free_va[b].len;
+                            p.free_va[b] = FreeVa { va: 0, len: 0 };
+                            merged = true;
+                        } else if right_end == p.free_va[a].va {
+                            p.free_va[a].va = p.free_va[b].va;
+                            p.free_va[a].len += p.free_va[b].len;
+                            p.free_va[b] = FreeVa { va: 0, len: 0 };
+                            merged = true;
+                        }
+                    }
+                    b += 1;
+                }
+            }
+            a += 1;
+        }
+    }
+    let mut reclaimed = true;
+    while reclaimed {
+        reclaimed = false;
+        let mut k = 0usize;
+        while k < MAX_FREE_VA {
+            if p.free_va[k].len != 0 && p.free_va[k].va + p.free_va[k].len == p.mmap_bump {
+                p.mmap_bump = p.free_va[k].va;
+                p.free_va[k] = FreeVa { va: 0, len: 0 };
+                reclaimed = true;
+            }
+            k += 1;
+        }
+    }
+}
+
 /// Allocate user memory (native SYS_MEM_ALLOC and the mmap
-/// compatibility slot). First-fit over freed VA ranges, else bump.
+/// compatibility slot). Reuses freed VA holes, then bumps.
 pub fn mem_alloc(idx: usize, len: u64) -> Option<u64> {
     let pages = (len + PAGE - 1) / PAGE;
     if pages == 0 {
         return None;
     }
+    let need = pages * PAGE;
     let p = &mut procs()[idx];
-    // reuse a freed range recorded in a dead mapping slot is not
-    // tracked; bump allocation with VA recycling on exact free is
-    // handled by free_mapping lowering the bump when possible.
-    let va = p.mmap_bump;
-    if va + pages * PAGE > FB_VA {
+    let va = va_take(p, need)?;
+    if map_fresh(p, va, pages).is_none() {
+        va_give(p, va, need);
         return None;
     }
-    map_fresh(p, va, pages)?;
-    p.mmap_bump = va + pages * PAGE;
     Some(va)
 }
 
@@ -327,8 +430,7 @@ pub fn map_device(idx: usize, va: u64, phys: u64, len: u64) -> Option<()> {
 
 /// Free the mapping covering [va, va+len) (exact mapping or a
 /// page-aligned subrange of one). Physical pages return to the
-/// allocator; VA space is recycled by lowering the bump pointer
-/// when the freed range is at the top.
+/// allocator; the VA range is returned to the free list and reused.
 pub fn free_mapping(idx: usize, va: u64, len: u64) {
     if idx >= MAX_PROC {
         return;
@@ -352,15 +454,13 @@ pub fn free_mapping(idx: usize, va: u64, len: u64) {
         for pg in 0..pages {
             unmap_page(p, va + pg * PAGE);
         }
+        smp::tlb_shootdown();
         if m.owned {
             let phys_off = va - m.va;
             mem::page_free(m.phys + phys_off, pages as usize);
         }
         if va == m.va && pages == m.pages {
             p.mappings[i].used = false;
-            if f_end == p.mmap_bump && va >= MMAP_BASE {
-                p.mmap_bump = va;
-            }
         } else if va == m.va {
             // shrink from the front
             p.mappings[i].va = f_end;
@@ -368,12 +468,28 @@ pub fn free_mapping(idx: usize, va: u64, len: u64) {
             p.mappings[i].pages -= pages;
         } else if f_end == m_end {
             p.mappings[i].pages -= pages;
-            if f_end == p.mmap_bump && va >= MMAP_BASE {
-                p.mmap_bump = va;
+        } else {
+            // Middle free: keep the prefix in this record and the
+            // suffix in a new one. Leaving the old record covering
+            // the hole lets a later reuse overlap a live mapping.
+            let suffix_pages = (m_end - f_end) / PAGE;
+            let prefix_pages = (va - m.va) / PAGE;
+            if prefix_pages == 0 || suffix_pages == 0
+                || !record_mapping(
+                    p,
+                    f_end,
+                    m.phys + (f_end - m.va),
+                    suffix_pages,
+                    m.owned,
+                )
+            {
+                return;
             }
+            p.mappings[i].pages = prefix_pages;
         }
-        // Middle frees leak the VA range (pages are freed); heap
-        // segment patterns free whole mappings in practice.
+        // Give the VA back even when the hole is not at the bump.
+        // The next allocation reuses that hole.
+        va_give(p, va, pages * PAGE);
         return;
     }
 }
@@ -673,6 +789,7 @@ pub fn exec(idx: usize, name: &[u8], arg: &[u8]) -> Option<(u64, u64, u64)> {
     {
         let p = &mut procs()[idx];
         p.mmap_bump = MMAP_BASE;
+        va_clear(p);
         p.next_key = 0;
         p.name = [0; 24];
         p.name[..prog_name_len].copy_from_slice(&prog_name[..prog_name_len]);
@@ -758,12 +875,25 @@ pub fn collect_child(ppid: i32, pid: i32) -> Option<i32> {
         return None;
     }
     let code = p.exit_code;
+    // Other CPUs may still be executing this process after it became a
+    // zombie. Freeing the page tables now would let the allocator reuse
+    // and zero a live CR3.
+    if sched::cr3_active_elsewhere(p.cr3) {
+        return None;
+    }
     // If we are running under the child's CR3 (should not happen:
     // the waiter is the parent), switch back first.
     free_all_mappings(&mut procs()[idx]);
     pipe_close_all(idx);
     procs()[idx] = Process::new();
     Some(code)
+}
+
+pub fn child_is_zombie(ppid: i32, pid: i32) -> bool {
+    match find_by_pid(pid) {
+        Some(idx) => procs()[idx].ppid == ppid && procs()[idx].state == ProcState::Zombie,
+        None => false,
+    }
 }
 
 pub fn child_exists(ppid: i32, pid: i32) -> bool {

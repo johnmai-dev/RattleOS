@@ -1,0 +1,363 @@
+// SMP bring-up: find CPUs in the ACPI MADT, start them, and report
+// how many scheduler CPUs are online.
+#![dialect(Rust)]
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::{console, mem, prim, sched};
+
+const MAX_CPUS: usize = 8;
+const LAPIC: u64 = 0xfee0_0000;
+const TRAMPOLINE: u64 = 0x8000;
+
+static ONLINE: AtomicUsize = AtomicUsize::new(1);
+static CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
+static APIC_ID: [AtomicUsize; MAX_CPUS] = [
+    AtomicUsize::new(0), AtomicUsize::new(0),
+    AtomicUsize::new(0), AtomicUsize::new(0),
+    AtomicUsize::new(0), AtomicUsize::new(0),
+    AtomicUsize::new(0), AtomicUsize::new(0),
+];
+
+pub fn cpu_count() -> usize {
+    CPU_COUNT.load(Ordering::SeqCst)
+}
+
+pub fn mark_online(cpu: usize) {
+    let _ = cpu;
+    ONLINE.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn lapic_eoi() {
+    lapic_write(0xb0, 0);
+}
+
+/// Periodic local-APIC timer so this CPU can schedule ready tasks.
+pub fn start_timer() {
+    lapic_write(0x3e0, 0x3);
+    lapic_write(0x320, 0x40 | (1 << 17));
+    lapic_write(0x380, 400_000_000);
+}
+
+unsafe extern "C" {
+    #[unconfined]
+    safe fn asm_tlb_shoot_done() -> u64;
+    #[unconfined]
+    safe fn asm_tlb_shoot_clear();
+}
+
+/// Invalidate this address space on the other CPUs before freed pages are reused.
+pub fn tlb_shootdown() {
+    let me = crate::prim::cpu_index();
+    let n = CPU_COUNT.load(Ordering::SeqCst).min(MAX_CPUS);
+    if n <= 1 {
+        return;
+    }
+    unsafe { asm_tlb_shoot_clear() };
+    let mut targets = 0u64;
+    let mut i = 0usize;
+    while i < n {
+        if i != me {
+            let apic = APIC_ID[i].load(Ordering::SeqCst) as u8;
+            lapic_write(0x310, (apic as u32) << 24);
+            lapic_write(0x300, 0x0000_4042);
+            let mut spins = 0u32;
+            while lapic_read(0x300) & (1 << 12) != 0 && spins < 100000 {
+                prim::pause();
+                spins += 1;
+            }
+            targets += 1;
+        }
+        i += 1;
+    }
+    let mut spins = 0u32;
+    while unsafe { asm_tlb_shoot_done() } < targets && spins < 1000000 {
+        prim::pause();
+        spins += 1;
+    }
+}
+
+/// Wake the other CPUs so they can pick up a thread that just became ready.
+/// The sender already holds the kernel lock, so this must not wait for
+/// delivery: the target spins on that same lock until the sender returns.
+pub fn resched_others() {
+    let me = crate::prim::cpu_index();
+    let n = CPU_COUNT.load(Ordering::SeqCst).min(MAX_CPUS);
+    let mut i = 0usize;
+    while i < n {
+        if i != me {
+            let apic = APIC_ID[i].load(Ordering::SeqCst) as u8;
+            lapic_write(0x310, (apic as u32) << 24);
+            // Fixed delivery, vector 0x41. Wait only until the IPI is
+            // accepted; the handler itself needs the kernel lock.
+            lapic_write(0x300, 0x0000_4041);
+            let mut spins = 0u32;
+            while lapic_read(0x300) & (1 << 12) != 0 && spins < 100000 {
+                prim::pause();
+                spins += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn lapic_read(off: u64) -> u32 {
+    unsafe { prim::mmio_read32(LAPIC + off) }
+}
+fn lapic_write(off: u64, value: u32) {
+    unsafe { prim::mmio_write32(LAPIC + off, value) }
+}
+
+fn delay() {
+    let start = prim::rdtsc();
+    while prim::rdtsc().wrapping_sub(start) < 2_000_000 {
+        prim::pause();
+    }
+}
+
+fn acpi_checksum(addr: u64, len: usize) -> bool {
+    let mut sum = 0u8;
+    let mut i = 0usize;
+    while i < len {
+        sum = sum.wrapping_add(unsafe { prim::mmio_read8(addr + i as u64) });
+        i += 1;
+    }
+    sum == 0
+}
+
+fn find_rsdp() -> u64 {
+    let mut addr = 0xe0000u64;
+    while addr < 0x100000 {
+        let mut sig = [0u8; 8];
+        let mut i = 0usize;
+        while i < 8 {
+            sig[i] = unsafe { prim::mmio_read8(addr + i as u64) };
+            i += 1;
+        }
+        if &sig == b"RSD PTR " && acpi_checksum(addr, 20) {
+            return addr;
+        }
+        addr += 16;
+    }
+    0
+}
+
+fn find_madt() -> u64 {
+    let rsdp = find_rsdp();
+    if rsdp == 0 {
+        return 0;
+    }
+    let rsdt = unsafe { prim::mmio_read32(rsdp + 16) } as u64;
+    if rsdt == 0 {
+        return 0;
+    }
+    let len = unsafe { prim::mmio_read32(rsdt + 4) } as usize;
+    if len < 36 || len > 4096 {
+        return 0;
+    }
+    let mut off = 36usize;
+    while off + 4 <= len {
+        let entry = unsafe { prim::mmio_read32(rsdt + off as u64) } as u64;
+        let mut sig = [0u8; 4];
+        let mut i = 0usize;
+        while i < 4 {
+            sig[i] = unsafe { prim::mmio_read8(entry + i as u64) };
+            i += 1;
+        }
+        if &sig == b"APIC" {
+            return entry;
+        }
+        off += 4;
+    }
+    0
+}
+
+fn collect_apics(out: &mut [u8; MAX_CPUS]) -> usize {
+    let madt = find_madt();
+    if madt == 0 {
+        out[0] = (lapic_read(0x20) >> 24) as u8;
+        return 1;
+    }
+    let len = unsafe { prim::mmio_read32(madt + 4) } as usize;
+    let mut n = 0usize;
+    let mut off = 44usize;
+    while off + 8 <= len && n < MAX_CPUS {
+        let kind = unsafe { prim::mmio_read8(madt + off as u64) };
+        let elen = unsafe { prim::mmio_read8(madt + off as u64 + 1) } as usize;
+        if elen < 2 {
+            break;
+        }
+        if kind == 0 && elen >= 8 {
+            let apic = unsafe { prim::mmio_read8(madt + off as u64 + 3) };
+            let flags = unsafe { prim::mmio_read32(madt + off as u64 + 4) };
+            if flags & 1 != 0 {
+                out[n] = apic;
+                n += 1;
+            }
+        }
+        off += elen;
+    }
+    if n == 0 {
+        out[0] = (lapic_read(0x20) >> 24) as u8;
+        return 1;
+    }
+    n
+}
+
+fn lapic_init_ipi(apic: u8, low: u32) {
+    lapic_write(0x310, (apic as u32) << 24);
+    lapic_write(0x300, low);
+    let mut spins = 0u32;
+    while lapic_read(0x300) & (1 << 12) != 0 && spins < 100000 {
+        prim::pause();
+        spins += 1;
+    }
+}
+
+fn start_ap(index: usize, apic: u8) {
+    let stack = mem::page_alloc(8).expect("ap stack") + 8 * 4096;
+    let state = make_kernel_state();
+    prim::set_cpu_kernel_state(index, state);
+    prim::prepare_cpu_gdt(index);
+    let gdt = prim::ap_trampoline(); // placeholder replaced below
+    let _ = gdt;
+    // Per-CPU GDT pointer lives in kernel data; asm_prepare_cpu_gdt built it.
+    // The trampoline reads the pointer from the copied parameter block.
+    let gdt_ptr = cpu_gdt_ptr(index);
+    unsafe {
+        prim::mmio_write64(TRAMPOLINE + 0x1c0, prim::read_cr3());
+        prim::mmio_write64(TRAMPOLINE + 0x1c8, stack);
+        prim::mmio_write64(TRAMPOLINE + 0x1d0, ap_entry_addr());
+        prim::mmio_write64(TRAMPOLINE + 0x1d8, gdt_ptr);
+    }
+    lapic_init_ipi(apic, 0x0000_4500);
+    delay();
+    lapic_init_ipi(apic, 0x0000_4600 | 0x08);
+    delay();
+    lapic_init_ipi(apic, 0x0000_4600 | 0x08);
+    let before = ONLINE.load(Ordering::SeqCst);
+    let mut spins = 0u32;
+    while ONLINE.load(Ordering::SeqCst) == before && spins < 200 {
+        delay();
+        spins += 1;
+    }
+}
+
+fn cpu_gdt_ptr(index: usize) -> u64 {
+    // asm_prepare_cpu_gdt stored the GDT at cpu_gdt[index]. The pointer
+    // block expected by the trampoline is limit:base, built here in the
+    // trampoline page so the AP can lgdt it.
+    let base = cpu_gdt_base(index);
+    let ptr = TRAMPOLINE + 0x1e0;
+    unsafe {
+        prim::mmio_write16(ptr, 55);
+        prim::mmio_write64(ptr + 2, base);
+    }
+    ptr
+}
+
+unsafe extern "C" {
+    safe fn asm_cpu_gdt_base(index: u64) -> u64;
+}
+
+fn cpu_gdt_base(index: usize) -> u64 {
+    unsafe { asm_cpu_gdt_base(index as u64) }
+}
+
+fn ap_entry_addr() -> u64 {
+    unsafe { core::mem::transmute::<extern "C" fn(), u64>(rattleos_ap_entry) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattleos_ap_entry() {
+    sched::ap_boot();
+}
+
+fn make_kernel_state() -> u64 {
+    let src = sched::kernel_state();
+    let Some(addr) = mem::mmap(0, 4096, 0x22) else { return 0; };
+    let mut i = 0u64;
+    while i < 0x200 {
+        let v = if src != 0 { unsafe { prim::mmio_read64(src + i) } } else { 0 };
+        unsafe { prim::mmio_write64(addr + i, v) };
+        i += 8;
+    }
+    unsafe {
+        prim::mmio_write64(addr + 8, addr + 0x100);
+        prim::mmio_write64(addr + 0x100, 0);
+    }
+    addr | 1
+}
+
+pub fn init() {
+    // Enable the local APIC on the BSP.
+    let mut base = prim::rdmsr(0x1b);
+    base |= 1 << 11;
+    prim::wrmsr(0x1b, base);
+    lapic_write(0xf0, lapic_read(0xf0) | 0x1ff);
+    prim::lapic_ready();
+
+    let mut apics = [0u8; MAX_CPUS];
+    let n = collect_apics(&mut apics);
+    let bsp = (lapic_read(0x20) >> 24) as u8;
+    let mut i = 0usize;
+    while i < n {
+        prim::cpu_map_set(apics[i], i as u8);
+        i += 1;
+    }
+    // Keep the BSP at index 0 even if its APIC id is not first.
+    let mut bsp_index = 0usize;
+    i = 0;
+    while i < n {
+        if apics[i] == bsp {
+            bsp_index = i;
+        }
+        i += 1;
+    }
+    if bsp_index != 0 {
+        let tmp = apics[0];
+        apics[0] = apics[bsp_index];
+        apics[bsp_index] = tmp;
+        i = 0;
+        while i < n {
+            prim::cpu_map_set(apics[i], i as u8);
+            i += 1;
+        }
+    }
+    i = 0;
+    while i < n {
+        APIC_ID[i].store(apics[i] as usize, Ordering::SeqCst);
+        i += 1;
+    }
+    console::kprint("RattleOS: smp gdt\n");
+    prim::prepare_cpu_gdt(0);
+    prim::load_cpu_gdt(0);
+    console::kprint("RattleOS: smp gdt loaded\n");
+    prim::set_ap_idt(crate::irq::idt_ptr());
+    console::kprint("RattleOS: smp copy\n");
+
+    let src = prim::ap_trampoline();
+    let len = prim::ap_trampoline_end() - src;
+    let mut off = 0u64;
+    while off < len {
+        unsafe { prim::mmio_write8(TRAMPOLINE + off, prim::mmio_read8(src + off)) };
+        off += 1;
+    }
+
+    console::kprint("RattleOS: smp found ");
+    console::kprint_i64(n as i64);
+    console::kprint("\n");
+    i = 1;
+    while i < n {
+        console::kprint("RattleOS: smp start cpu ");
+        console::kprint_i64(i as i64);
+        console::kprint("\n");
+        start_ap(i, apics[i]);
+        i += 1;
+    }
+    CPU_COUNT.store(ONLINE.load(Ordering::SeqCst), Ordering::SeqCst);
+    console::kprint("RattleOS: cpus=");
+    console::kprint_i64(CPU_COUNT.load(Ordering::SeqCst) as i64);
+    console::kprint(" online\n");
+    start_timer();
+}

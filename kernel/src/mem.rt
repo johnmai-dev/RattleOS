@@ -12,7 +12,7 @@ pub const STACK_BASE: u64 = 0x1800000; // 24 MiB
 pub const STACK_TOP: u64 = 0x2000000; // 32 MiB, main task stack
 pub const ARENA_BASE: u64 = 0x2000000; // 32 MiB
 const PAGE: u64 = 4096;
-const MAX_PAGES: usize = 512 * 1024; // bitmap covers 2 GiB of arena
+const MAX_PAGES: usize = 1024 * 1024; // bitmap covers 4 GiB of arena
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 

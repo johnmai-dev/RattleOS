@@ -387,6 +387,39 @@ fn exec_statements(
             c.i += 5;
             skip(c);
         }
+        if starts(c, b"async") {
+            c.i += 5;
+            skip(c);
+        }
+        if starts(c, b"try") {
+            c.i += 3;
+            skip(c);
+        }
+        if starts(c, b"catch") {
+            c.i += 5;
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b'(' {
+                let mut depth = 0i32;
+                while c.i < c.src.len() {
+                    if c.src[c.i] == b'(' {
+                        depth += 1;
+                    } else if c.src[c.i] == b')' {
+                        depth -= 1;
+                        c.i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    c.i += 1;
+                }
+            }
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b'{' {
+                skip_block_body(c);
+            }
+            continue;
+        }
         if starts(c, b"if") {
             c.i += 2;
             skip(c);
@@ -512,6 +545,9 @@ fn exec_statements(
                 let mut plain = alloc::vec::Vec::new();
                 unquote(&value, &mut plain);
                 append_text_item(items, &plain);
+            } else {
+                *failed = true;
+                err.extend_from_slice(b"cannot evaluate return");
             }
             *returned = true;
             return;
@@ -562,6 +598,10 @@ fn exec_statements(
         }
         if !value.is_empty() && value[0] == 1 {
             append_text_item(items, &value[1..]);
+        } else if !value.is_empty() {
+            let mut plain = alloc::vec::Vec::new();
+            unquote(&value, &mut plain);
+            append_text_item(items, &plain);
         }
     }
 }
@@ -689,6 +729,23 @@ fn eval_expr(
             op[0] = c.src[c.i];
             opl = 1;
             c.i += 1;
+        } else if c.i < c.src.len() && c.src[c.i] == b'?' {
+            c.i += 1;
+            let take = truthy(out);
+            let mut yes = alloc::vec::Vec::new();
+            if !eval_expr(cfg, hub, c, &mut yes, vars_name, vars_len, vars_val, var_n, console) {
+                return false;
+            }
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b':' {
+                c.i += 1;
+            }
+            let mut no = alloc::vec::Vec::new();
+            if !eval_expr(cfg, hub, c, &mut no, vars_name, vars_len, vars_val, var_n, console) {
+                return false;
+            }
+            *out = if take { yes } else { no };
+            continue;
         } else {
             break;
         }
@@ -732,6 +789,16 @@ fn eval_primary(
         c.i += 5;
         skip(c);
     }
+    if starts(c, b"typeof") {
+        c.i += 6;
+        let mut value = alloc::vec::Vec::new();
+        if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, var_n, console) {
+            return false;
+        }
+        out.clear();
+        out.extend_from_slice(b"\"string\"");
+        return true;
+    }
     if c.i < c.src.len() && (c.src[c.i] == b'"' || c.src[c.i] == b'\'' || c.src[c.i] == b'`' || c.src[c.i] == b'{' || (c.src[c.i] >= b'0' && c.src[c.i] <= b'9')) {
         return parse_value_json(c, out);
     }
@@ -750,8 +817,75 @@ fn eval_primary(
         if &name[..nn] == b"tools" {
             return call_tool(cfg, hub, &member[..mn], c, out);
         }
+        if &name[..nn] == b"JSON" && &member[..mn] == b"stringify" {
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b'(' {
+                c.i += 1;
+            }
+            if !eval_expr(cfg, hub, c, out, vars_name, vars_len, vars_val, var_n, console) {
+                return false;
+            }
+            // Extra stringify arguments such as null, 2 are ignored.
+            let mut depth = 1i32;
+            while c.i < c.src.len() && depth > 0 {
+                if c.src[c.i] == b'(' {
+                    depth += 1;
+                } else if c.src[c.i] == b')' {
+                    depth -= 1;
+                }
+                c.i += 1;
+            }
+            return true;
+        }
+        if &name[..nn] == b"Promise" && &member[..mn] == b"all" {
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b'(' {
+                c.i += 1;
+            }
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b'[' {
+                c.i += 1;
+            }
+            out.clear();
+            out.push(b'[');
+            let mut first = true;
+            loop {
+                skip(c);
+                if c.i < c.src.len() && c.src[c.i] == b']' {
+                    c.i += 1;
+                    break;
+                }
+                if starts(c, b"await") {
+                    c.i += 5;
+                }
+                let mut one = alloc::vec::Vec::new();
+                if !eval_expr(cfg, hub, c, &mut one, vars_name, vars_len, vars_val, var_n, console) {
+                    return false;
+                }
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                out.extend_from_slice(&one);
+                skip(c);
+                if c.i < c.src.len() && c.src[c.i] == b',' {
+                    c.i += 1;
+                    continue;
+                }
+                if c.i < c.src.len() && c.src[c.i] == b']' {
+                    c.i += 1;
+                }
+                break;
+            }
+            out.push(b']');
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b')' {
+                c.i += 1;
+            }
+            return true;
+        }
         if &name[..nn] == b"console" {
-            return call_console(c, console, out);
+            return call_console(cfg, hub, c, console, out, vars_name, vars_len, vars_val, var_n);
         }
         return false;
     }
@@ -929,21 +1063,47 @@ fn parse_object_loose(c: &mut Cursor, out: &mut alloc::vec::Vec<u8>) -> bool {
     }
 }
 
-fn call_console(c: &mut Cursor, console: &mut alloc::vec::Vec<u8>, out: &mut alloc::vec::Vec<u8>) -> bool {
+fn call_console(
+    cfg: &crate::Config,
+    hub: &mut crate::mcp::Hub,
+    c: &mut Cursor,
+    console: &mut alloc::vec::Vec<u8>,
+    out: &mut alloc::vec::Vec<u8>,
+    vars_name: &[[u8; 32]; 8],
+    vars_len: &[usize; 8],
+    vars_val: &[alloc::vec::Vec<u8>; 8],
+    var_n: usize,
+) -> bool {
     skip(c);
     if c.i < c.src.len() && c.src[c.i] == b'(' {
         c.i += 1;
     }
-    let mut value = alloc::vec::Vec::new();
-    let _ = parse_value_json(c, &mut value);
-    skip(c);
+    let mut first = true;
+    loop {
+        skip(c);
+        if c.i >= c.src.len() || c.src[c.i] == b')' {
+            break;
+        }
+        let mut value = alloc::vec::Vec::new();
+        if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, var_n, console) {
+            return false;
+        }
+        if !first {
+            console.push(b' ');
+        }
+        first = false;
+        let mut plain = alloc::vec::Vec::new();
+        unquote(&value, &mut plain);
+        console.extend_from_slice(&plain);
+        skip(c);
+        if c.i < c.src.len() && c.src[c.i] == b',' {
+            c.i += 1;
+            continue;
+        }
+        break;
+    }
     if c.i < c.src.len() && c.src[c.i] == b')' {
         c.i += 1;
-    }
-    if value.len() >= 2 && value[0] == b'"' {
-        console.extend_from_slice(&value[1..value.len() - 1]);
-    } else {
-        console.extend_from_slice(&value);
     }
     console.push(b'\n');
     out.clear();

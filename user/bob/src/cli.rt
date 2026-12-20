@@ -1,0 +1,781 @@
+use crate::string::String;
+use alloc::vec::Vec;
+// The command line: `bob eval`, `bob render`, `bob check` and the rest.
+
+use crate::lang::*;
+use crate::math::*;
+use crate::mesh::*;
+use crate::text::{find, is, st, Fixed, Piece, Quoted, Sep};
+use crate::{export, render};
+use crate::conv::{Strict, ToF64, ToUsize};
+use crate::at::{At, AtMut, StrSpan};
+
+const VERSION: &str = "0.1.10";
+
+#[derive(Drop)]
+struct Opts {
+    json: bool,
+    outs: Vec<String>,
+    renders: Vec<String>,
+    scene: bool,
+    spp: usize,
+    size: (usize, usize),
+    script: String,
+    quiet: bool,
+    frames: usize,
+    fps: usize,
+    /// `--json` with every field at full precision, as before compact output.
+    full: bool,
+    preview: bool,
+    /// `--show` paints the finished picture on the RattleOS framebuffer.
+    show: bool,
+}
+
+/// ASCII lowercase of a byte.
+fn ascii_lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' {
+        c + 32
+    } else {
+        c
+    }
+}
+
+/// Whether `path` ends with `suffix`, ignoring ASCII case.
+#[inline(never)]
+fn ends_with_ci(path: &str, suffix: &str) -> bool {
+    let p = path.as_bytes();
+    let s = suffix.as_bytes();
+    let n = s.len();
+    if p.len() < n {
+        return false;
+    }
+    let off = p.len().minus(n);
+    let mut i = 0;
+    while i < n {
+        if ascii_lower(*p.at(off.plus(i))) != ascii_lower(*s.at(i)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline(never)]
+fn is_stl(path: &str) -> bool {
+    ends_with_ci(path, ".stl")
+}
+
+#[inline(never)]
+fn is_obj(path: &str) -> bool {
+    ends_with_ci(path, ".obj")
+}
+
+/// The error of a file that can't be read.
+#[inline(never)]
+fn read_failed(path: &str, e: &str) -> String {
+    io_failed("reading ", path, e)
+}
+
+/// `reading PATH: ERROR` or `writing PATH: ERROR`.
+#[inline(never)]
+fn io_failed(what: &str, path: &str, e: &str) -> String {
+    cat!(what, path, ": ", e)
+}
+
+/// Writes to standard output. A failed write ends the program with the message `print!` gives.
+#[unconfined]
+#[inline(never)]
+fn say(s: &str) {
+    crate::host::say(s);
+}
+
+/// Writes `error: ` and the message to standard error, as `eprintln!` would.
+#[unconfined]
+#[inline(never)]
+fn complain(e: &str) {
+    complain_as("error: ", e);
+}
+
+/// Writes a prefixed line to standard error.
+#[unconfined]
+#[inline(never)]
+fn complain_as(pre: &str, e: &str) {
+    let line = cat!(pre, e, '\n');
+    crate::host::complain(&line);
+}
+
+fn usage() -> String {
+    // The two command lines that start the cli section.
+    let cli = spec_text("cli");
+    let n = find(cli, "\n ", 0).unwrap_or(cli.len());
+    cat!("bob: 3D modeling and path tracing from a script; `bob spec` gives the language.", cli.span(4, n))
+}
+
+fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
+    let mut o = Opts { json: false, outs: Vec::new(), renders: Vec::new(), scene: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, full: false, preview: false, show: false };
+    let mut i = start;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |i: usize| -> Result<String, String> {
+            if i + 1 < args.len() {
+                Ok(st(&args[i + 1]))
+            } else {
+                Err(cat!(args[i], " needs a value"))
+            }
+        };
+        match a {
+            "--json" => o.json = true,
+            "--full" => {
+                o.json = true;
+                o.full = true;
+            }
+            "--preview" => o.preview = true,
+            "--show" => o.show = true,
+            "--quiet" | "-q" => o.quiet = true,
+            "--scene" => o.scene = true,
+            "--strict" | "--no-strict" => {}
+            "--out" | "-o" => {
+                let v = next(i)?;
+                if ends_with_ci(&v, ".png") || ends_with_ci(&v, ".gif") || ends_with_ci(&v, ".y4m") {
+                    o.renders.push(v);
+                } else {
+                    o.outs.push(v);
+                }
+                i += 1;
+            }
+            "--render" => {
+                o.renders.push(next(i)?);
+                i += 1;
+            }
+            "--spp" | "--frames" | "--fps" => {
+                let n = next(i)?.parse::<usize>().map_err(|_| cat!(a, " needs a number"))?;
+                match a {
+                    "--spp" => o.spp = n,
+                    _ if n == 0 => return Err(cat!(a, " must be at least 1")),
+                    "--frames" => o.frames = n,
+                    _ => o.fps = n,
+                }
+                i += 1;
+            }
+            "--size" => {
+                let v = next(i)?;
+                let parts: Vec<&str> = v.split('x').collect();
+                if parts.len() == 2 {
+                    let w = parts[0].parse::<usize>().map_err(|_| st("bad --size"))?;
+                    let h = parts[1].parse::<usize>().map_err(|_| st("bad --size"))?;
+                    o.size = (w, h);
+                } else {
+                    let w = v.parse::<usize>().map_err(|_| st("bad --size"))?;
+                    o.size = (w, w);
+                }
+                i += 1;
+            }
+            _ => {
+                if a.starts_with("--") {
+                    return Err(cat!("unknown option ", a));
+                }
+                o.script = st(a);
+            }
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+#[unconfined]
+fn read_script(path: &str) -> Result<String, String> {
+    if is(path, "-") {
+        crate::host::read_stdin().map_err(|e| cat!("reading stdin: ", e.as_str()))
+    } else {
+        crate::host::read_text(path).map_err(|e| read_failed(path, e.as_str()))
+    }
+}
+
+/// A number for JSON: a non-finite one is written as null.
+#[derive(Clone, Copy)]
+struct Jn(Real);
+
+impl Piece for Jn {
+    #[inline(never)]
+    fn put_to(self, out: &mut String) {
+        if self.0.is_finite() {
+            self.0.put_to(out);
+        } else {
+            put!(*out, "null");
+        }
+    }
+}
+
+/// A number for JSON: exact with `.1`, else 4 significant digits written as briefly as they
+/// read back, and nearly zero as 0; a non-finite number is null.
+#[derive(Clone, Copy)]
+struct G(Real, bool);
+
+impl Piece for G {
+    #[inline(never)]
+    fn put_to(self, out: &mut String) {
+        let x = self.0;
+        let a = x.abs();
+        if self.1 || !x.is_finite() {
+            return Jn(x).put_to(out);
+        }
+        if a < rl(1e-9) {
+            return put!(*out, '0');
+        }
+        let (mut y, mut d) = (a, 3usize);
+        while y >= rl(10.0) && d > 0 {
+            y = y / 10.0;
+            d -= 1;
+        }
+        while y < rl(1.0) && d < 15 {
+            y = y * 10.0;
+            d += 1;
+        }
+        match parse_f64(&cat!(Fixed(x, d))) {
+            Some(v) => rl(v).put_to(out),
+            None => x.put_to(out),
+        }
+    }
+}
+
+/// `[x,y,z]`, exact with `full`.
+#[inline(never)]
+fn jv(p: V3, full: bool) -> String {
+    cat!('[', G(p.x, full), ',', G(p.y, full), ',', G(p.z, full), ']')
+}
+
+/// A part's checks as JSON and as a text line. Compact JSON leaves out what is plain
+/// (vertex and triangle counts, area, the default material, one component, genus 0, zero leak
+/// counts); `full` keeps every field, exact.
+fn part_json(name: &str, m: &Mesh, full: bool) -> (String, String) {
+    let r = report(m);
+    let (lo, hi) = m.bbox();
+    let mut json = cat!(Quoted(name, true), ":{\"faces\":", r.faces, ",\"watertight\":", r.watertight);
+    if full || r.shells != 1 {
+        put!(json, ",\"components\":", r.shells);
+    }
+    if full || r.genus != 0 {
+        put!(json, ",\"genus\":", r.genus);
+    }
+    put!(json, ",\"volume\":", G(r.volume, full), ",\"bbox_min\":", jv(lo, full), ",\"bbox_max\":", jv(hi, full));
+    if full {
+        put!(json, ",\"verts\":", r.verts, ",\"tris\":", r.tris, ",\"surface_area\":", G(r.area, true));
+    }
+    if full || !is(&m.mat.name, "default") {
+        put!(json, ",\"material\":", Quoted(&m.mat.name, true));
+    }
+    if full || !r.watertight {
+        put!(json, ",\"boundary_edges\":", r.boundary_edges, ",\"non_manifold_edges\":", r.nonmanifold_edges);
+    }
+    if !r.watertight {
+        put!(json, ",\"open_at\":", jv(r.open_at, full));
+    }
+    put!(json, '}');
+    let text = cat!("- ", name, ": V=", r.verts, " F=", r.faces, " WT=", if r.watertight { "ok" } else { "NO" }, " NM=", r.nonmanifold_edges, " B=", r.boundary_edges, " g=", r.genus, " vol=", G(r.volume, false), " bbox=[", Fixed(lo.x, 2), ',', Fixed(lo.y, 2), ',', Fixed(lo.z, 2), "]..[", Fixed(hi.x, 2), ',', Fixed(hi.y, 2), ',', Fixed(hi.z, 2), ']');
+    (json, text)
+}
+
+/// Writes a file, or adds to its end (a video, a frame at a time).
+#[unconfined]
+fn put_file(path: &str, data: &Vec<u8>, add: bool) -> Result<(), String> {
+    crate::host::write_file(path, data, add).map_err(|e| io_failed("writing ", path, e.as_str()))
+}
+
+#[unconfined]
+fn write_file(path: &str, data: &Vec<u8>) -> Result<(), String> {
+    put_file(path, data, false)
+}
+
+/// Evaluates the script as frame `f` of `n` at `fps` frames a second, with the command line's
+/// size and samples.
+#[inline(never)]
+fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize) -> Result<(), String> {
+    *it = Interp::new();
+    it.time = [rl(f.f64()), rl(n.f64()), rl(fps.f64())];
+    it.run(src)?;
+    let r = &mut it.scene.render;
+    if o.spp > 0 {
+        r.spp = o.spp;
+    }
+    if o.size.0 > 0 {
+        r.width = o.size.0;
+        r.height = o.size.1;
+    } else if o.preview && r.width > 400 {
+        // A quick look: 400 pixels wide at the script's aspect, few samples.
+        r.height = (r.height.times(400) / r.width).max(1);
+        r.width = 400;
+    }
+    if o.preview && o.spp == 0 {
+        r.spp = r.spp.min(8);
+    }
+    Ok(())
+}
+
+/// `out.png` as `out_0007.png` for frame 7.
+fn numbered(path: &str, k: usize) -> String {
+    let i = match path.rfind('.') {
+        Some(i) if !path.span(i, path.len()).contains('/') => i,
+        _ => path.len(),
+    };
+    let d = cat!(k.plus(10000));
+    cat!(path.span(0, i), '_', d.as_str().span(1, 5), path.span(i, path.len()))
+}
+
+
+/// Reads the pictures the scene names (paths from the working directory): the textures, then
+/// the environment.
+#[unconfined]
+fn load_images(sc: &mut Scene) -> Result<(), String> {
+    sc.tex.push(st(&sc.world.hdri));
+    for f in &sc.tex {
+        if !f.is_empty() {
+            match crate::host::read_file(f).ok().and_then(|d| decode_hdr(&d)) {
+                Some((w, h, px)) => sc.images.push(Img { w, h, px }),
+                None => return Err(cat!("can't read the picture ", f, " (Radiance .hdr)")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The byte at `i`, or 0 past the end.
+#[inline(never)]
+fn byte(b: &[u8], i: usize) -> usize {
+    match b.get(i) {
+        Some(c) => *c as usize,
+        None => 0,
+    }
+}
+
+/// Radiance .hdr (run-length scanlines, as every current tool writes them), in linear light.
+#[inline(never)]
+fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
+    let g = |i: usize| byte(b, i);
+    let mut i = 2usize;
+    // The resolution line follows the blank line that ends the header.
+    while i < b.len() && (g(i) != 10 || g(i.plus(1)) != 10) {
+        i += 1;
+    }
+    let mut nums = [0usize; 2];
+    let mut k = 0;
+    while k < 2 && i < b.len() {
+        let c = g(i);
+        i += 1;
+        if c >= 48 && c <= 57 && nums[k] < 100000 {
+            nums[k] = nums[k] * 10 + c - 48;
+            let d = g(i);
+            if d < 48 || d > 57 {
+                k += 1;
+            }
+        }
+    }
+    i = i.plus(1);
+    let (w, h) = (nums[1], nums[0]);
+    // Run-length data packs at most 16 pixels a byte, so a bigger size is a corrupt header.
+    if g(0) != 35 || w.min(h) < 2 || w.times(h) > b.len().times(16) {
+        return None;
+    }
+    let mut px: Vec<V3> = Vec::with_capacity(w.times(h));
+    // One scanline, channel by channel.
+    let mut sl = vec![0usize; w.times(4)];
+    while px.len() < w.times(h) {
+        if i > b.len() {
+            return None;
+        }
+        if g(i) != 2 || g(i.plus(1)) != 2 {
+            return None;
+        }
+        i = i.plus(4);
+        let mut j = 0;
+        while j < sl.len() && i <= b.len() {
+            let c = g(i);
+            i = i.plus(1);
+            let run = c > 128;
+            let mut n = if run { c - 128 } else { c };
+            while n > 0 && j < sl.len() {
+                *sl.at_mut(j) = g(i);
+                if !run {
+                    i = i.plus(1);
+                }
+                j += 1;
+                n -= 1;
+            }
+            if run {
+                i = i.plus(1);
+            }
+        }
+        let mut x = 0;
+        while x < w {
+            let e = (*sl.at(w.times(3).plus(x)));
+            let f = if e == 0 { rl(0.0) } else { rl(f64::from_bits((e.min(255) as u64 + 887) << 52)) };
+            px.push(v3(f * (*sl.at(x)).f64(), f * (*sl.at(w.plus(x))).f64(), f * (*sl.at(w.times(2).plus(x))).f64()));
+            x += 1;
+        }
+    }
+    Some((w, h, px))
+}
+
+/// Renders frame `k` of `n` (evaluating the script again for it when there are several) and
+/// writes it to every picture and video the command line names; gives the render's statistics.
+#[unconfined]
+#[inline(never)]
+fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, String> {
+    if n > 1 {
+        eval_at(it, src, o, k, n, fps).map_err(|e| cat!("frame ", k, ": ", e))?;
+    }
+    let sc = &mut it.scene;
+    if sc.render.threads == 0 {
+        sc.render.threads = 4;
+    }
+    sc.render.threads = sc.render.threads.min(256);
+    if sc.render.width.saturating_mul(sc.render.height) > 1 << 25 {
+        return Err(st("render: size is at most 8192x4096 pixels in all"));
+    }
+    if sc.render.spp > 1 << 16 {
+        return Err(st("render: spp is at most 65536"));
+    }
+    load_images(sc)?;
+    // Renders show every finished part. Parts that only fed another
+    // part (helpers) are left out, unless --scene asks for everything.
+    let mut all: Vec<&Mesh> = Vec::new();
+    for (n, m) in &sc.parts {
+        if o.scene || sc.shown(n) {
+            all.push(m);
+        }
+    }
+    if all.is_empty() {
+        all = sc.parts.iter().map(|p| &p.1).collect();
+    }
+    let start = crate::host::now_ms();
+    let img = render::render(sc, &all, || rl(crate::host::now_ms().saturating_sub(start) as f64));
+    for path in &o.renders {
+        let (w, h, px) = (img.w, img.h, &img.rgb);
+        let mut f = st(path);
+        let d = if ends_with_ci(path, ".y4m") {
+            export::y4m(w, h, fps, px, k == 0)
+        } else if ends_with_ci(path, ".gif") {
+            let mut d = export::gif(w, h, fps, px, k == 0);
+            if k.plus(1) == n {
+                d.push(0x3b);
+            }
+            d
+        } else {
+            if n > 1 {
+                f = numbered(path, k);
+            }
+            if img.a.is_empty() {
+                export::png(w, h, 3, px)
+            } else {
+                // Transparent: RGBA with straight (unpremultiplied) alpha.
+                let mut q: Vec<u8> = Vec::with_capacity(img.a.len().times(4));
+                let mut i = 0;
+                while i < img.a.len() {
+                    let mut k = 0;
+                    while k < 3 {
+                        q.push((*px.at(i.times(3).plus(k))));
+                        k += 1;
+                    }
+                    q.push((*img.a.at(i)));
+                    i += 1;
+                }
+                export::png(w, h, 4, &q)
+            }
+        };
+        // A video grows a frame at a time; a picture is a file of its own.
+        let own = !is(&f, path);
+        put_file(&f, &d, k > 0 && !own)?;
+        if k == 0 || own {
+            written.push(f);
+        }
+    }
+    if o.show {
+        crate::host::show_rgb(img.w, img.h, &img.rgb);
+    }
+    if n > 1 && !o.quiet && !o.json {
+        say(&cat!("frame ", k.plus(1), '/', n, '\n'));
+    }
+    Ok(st(&img.stats))
+}
+
+#[unconfined]
+fn cmd_eval(o: &Opts) -> Result<(), String> {
+    let t0 = crate::host::now_ms();
+    let src = read_script(&o.script)?;
+    let fps0 = if o.fps > 0 { o.fps } else { 30 };
+    let mut it = Interp::new();
+    let res = eval_at(&mut it, &src, o, 0, o.frames.max(1), fps0);
+    let t_eval = crate::host::now_ms().saturating_sub(t0) as f64;
+    if let Err(e) = res {
+        if o.json {
+            let ms = if o.full { cat!(",\"elapsed_ms\":", Jn(rl(t_eval))) } else { String::new() };
+            say(&cat!("{\"ok\":false,\"error\":", Quoted(&e, true), &ms, "}\n"));
+        } else {
+            complain(&e);
+        }
+        return Err(String::new());
+    }
+    let sc = &it.scene;
+    let n = if o.frames > 0 { o.frames } else { sc.render.frames.to_usize() };
+    let fps = if o.fps > 0 { o.fps } else { sc.render.fps.to_usize() };
+    if n < 1 || n > 10000 || fps < 1 || fps > 1000 {
+        return Err(st("frames must be 1 to 10000 and fps 1 to 1000"));
+    }
+    // Which parts to export.
+    let mut chosen: Vec<(String, Mesh)> = Vec::new();
+    if o.scene {
+        for (n, m) in &sc.parts {
+            chosen.push((st(n), m.clone()));
+        }
+    } else if !sc.last.is_empty() {
+        if let Some(m) = sc.part(&sc.last) {
+            chosen.push((st(&sc.last), m.clone()));
+        }
+    }
+    let mut written: Vec<String> = Vec::new();
+    for path in &o.outs {
+        let refs: Vec<(&str, &Mesh)> = chosen.iter().map(|(n, m)| (n.as_str(), m)).collect();
+        let data = if is_stl(path) {
+            export::stl(&refs.iter().map(|p| p.1).collect())
+        } else if is_obj(path) {
+            export::obj(&refs)
+        } else if ends_with_ci(path, ".glb") {
+            export::glb(&refs, Some(sc))
+        } else {
+            return Err(cat!("unsupported output format: ", path));
+        };
+        write_file(path, &data)?;
+        written.push(st(path));
+    }
+    let mut render_stats = String::new();
+    let mut k = 0;
+    while k < n && !o.renders.is_empty() {
+        render_stats = render_frame(&mut it, &src, o, k, n, fps, &mut written)?;
+        k += 1;
+    }
+    let found = core::mem::take(&mut it.scene.warn);
+    let sc = &it.scene;
+    let total = crate::host::now_ms().saturating_sub(t0) as f64;
+    if o.quiet {
+        return Ok(());
+    }
+    let warns = warnings(sc, found);
+    let mut pj = String::new();
+    let mut pt = String::new();
+    for (n, m) in &sc.parts {
+        let (j, t) = part_json(n, m, o.full);
+        put!(pj, Sep);
+        put!(pj, j);
+        put!(pt, &t);
+        put!(pt, '\n');
+    }
+    if o.json {
+        let list = |key: &str, xs: &Vec<String>| -> String {
+            if xs.is_empty() && !o.full {
+                return String::new();
+            }
+            let mut l = cat!(",\"", key, "\":[");
+            for (i, x) in xs.iter().enumerate() {
+                put!(l, if i > 0 { "," } else { "" }, Quoted(x, true));
+            }
+            put!(l, ']');
+            l
+        };
+        let head = if o.full { cat!(Jn(rl(total)), ",\"eval_ms\":", Jn(rl(t_eval))) } else { cat!(Fixed(rl(total), 0)) };
+        let lights = if o.full || !sc.lights.is_empty() { cat!(",\"lights\":", sc.lights.len()) } else { String::new() };
+        let rs = if render_stats.is_empty() && !o.full { String::new() } else { cat!(",\"render\":", Quoted(&render_stats, true)) };
+        say(&cat!("{\"ok\":true,\"elapsed_ms\":", &head, ",\"parts\":{", pj, "}", &lights, &list("warnings", &warns), &list("log", &sc.log), &list("written", &written), &rs, "}\n"));
+    } else {
+        for w in &warns {
+            complain_as("warning: ", w);
+        }
+        say(&cat!("OK [", Fixed(rl(total), 2), "ms] parts=", sc.parts.len(), '\n', pt));
+        for l in &sc.log {
+            say(&cat!(l, '\n'));
+        }
+        if !render_stats.is_empty() {
+            say(&cat!(render_stats, '\n'));
+        }
+        for w in &written {
+            say(&cat!("wrote ", w, '\n'));
+        }
+    }
+    Ok(())
+}
+
+/// The little-endian word at `i`, or 0 where the bytes run out.
+fn read_u32(b: &[u8], i: usize) -> u32 {
+    if i >= b.len() || b.len() - i < 4 {
+        return 0;
+    }
+    (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
+}
+
+/// The numbers among a line's words after the first.
+fn line_nums(w: &Vec<&str>) -> Vec<Real> {
+    let mut xs = Vec::new();
+    for t in w.iter().skip(1) {
+        if let Some(v) = parse_f64(t) {
+            xs.push(rl(v));
+        }
+    }
+    xs
+}
+
+/// An `f32` from its bits, widened; a NaN reads as 0.
+fn wide_f32(bits: u32) -> f64 {
+    let x = f32::from_bits(bits);
+    if x.is_nan() { 0.0 } else { x as f64 }
+}
+
+#[unconfined]
+fn load_mesh(path: &str) -> Result<Mesh, String> {
+    let data = crate::host::read_file(path).map_err(|e| read_failed(path, e.as_str()))?;
+    let mut m = Mesh::new();
+    if is_stl(path) {
+        if data.len() >= 84 && !data.starts_with(b"solid") || (data.len() >= 84 && 84 + 50 * read_u32(&data, 80) as usize == data.len()) {
+            // A header may claim more faces than the file holds; read the ones it has.
+            let n = (read_u32(&data, 80) as usize).min((data.len() - 84) / 50);
+            let mut i = 0;
+            while i < n {
+                let base = 84 + i * 50 + 12;
+                let mut f = Vec::new();
+                let mut k = 0;
+                while k < 3 {
+                    let o = base + k * 12;
+                    let x = wide_f32(read_u32(&data, o));
+                    let y = wide_f32(read_u32(&data, o + 4));
+                    let z = wide_f32(read_u32(&data, o + 8));
+                    f.push(m.add_vert(v3(rl(x), rl(y), rl(z))));
+                    k += 1;
+                }
+                m.faces.push(f);
+                i += 1;
+            }
+        } else {
+            let text = String::from_utf8_lossy(&data).to_string();
+            let mut f = Vec::new();
+            for line in text.lines() {
+                let w: Vec<&str> = line.split_whitespace().collect();
+                if w.is_empty() {
+                    continue;
+                }
+                if w[0].starts_with("vertex") {
+                    let xs = line_nums(&w);
+                    if xs.len() == 3 {
+                        f.push(m.add_vert(v3(xs[0], xs[1], xs[2])));
+                    }
+                } else if w[0].starts_with("endloop") {
+                    m.faces.push(f.clone());
+                    f.clear();
+                }
+            }
+        }
+    } else if is_obj(path) {
+        let text = String::from_utf8_lossy(&data).to_string();
+        for line in text.lines() {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            if w.len() < 2 {
+                continue;
+            }
+            if is(w[0], "v") {
+                let xs = line_nums(&w);
+                if xs.len() >= 3 {
+                    m.add_vert(v3(xs[0], xs[1], xs[2]));
+                }
+            } else if is(w[0], "f") {
+                let mut f = Vec::new();
+                for tok in &w[1..] {
+                    let first = match tok.find('/') {
+                        Some(p) => &tok[..p],
+                        None => tok,
+                    };
+                    if let Ok(i) = first.parse::<i64>() {
+                        let idx = if i < 0 { m.verts.len() as i64 + i } else { i - 1 };
+                        if idx >= 0 && idx <= u32::MAX as i64 {
+                            f.push(idx as u32);
+                        }
+                    }
+                }
+                if f.len() >= 3 {
+                    m.faces.push(f);
+                }
+            }
+        }
+    } else {
+        return Err(cat!("unsupported mesh format: ", path));
+    }
+    for v in &m.verts {
+        if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+            return Err(cat!(path, ": vertex coordinates must be finite numbers"));
+        }
+    }
+    let n = m.verts.len();
+    if m.faces.iter().any(|f| f.iter().any(|&i| i as usize >= n)) {
+        return Err(cat!(path, ": a face refers to a missing vertex"));
+    }
+    let (lo, hi) = m.bbox();
+    weld(&mut m, 1e-6 * fmax(rl(1.0), hi.sub(lo).len()));
+    Ok(m)
+}
+
+#[unconfined]
+fn real_main() -> Result<(), String> {
+    let args: Vec<String> = crate::host::args();
+    if args.len() < 2 {
+        say(&cat!(usage(), '\n'));
+        return Ok(());
+    }
+    match args[1].as_str() {
+        "eval" => {
+            let o = parse_opts(&args, 2)?;
+            cmd_eval(&o)
+        }
+        "render" => {
+            let o = parse_opts(&args, 2)?;
+            if o.renders.is_empty() {
+                return Err(st("render needs --out FILE.png"));
+            }
+            cmd_eval(&o)
+        }
+        "spec" => {
+            let t = if args.len() > 2 { args[2].as_str() } else { "" };
+            let out = spec_text(t);
+            if out.is_empty() {
+                return Err(cat!("no spec topic '", t, "' (see `bob spec`)"));
+            }
+            say(&cat!(out, '\n'));
+            Ok(())
+        }
+        "version" | "--version" | "-V" => {
+            say(&cat!("bob ", VERSION, '\n'));
+            Ok(())
+        }
+        "inspect" => {
+            if args.len() < 3 {
+                return Err(st("inspect needs a file"));
+            }
+            let m = load_mesh(&args[2])?;
+            let (_, t) = part_json(&args[2], &m, false);
+            say(&cat!(t, '\n'));
+            Ok(())
+        }
+        "help" | "--help" | "-h" => {
+            say(&cat!(usage(), '\n'));
+            Ok(())
+        }
+        other => Err(cat!("unknown command '", other, "'\n", usage())),
+    }
+}
+
+#[unconfined]
+pub fn run() {
+    match real_main() {
+        Ok(()) => {}
+        Err(e) => {
+            if !e.is_empty() {
+                complain(&e);
+            }
+            rt::exit(1);
+        }
+    }
+}

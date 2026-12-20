@@ -154,11 +154,25 @@ fn json_quoted_after(hay: &[u8], from: usize, key: &[u8], out: &mut [u8]) -> usi
         return 0;
     }
     i += 1;
-    let start = i;
+    let mut n = 0usize;
     while i < hay.len() && hay[i] != b'"' {
+        let mut b = hay[i];
+        if b == b'\\' && i + 1 < hay.len() {
+            i += 1;
+            b = match hay[i] {
+                b'n' => b'\n',
+                b't' => b'\t',
+                b'r' => b'\r',
+                other => other,
+            };
+        }
+        if n < out.len() {
+            out[n] = b;
+            n += 1;
+        }
         i += 1;
     }
-    copy_min(out, &hay[start..i])
+    n
 }
 
 fn json_name_at(hay: &[u8], from: usize) -> Option<(usize, usize)> {
@@ -208,7 +222,8 @@ fn read_line(fd: i64, out: &mut alloc::vec::Vec<u8>) -> bool {
         if n == -11 || n == 0 {
             rt::sleep_ms(10);
             spins += 1;
-            if spins > 400 {
+            // Bob render and framebuffer show can take well over the old 4 s cap.
+            if spins > 18000 {
                 return false;
             }
             continue;
@@ -216,13 +231,14 @@ fn read_line(fd: i64, out: &mut alloc::vec::Vec<u8>) -> bool {
         if n < 0 {
             return false;
         }
+        spins = 0;
         if b[0] == b'\n' {
             return !out.is_empty();
         }
         if b[0] != b'\r' {
             out.push(b[0]);
         }
-        if out.len() > 8192 {
+        if out.len() > 32768 {
             return false;
         }
     }
@@ -698,7 +714,7 @@ pub fn connect(client: &mut Client) -> bool {
 }
 
 fn take_text(resp: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
-    let mut text = [0u8; 512];
+    let mut text = [0u8; 32768];
     let tn = json_quoted_after(resp, 0, b"\"text\":", &mut text);
     if tn > 0 {
         out.extend_from_slice(&text[..tn]);

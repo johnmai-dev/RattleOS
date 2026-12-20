@@ -117,7 +117,7 @@ pub fn seed() -> usize {
         &mut all[13],
         KIND_FILE,
         b"etc/mcp.json",
-        b"{\"mcpServers\":{\"echo\":{\"command\":\"mcpserve\"}}}\n",
+        b"{\"mcpServers\":{\"echo\":{\"command\":\"mcpserve\"},\"bob\":{\"command\":\"bobmcp\"}}}\n",
     );
     init_entry(&mut all[14], KIND_DIR, b"work/prompts", b"");
     init_entry(

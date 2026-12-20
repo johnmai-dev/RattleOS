@@ -19,6 +19,7 @@ mod power;
 mod prim;
 mod proc;
 mod sched;
+mod smp;
 mod syscall;
 
 #[global_allocator]
@@ -49,6 +50,7 @@ fn main() {
     net::init();
     prim::sti();
     console::kprint("RattleOS: interrupts on, scheduler up\n");
+    smp::init();
     console::boot_animation();
     // Init: spawn the shell as a ring3 process, respawn it if it
     // ever exits. ppid 1 = kernel main.

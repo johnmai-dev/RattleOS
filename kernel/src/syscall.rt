@@ -358,7 +358,11 @@ fn native(
                 proc::exit_process(pid, a1 as i32);
                 SysResult::Switched(sched::schedule_now(frame, xsave))
             } else {
-                sched::task_exit(a1 as i32);
+                // Already inside the syscall trap, which holds the
+                // kernel lock. Schedule here instead of task_exit's
+                // nested int 0x81.
+                sched::finish_task_exit(a1 as i32);
+                SysResult::Switched(sched::schedule_now(frame, xsave))
             }
         }
         abi::SYS_CONSOLE_WRITE => {
@@ -683,7 +687,10 @@ fn native(
                 stack_len,
                 false,
             ) {
-                Some(tid) => val(tid as i64),
+                Some(tid) => {
+                    crate::smp::resched_others();
+                    val(tid as i64)
+                }
                 None => {
                     proc::free_mapping(idx, stack_va, stack_len);
                     val(abi::ERR_AGAIN)
@@ -897,7 +904,7 @@ fn native(
         }
         abi::SYS_TCP_CONNECT => val(net::tcp_connect(a1 as u32, a2 as u16, pid)),
         abi::SYS_TCP_SEND => {
-            if a3 > 16384 || !user_ok(a2, a3) {
+            if a3 > 262144 || !user_ok(a2, a3) {
                 return val(abi::ERR_INVAL);
             }
             let bytes =

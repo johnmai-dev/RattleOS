@@ -16,7 +16,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build", "initramfs.tar")
 PROGRAMS = ["shell", "hello", "threads", "bench", "crash", "execer",
             "agent", "mcpserve", "calc", "netping", "nethttp", "ping",
-            "curl", "sh"]
+            "curl", "sh", "bob", "bobmcp"]
 
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 with tarfile.open(OUT, "w", format=tarfile.USTAR_FORMAT) as tar:

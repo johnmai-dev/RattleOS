@@ -2808,7 +2808,7 @@ fn run_external(
         err_line(stderr, &[b"sh: ", name, b": command not found"]);
         return 127;
     }
-    let mut code = rt::wait_timeout(pid, 120000);
+    let mut code = rt::wait_timeout(pid, 1_800_000);
     if code == -11 {
         rt::kill(pid, 124);
         code = rt::wait(pid);
