@@ -6,6 +6,8 @@
 
 用 Rattle 从零写成的操作系统。
 
+研究预览。欢迎任何形式的贡献。
+
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 [English](README.md) · 中文
@@ -13,8 +15,6 @@
 </div>
 
 ![RattleOS 启动画面](tests/screenshot.png)
-
-> 研究预览。欢迎任何形式的贡献。
 
 RattleOS 是用 [Rattle](https://github.com/anthropics/rattle) 编写的 x86-64 操作系统，通过 QEMU 和 initramfs 启动。目前是研究预览。
 

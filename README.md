@@ -6,6 +6,8 @@
 
 A from-scratch operating system, written in Rattle.
 
+Research preview. Contributions of any kind are welcome.
+
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 English · [中文](README.zh-CN.md)
@@ -13,8 +15,6 @@ English · [中文](README.zh-CN.md)
 </div>
 
 ![RattleOS boot screen](tests/screenshot.png)
-
-> Research preview. Contributions of any kind are welcome.
 
 RattleOS is an x86-64 operating system written in [Rattle](https://github.com/anthropics/rattle). It boots in QEMU with an initramfs. Research preview.
 
