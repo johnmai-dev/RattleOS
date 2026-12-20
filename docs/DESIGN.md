@@ -1,4 +1,4 @@
-# RattleOS design
+# RattleOS DESIGN
 
 RattleOS is a from-scratch x86-64 OS written in
 [Rattle](https://github.com/anthropics/rattle) (commit `3237c14`,
