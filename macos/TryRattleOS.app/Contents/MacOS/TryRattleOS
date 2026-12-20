@@ -1,0 +1,63 @@
+#!/bin/bash
+# Launch RattleOS in QEMU. Used by TryRattleOS.app and TryRattleOS.command.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+if [[ "$here" == */Contents/MacOS ]]; then
+  resources="$(cd "$here/../Resources" && pwd)"
+else
+  resources="$here"
+fi
+
+alert() {
+  local message="$1"
+  if command -v osascript >/dev/null 2>&1; then
+    osascript -e "display dialog \"$message\" buttons {\"OK\"} default button 1 with title \"TryRattleOS\"" >/dev/null || true
+  fi
+  printf '%s\n' "$message" >&2
+}
+
+find_qemu() {
+  local candidate
+  for candidate in \
+    "$(command -v qemu-system-x86_64 2>/dev/null || true)" \
+    /opt/homebrew/bin/qemu-system-x86_64 \
+    /usr/local/bin/qemu-system-x86_64
+  do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+qemu="$(find_qemu || true)"
+if [[ -z "$qemu" ]]; then
+  alert "QEMU is not installed. In Terminal, run: brew install qemu"
+  exit 1
+fi
+
+kernel="$resources/kernel32.elf"
+initrd="$resources/initramfs.tar"
+if [[ ! -f "$kernel" || ! -f "$initrd" ]]; then
+  alert "kernel32.elf or initramfs.tar is missing from this TryRattleOS download."
+  exit 1
+fi
+
+display_args=(-display cocoa)
+if ! "$qemu" -display help 2>/dev/null | grep -q cocoa; then
+  display_args=(-display default)
+fi
+
+# RattleOS is x86-64. Apple Silicon Macs run it through QEMU emulation.
+exec "$qemu" \
+  -name TryRattleOS \
+  -m 512 \
+  -cpu max \
+  -vga std \
+  -kernel "$kernel" \
+  -initrd "$initrd" \
+  "${display_args[@]}" \
+  -netdev user,id=n0 \
+  -device e1000,netdev=n0
