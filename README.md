@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/logo.png" height="180" alt="RattleOS moose logo">
+<img src="assets/logo-mark.png" height="180" alt="RattleOS moose logo">
 
 <h1>RattleOS</h1>
 
@@ -108,7 +108,7 @@ user/rt/      rattleos-rt user runtime (core+alloc)
 user/shell/   ring3 shell + cube        user/sh/    bash-subset shell
 user/pi/      pi coding agent + TLS 1.3  user/*/     hello, bench, ...
 proved/       proved ELFs + axioms      licenses/   font license (OFL)
-assets/       logo.png, lockup-preview.png, mascot-reference.png,
+assets/       logo-mark.png, lockup-preview.png, mascot-reference.png,
               mascot.svg / mascot.png
 tools/        build / run / test, gen_lockup.py, gen_font.py
 tests/        screenshots
