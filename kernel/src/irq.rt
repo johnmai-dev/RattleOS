@@ -1,0 +1,262 @@
+// Interrupts: IDT, 8259 PIC, PIT timer, PS/2 keyboard, RTC.
+// Exception dump. All Rattle; lidt/in/out via prim.
+#![dialect(Rust)]
+
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::prim;
+use crate::sched::Frame;
+
+struct IdtCell(UnsafeCell<[u64; 512]>); // 256 entries x 16 bytes
+unsafe impl Sync for IdtCell {}
+static IDT: IdtCell = IdtCell(UnsafeCell::new([0; 512]));
+
+pub fn idt_init() {
+    let idt = unsafe { &mut *IDT.0.get() };
+    for vector in 0..256u64 {
+        let handler = prim::trap_stub(vector);
+        let dpl: u64 = if vector == 0x81 { 3 } else { 0 };
+        // interrupt gate: selector 0x08, type 0xE, present
+        idt[(vector * 2) as usize] = (handler & 0xffff)
+            | (0x08 << 16)
+            | ((0x8e | (dpl << 5)) << 40)
+            | ((handler >> 16) & 0xffff) << 48;
+        idt[(vector * 2 + 1) as usize] = handler >> 32;
+    }
+    // IDTR: limit u16 + base u64, packed
+    let base = idt.as_ptr() as u64;
+    let mut idtr = [0u8; 10];
+    idtr[0] = 0xff;
+    idtr[1] = 0x0f; // limit 4095
+    idtr[2..10].copy_from_slice(&base.to_le_bytes());
+    prim::lidt(idtr.as_ptr());
+}
+
+pub fn pic_init() {
+    // remap IRQ 0-7 -> 0x20, IRQ 8-15 -> 0x28
+    prim::outb(0x20, 0x11);
+    prim::io_wait();
+    prim::outb(0xa0, 0x11);
+    prim::io_wait();
+    prim::outb(0x21, 0x20);
+    prim::io_wait();
+    prim::outb(0xa1, 0x28);
+    prim::io_wait();
+    prim::outb(0x21, 0x04);
+    prim::io_wait();
+    prim::outb(0xa1, 0x02);
+    prim::io_wait();
+    prim::outb(0x21, 0x01);
+    prim::io_wait();
+    prim::outb(0xa1, 0x01);
+    prim::io_wait();
+    // unmask timer(0), keyboard(1), cascade(2), COM1(4)
+    prim::outb(0x21, 0b1110_1000);
+    prim::outb(0xa1, 0xff);
+}
+
+pub fn pic_eoi(irq: u8) {
+    if irq >= 8 {
+        prim::outb(0xa0, 0x20);
+    }
+    prim::outb(0x20, 0x20);
+}
+
+pub fn pit_init() {
+    // channel 0, square wave, 100 Hz (1193182 / 11932)
+    prim::outb(0x43, 0x36);
+    prim::outb(0x40, (11932 & 0xff) as u8);
+    prim::outb(0x40, (11932 >> 8) as u8);
+}
+
+pub fn keyboard_init() {
+    // drain pending scancodes
+    while prim::inb(0x64) & 1 != 0 {
+        let _ = prim::inb(0x60);
+    }
+}
+
+// ---------------- PS/2 keyboard (set 1) ----------------
+static SHIFT: AtomicBool = AtomicBool::new(false);
+static CAPS: AtomicBool = AtomicBool::new(false);
+static CTRL: AtomicBool = AtomicBool::new(false);
+static EXTENDED: AtomicBool = AtomicBool::new(false);
+
+const KEYMAP: [u8; 128] = [
+    0, 27, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'0', b'-',
+    b'=', 0x7f, b'\t', b'q', b'w', b'e', b'r', b't', b'y', b'u', b'i', b'o',
+    b'p', b'[', b']', b'\n', 0, b'a', b's', b'd', b'f', b'g', b'h', b'j',
+    b'k', b'l', b';', b'\'', b'`', 0, b'\\', b'z', b'x', b'c', b'v', b'b',
+    b'n', b'm', b',', b'.', b'/', 0, b'*', 0, b' ', 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, b'7', b'8', b'9', b'-', b'4', b'5', b'6', b'+',
+    b'1', b'2', b'3', b'0', b'.', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0,
+];
+const KEYMAP_SHIFT: [u8; 128] = [
+    0, 27, b'!', b'@', b'#', b'$', b'%', b'^', b'&', b'*', b'(', b')', b'_',
+    b'+', 0x7f, b'\t', b'Q', b'W', b'E', b'R', b'T', b'Y', b'U', b'I', b'O',
+    b'P', b'{', b'}', b'\n', 0, b'A', b'S', b'D', b'F', b'G', b'H', b'J',
+    b'K', b'L', b':', b'"', b'~', 0, b'|', b'Z', b'X', b'C', b'V', b'B',
+    b'N', b'M', b'<', b'>', b'?', 0, b'*', 0, b' ', 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, b'7', b'8', b'9', b'-', b'4', b'5', b'6', b'+',
+    b'1', b'2', b'3', b'0', b'.', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0,
+];
+
+pub fn keyboard_irq() {
+    let code = prim::inb(0x60);
+    if code == 0xe0 {
+        EXTENDED.store(true, Ordering::SeqCst);
+        return;
+    }
+    let extended = EXTENDED.swap(false, Ordering::SeqCst);
+    let released = code & 0x80 != 0;
+    let scan = (code & 0x7f) as usize;
+    match scan {
+        0x2a | 0x36 => {
+            SHIFT.store(!released, Ordering::SeqCst);
+            return;
+        }
+        0x1d => {
+            CTRL.store(!released, Ordering::SeqCst);
+            return;
+        }
+        0x3a => {
+            if !released {
+                CAPS.fetch_xor(true, Ordering::SeqCst);
+            }
+            return;
+        }
+        _ => {}
+    }
+    if released {
+        return;
+    }
+    if extended {
+        // arrows / home / end / delete / pgup / pgdn as ESC sequences
+        let seq: &[u8] = match scan {
+            0x48 => b"\x1b[A",
+            0x50 => b"\x1b[B",
+            0x4d => b"\x1b[C",
+            0x4b => b"\x1b[D",
+            0x47 => b"\x1b[H",
+            0x4f => b"\x1b[F",
+            0x53 => b"\x1b[3~",
+            0x49 => b"\x1b[5~",
+            0x51 => b"\x1b[6~",
+            _ => b"",
+        };
+        for &ch in seq {
+            crate::console::input_push(ch);
+        }
+        return;
+    }
+    let shift = SHIFT.load(Ordering::SeqCst);
+    let mut ch = if shift { KEYMAP_SHIFT[scan] } else { KEYMAP[scan] };
+    if ch == 0 {
+        return;
+    }
+    if CAPS.load(Ordering::SeqCst) && ch.is_ascii_alphabetic() {
+        ch = if ch.is_ascii_lowercase() {
+            ch.to_ascii_uppercase()
+        } else {
+            ch.to_ascii_lowercase()
+        };
+    }
+    if CTRL.load(Ordering::SeqCst) && ch.is_ascii_alphabetic() {
+        ch = ch.to_ascii_lowercase() - b'a' + 1;
+    }
+    crate::console::input_push(ch);
+}
+
+// ---------------- RTC ----------------
+fn rtc_reg(reg: u8) -> u8 {
+    prim::outb(0x70, reg);
+    prim::inb(0x71)
+}
+fn bcd(v: u8) -> i32 {
+    ((v >> 4) * 10 + (v & 0xf)) as i32
+}
+
+/// (year, month, day, hour, minute, second) from the CMOS RTC.
+pub fn rtc_read() -> [i32; 6] {
+    while rtc_reg(0x0a) & 0x80 != 0 {
+        prim::pause();
+    }
+    let sec = rtc_reg(0x00);
+    let min = rtc_reg(0x02);
+    let hour = rtc_reg(0x04);
+    let day = rtc_reg(0x07);
+    let month = rtc_reg(0x08);
+    let year = rtc_reg(0x09);
+    let status_b = rtc_reg(0x0b);
+    if status_b & 0x04 != 0 {
+        // binary mode
+        [
+            2000 + year as i32,
+            month as i32,
+            day as i32,
+            hour as i32,
+            min as i32,
+            sec as i32,
+        ]
+    } else {
+        [
+            2000 + bcd(year),
+            bcd(month),
+            bcd(day),
+            bcd(hour & 0x7f),
+            bcd(min),
+            bcd(sec),
+        ]
+    }
+}
+
+// ---------------- exceptions ----------------
+const EXCEPTION_NAMES: [&str; 32] = [
+    "divide error", "debug", "NMI", "breakpoint", "overflow", "bound range",
+    "invalid opcode", "device not available", "double fault", "coproc overrun",
+    "invalid TSS", "segment not present", "stack fault", "general protection",
+    "page fault", "reserved", "x87 FP", "alignment check", "machine check",
+    "SIMD FP", "virtualization", "control protection", "reserved", "reserved",
+    "reserved", "reserved", "reserved", "reserved", "hypervisor", "VMM comm",
+    "security", "reserved",
+];
+
+pub fn exception_name(vector: u64) -> &'static str {
+    EXCEPTION_NAMES[(vector as usize).min(31)]
+}
+
+pub fn exception(frame: *mut Frame) -> ! {
+    prim::cli();
+    let f = unsafe { &*frame };
+    // Allocation-free dump: formatting here could fault again.
+    crate::console::kprint("\n\x1b[91mEXCEPTION ");
+    crate::console::kprint(EXCEPTION_NAMES[(f.vector as usize).min(31)]);
+    crate::console::kprint("\nvector error rip rsp cr2 rax rbx rcx rdx rsi rdi rbp r8 r9 r10 r11 r12 r13 r14 r15\n");
+    for v in [f.vector, f.error, f.rip, f.rsp, prim::read_cr2(),
+              f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp,
+              f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15] {
+        let mut buf = [0u8; 17];
+        for i in 0..16 {
+            let n = ((v >> ((15 - i) * 4)) & 15) as usize;
+            buf[i] = b"0123456789abcdef"[n];
+        }
+        buf[16] = b' ';
+        crate::console::write(&buf);
+        for i in (0..16).rev() {
+            let n = ((v >> (i * 4)) & 15) as usize;
+            prim::outb(0xe9, b"0123456789abcdef"[n]);
+        }
+        prim::outb(0xe9, b' ');
+    }
+    crate::console::kprint("\nPANIC: unhandled exception\x1b[0m\n");
+    prim::outb(0xe9, b'\n');
+    loop {
+        prim::cli();
+        prim::hlt();
+    }
+}

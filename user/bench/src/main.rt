@@ -1,0 +1,30 @@
+// bench: xorshift CPU bench in ring3.
+#![dialect(Rust)]
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+fn main() {
+    let start = rt::time_ms();
+    let mut x: u64 = 0x1234_5678;
+    for _ in 0..50_000_000u64 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+    }
+    let elapsed = rt::time_ms() - start;
+    rt::print("xorshift 50M iters in ");
+    rt::print_u64(elapsed);
+    rt::print(" ms (x=");
+    // hex without 0x prefix, matching the old shell bench marker
+    let mut started = false;
+    for i in (0..16).rev() {
+        let n = ((x >> (i * 4)) & 15) as usize;
+        if n != 0 || started || i == 0 {
+            started = true;
+            rt::write_bytes(&[b"0123456789abcdef"[n]]);
+        }
+    }
+    rt::print(")\n");
+    rt::exit(0);
+}

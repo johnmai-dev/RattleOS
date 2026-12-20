@@ -1,0 +1,970 @@
+// Processes: per-process page tables, ELF loading, fd tables, spawn /
+// exec / wait bookkeeping. User window is 1 GiB at 0x1_0000_0000;
+// kernel identity mappings (0..4 GiB, supervisor) are shared into
+// every process page table so trap handling works under any CR3.
+// All Rattle; page-table pages come from mem::page_alloc.
+#![dialect(Rust)]
+
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::{console, fs, mem, net, prim, sched};
+
+pub const USER_BASE: u64 = 0x1_0000_0000;
+pub const USER_END: u64 = 0x1_4000_0000;
+pub const MMAP_BASE: u64 = 0x1_1000_0000;
+pub const FB_VA: u64 = 0x1_3c00_0000;
+pub const STACK_TOP_VA: u64 = 0x1_3f00_0000;
+pub const MAIN_STACK_LEN: u64 = 2 * 1024 * 1024;
+pub const THREAD_STACK_LEN: u64 = 512 * 1024;
+const PAGE: u64 = 4096;
+pub const MAX_PROC: usize = 32;
+const MAX_MAPPINGS: usize = 256;
+const MAX_FD: usize = 16;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ProcState {
+    Free,
+    Running,
+    Zombie,
+}
+
+#[derive(Clone, Copy)]
+struct Mapping {
+    va: u64,
+    phys: u64,
+    pages: u64,
+    used: bool,
+    owned: bool, // false for framebuffer (device memory)
+}
+
+#[derive(Clone, Copy)]
+pub struct Fd {
+    pub kind: u8, // 0 none, 1 console, 2 file, 3 capture pipe (file_idx = capture id)
+    pub file_idx: i32,
+    pub pos: u64,
+    pub writable: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Process {
+    state: ProcState,
+    pid: i32,
+    ppid: i32,
+    name: [u8; 24],
+    cr3: u64,
+    pml4: u64,
+    pdpt: u64,
+    user_pd: u64,
+    mappings: [Mapping; MAX_MAPPINGS],
+    mmap_bump: u64,
+    next_key: u32,
+    fds: [Fd; MAX_FD],
+    exit_code: i32,
+    main_tid: i32,
+    capture: i32, // capture pipe id for stdout/stderr, -1 = console
+    cwd: [u8; 128],
+    cwd_len: usize,
+}
+
+impl Process {
+    const fn new() -> Process {
+        Process {
+            state: ProcState::Free,
+            pid: 0,
+            ppid: 0,
+            name: [0; 24],
+            cr3: 0,
+            pml4: 0,
+            pdpt: 0,
+            user_pd: 0,
+            mappings: [Mapping { va: 0, phys: 0, pages: 0, used: false, owned: true };
+                MAX_MAPPINGS],
+            mmap_bump: MMAP_BASE,
+            next_key: 0,
+            fds: [Fd { kind: 0, file_idx: -1, pos: 0, writable: false }; MAX_FD],
+            exit_code: 0,
+            main_tid: 0,
+            capture: -1,
+            cwd: [0; 128],
+            cwd_len: 0,
+        }
+    }
+}
+
+struct ProcCell(UnsafeCell<[Process; MAX_PROC]>);
+unsafe impl Sync for ProcCell {}
+static PROCS: ProcCell = ProcCell(UnsafeCell::new([Process::new(); MAX_PROC]));
+static NEXT_PID: AtomicUsize = AtomicUsize::new(2); // pid 1 = kernel main
+
+fn procs() -> &'static mut [Process; MAX_PROC] {
+    unsafe { &mut *PROCS.0.get() }
+}
+
+pub fn proc_state(idx: usize) -> ProcState {
+    procs()[idx].state
+}
+pub fn proc_pid(idx: usize) -> i32 {
+    procs()[idx].pid
+}
+pub fn find_by_pid(pid: i32) -> Option<usize> {
+    procs()
+        .iter()
+        .position(|p| p.state != ProcState::Free && p.pid == pid)
+}
+
+// ---------------- program files ----------------
+// User programs are real files in the ramfs (unpacked from the
+// initramfs module at boot): /bin/hello, /bin/pi, ... Spawn/exec
+// resolve a name like a shell: a name containing '/' is a path
+// (absolute or relative to the caller's cwd); a bare name is
+// looked up in /bin (PATH).
+fn normalize(cwd: &[u8], name: &[u8], out: &mut [u8; 128]) -> Option<usize> {
+    let mut joined = [0u8; 256];
+    let mut jlen = 0usize;
+    if name.first() != Some(&b'/') && !cwd.is_empty() {
+        joined[..cwd.len()].copy_from_slice(cwd);
+        jlen = cwd.len();
+        joined[jlen] = b'/';
+        jlen += 1;
+    }
+    if jlen + name.len() > joined.len() {
+        return None;
+    }
+    joined[jlen..jlen + name.len()].copy_from_slice(name);
+    jlen += name.len();
+    let mut olen = 0usize;
+    let mut i = 0usize;
+    while i < jlen {
+        while i < jlen && joined[i] == b'/' {
+            i += 1;
+        }
+        if i >= jlen {
+            break;
+        }
+        let start = i;
+        while i < jlen && joined[i] != b'/' {
+            i += 1;
+        }
+        let comp = &joined[start..i];
+        if comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            if olen > 0 {
+                let mut j = olen;
+                while j > 0 && out[j - 1] != b'/' {
+                    j -= 1;
+                }
+                olen = if j > 0 { j - 1 } else { 0 };
+            }
+            continue;
+        }
+        let need = if olen > 0 { olen + 1 + comp.len() } else { comp.len() };
+        if need > 127 {
+            return None;
+        }
+        if olen > 0 {
+            out[olen] = b'/';
+            olen += 1;
+        }
+        out[olen..olen + comp.len()].copy_from_slice(comp);
+        olen += comp.len();
+    }
+    Some(olen)
+}
+
+/// Resolve a program name to (fs index, basename buffer, basename len).
+fn resolve_program(
+    name: &[u8],
+    cwd: &[u8],
+) -> Option<(usize, [u8; 24], usize)> {
+    let mut path = [0u8; 128];
+    let plen = if name.contains(&b'/') {
+        normalize(cwd, name, &mut path)?
+    } else {
+        // PATH lookup: /bin/<name>
+        let mut joined = [0u8; 128];
+        joined[..4].copy_from_slice(b"bin/");
+        let take = name.len().min(120);
+        joined[4..4 + take].copy_from_slice(&name[..take]);
+        path = joined;
+        4 + take
+    };
+    let idx = fs::find(&path[..plen])?;
+    if fs::is_dir(&path[..plen]) {
+        return None;
+    }
+    let base = match path[..plen].iter().rposition(|&b| b == b'/') {
+        Some(i) => &path[i + 1..plen],
+        None => &path[..plen],
+    };
+    let mut nm = [0u8; 24];
+    let n = base.len().min(23);
+    nm[..n].copy_from_slice(&base[..n]);
+    Some((idx, nm, n))
+}
+
+// ---------------- page tables ----------------
+fn pte_write(table: u64, index: u64, value: u64) {
+    unsafe { prim::mmio_write64(table + index * 8, value) };
+}
+fn pte_read(table: u64, index: u64) -> u64 {
+    unsafe { prim::mmio_read64(table + index * 8) }
+}
+
+fn build_page_table(p: &mut Process) -> Option<()> {
+    p.pml4 = mem::page_alloc(1)?;
+    p.pdpt = mem::page_alloc(1)?;
+    p.user_pd = mem::page_alloc(1)?;
+    // PML4[0] -> our PDPT (user bit so ring3 can walk to user pages;
+    // kernel entries below stay supervisor at the PDPT level).
+    pte_write(p.pml4, 0, p.pdpt | 7);
+    // Share kernel identity PDs (0..4 GiB) from the boot PDPT.
+    let boot_pdpt = prim::boot_pdpt();
+    for i in 0..4u64 {
+        pte_write(p.pdpt, i, pte_read(boot_pdpt, i));
+    }
+    // PDPT[4] -> user window PD.
+    pte_write(p.pdpt, 4, p.user_pd | 7);
+    p.cr3 = p.pml4;
+    Some(())
+}
+
+fn map_page(p: &mut Process, va: u64, phys: u64, extra_flags: u64) -> Option<()> {
+    let pd_idx = (va >> 21) & 511;
+    let pt_idx = (va >> 12) & 511;
+    let mut pd_entry = pte_read(p.user_pd, pd_idx);
+    if pd_entry & 1 == 0 {
+        let pt = mem::page_alloc(1)?;
+        pd_entry = pt | 7;
+        pte_write(p.user_pd, pd_idx, pd_entry);
+    }
+    let pt = pd_entry & !0xfff;
+    pte_write(pt, pt_idx, (phys & !0xfff) | 7 | extra_flags);
+    Some(())
+}
+
+fn unmap_page(p: &mut Process, va: u64) {
+    let pd_idx = (va >> 21) & 511;
+    let pt_idx = (va >> 12) & 511;
+    let pd_entry = pte_read(p.user_pd, pd_idx);
+    if pd_entry & 1 == 0 {
+        return;
+    }
+    let pt = pd_entry & !0xfff;
+    pte_write(pt, pt_idx, 0);
+}
+
+fn record_mapping(p: &mut Process, va: u64, phys: u64, pages: u64, owned: bool) -> bool {
+    for m in p.mappings.iter_mut() {
+        if !m.used {
+            *m = Mapping { va, phys, pages, used: true, owned };
+            return true;
+        }
+    }
+    false
+}
+
+/// Map `pages` fresh zeroed physical pages at user `va`.
+fn map_fresh(p: &mut Process, va: u64, pages: u64) -> Option<u64> {
+    let phys = mem::page_alloc(pages as usize)?;
+    for i in 0..pages {
+        if map_page(p, va + i * PAGE, phys + i * PAGE, 0).is_none() {
+            mem::page_free(phys, pages as usize);
+            return None;
+        }
+    }
+    if !record_mapping(p, va, phys, pages, true) {
+        for i in 0..pages {
+            unmap_page(p, va + i * PAGE);
+        }
+        mem::page_free(phys, pages as usize);
+        return None;
+    }
+    Some(phys)
+}
+
+/// Allocate user memory (native SYS_MEM_ALLOC and the mmap
+/// compatibility slot). First-fit over freed VA ranges, else bump.
+pub fn mem_alloc(idx: usize, len: u64) -> Option<u64> {
+    let pages = (len + PAGE - 1) / PAGE;
+    if pages == 0 {
+        return None;
+    }
+    let p = &mut procs()[idx];
+    // reuse a freed range recorded in a dead mapping slot is not
+    // tracked; bump allocation with VA recycling on exact free is
+    // handled by free_mapping lowering the bump when possible.
+    let va = p.mmap_bump;
+    if va + pages * PAGE > FB_VA {
+        return None;
+    }
+    map_fresh(p, va, pages)?;
+    p.mmap_bump = va + pages * PAGE;
+    Some(va)
+}
+
+/// Map at a fixed VA (ELF segments, stack, framebuffer).
+pub fn map_fixed(idx: usize, va: u64, len: u64) -> Option<u64> {
+    let pages = (len + PAGE - 1) / PAGE;
+    let p = &mut procs()[idx];
+    map_fresh(p, va, pages)
+}
+
+pub fn map_device(idx: usize, va: u64, phys: u64, len: u64) -> Option<()> {
+    let pages = (len + PAGE - 1) / PAGE;
+    let p = &mut procs()[idx];
+    for i in 0..pages {
+        map_page(p, va + i * PAGE, phys + i * PAGE, 0x10)?; // PCD
+    }
+    if record_mapping(p, va, phys, pages, false) {
+        Some(())
+    } else {
+        None
+    }
+}
+
+/// Free the mapping covering [va, va+len) (exact mapping or a
+/// page-aligned subrange of one). Physical pages return to the
+/// allocator; VA space is recycled by lowering the bump pointer
+/// when the freed range is at the top.
+pub fn free_mapping(idx: usize, va: u64, len: u64) {
+    if idx >= MAX_PROC {
+        return;
+    }
+    let p = &mut procs()[idx];
+    if p.state == ProcState::Free {
+        return;
+    }
+    let pages = (len + PAGE - 1) / PAGE;
+    for i in 0..MAX_MAPPINGS {
+        let m = p.mappings[i];
+        if !m.used {
+            continue;
+        }
+        let m_end = m.va + m.pages * PAGE;
+        let f_end = va + pages * PAGE;
+        if va < m.va || f_end > m_end {
+            continue;
+        }
+        // unmap the freed pages
+        for pg in 0..pages {
+            unmap_page(p, va + pg * PAGE);
+        }
+        if m.owned {
+            let phys_off = va - m.va;
+            mem::page_free(m.phys + phys_off, pages as usize);
+        }
+        if va == m.va && pages == m.pages {
+            p.mappings[i].used = false;
+            if f_end == p.mmap_bump && va >= MMAP_BASE {
+                p.mmap_bump = va;
+            }
+        } else if va == m.va {
+            // shrink from the front
+            p.mappings[i].va = f_end;
+            p.mappings[i].phys += pages * PAGE;
+            p.mappings[i].pages -= pages;
+        } else if f_end == m_end {
+            p.mappings[i].pages -= pages;
+            if f_end == p.mmap_bump && va >= MMAP_BASE {
+                p.mmap_bump = va;
+            }
+        }
+        // Middle frees leak the VA range (pages are freed); heap
+        // segment patterns free whole mappings in practice.
+        return;
+    }
+}
+
+pub fn user_range_ok(idx: usize, addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return addr >= USER_BASE && addr < USER_END;
+    }
+    if addr < USER_BASE || addr + len > USER_END || addr + len < addr {
+        return false;
+    }
+    let p = &procs()[idx];
+    let first = addr & !0xfff;
+    let last = (addr + len - 1) & !0xfff;
+    let mut page = first;
+    while page <= last {
+        let mut covered = false;
+        for m in p.mappings.iter() {
+            if m.used && page >= m.va && page < m.va + m.pages * PAGE {
+                covered = true;
+                break;
+            }
+        }
+        if !covered {
+            return false;
+        }
+        page += PAGE;
+    }
+    true
+}
+
+fn free_all_mappings(p: &mut Process) {
+    for i in 0..MAX_MAPPINGS {
+        let m = p.mappings[i];
+        if m.used && m.owned {
+            mem::page_free(m.phys, m.pages as usize);
+        }
+        p.mappings[i].used = false;
+    }
+    // page-table pages: PTs under user_pd, then PD/PDPT/PML4
+    if p.user_pd != 0 {
+        for i in 0..512u64 {
+            let e = pte_read(p.user_pd, i);
+            if e & 1 != 0 {
+                mem::page_free(e & !0xfff, 1);
+            }
+        }
+        mem::page_free(p.user_pd, 1);
+        p.user_pd = 0;
+    }
+    if p.pdpt != 0 {
+        mem::page_free(p.pdpt, 1);
+        p.pdpt = 0;
+    }
+    if p.pml4 != 0 {
+        mem::page_free(p.pml4, 1);
+        p.pml4 = 0;
+    }
+    p.cr3 = 0;
+}
+
+// ---------------- ELF loading ----------------
+fn rd16(b: &[u8], off: usize) -> u64 {
+    (b[off] as u64) | ((b[off + 1] as u64) << 8)
+}
+fn rd32(b: &[u8], off: usize) -> u64 {
+    rd16(b, off) | (rd16(b, off + 2) << 16)
+}
+fn rd64(b: &[u8], off: usize) -> u64 {
+    rd32(b, off) | (rd32(b, off + 4) << 32)
+}
+
+/// Load an ELF64 image into process `idx`. Returns entry VA.
+fn load_elf(idx: usize, image: &[u8]) -> Option<u64> {
+    if image.len() < 64 || &image[0..4] != b"\x7fELF" || image[4] != 2 {
+        return None;
+    }
+    let entry = rd64(image, 24);
+    let phoff = rd64(image, 32) as usize;
+    let phentsize = rd16(image, 54) as usize;
+    let phnum = rd16(image, 56) as usize;
+    if entry < USER_BASE || entry >= USER_END {
+        return None;
+    }
+    for i in 0..phnum {
+        let off = phoff + i * phentsize;
+        if off + 56 > image.len() {
+            return None;
+        }
+        let p_type = rd32(image, off);
+        if p_type != 1 {
+            continue; // PT_LOAD only
+        }
+        let p_offset = rd64(image, off + 8) as usize;
+        let p_vaddr = rd64(image, off + 16);
+        let p_filesz = rd64(image, off + 32);
+        let p_memsz = rd64(image, off + 40);
+        if p_memsz == 0 {
+            continue;
+        }
+        if p_vaddr < USER_BASE || p_vaddr + p_memsz > USER_END {
+            return None;
+        }
+        let page_va = p_vaddr & !0xfff;
+        let page_off = p_vaddr - page_va;
+        let phys = map_fixed(idx, page_va, page_off + p_memsz)?;
+        // copy file bytes through the identity-mapped physical pages
+        let dst = phys + page_off;
+        let n = p_filesz.min((image.len() - p_offset) as u64);
+        for j in 0..n {
+            unsafe { prim::mmio_write8(dst + j, image[p_offset + j as usize]) };
+        }
+    }
+    Some(entry)
+}
+
+/// Build the initial user stack: strings near the top (the Rattle
+/// runtime derives the stack top from them), argv/envp/auxv below.
+/// Returns initial rsp VA.
+fn build_stack(idx: usize, prog_name: &str, arg: &[u8]) -> Option<u64> {
+    let stack_base = STACK_TOP_VA - MAIN_STACK_LEN;
+    let phys = map_fixed(idx, stack_base, MAIN_STACK_LEN)?;
+    // physical address corresponding to a stack VA
+    let phys_of = |va: u64| phys + (va - stack_base);
+    // String area near the stack top (runtime derives the stack top
+    // from these addresses): name at +0 (128 bytes), arg at +128
+    // (4096 bytes, so a full bash command fits), "TERM=term" at
+    // +4224, AT_RANDOM bytes at +4352.
+    let str_area = STACK_TOP_VA - 0x1200;
+    let mut sp = str_area;
+    let write_str = |va: u64, bytes: &[u8]| {
+        for (i, b) in bytes.iter().enumerate() {
+            unsafe { prim::mmio_write8(phys_of(va) + i as u64, *b) };
+        }
+        unsafe { prim::mmio_write8(phys_of(va) + bytes.len() as u64, 0) };
+    };
+    write_str(str_area, prog_name.as_bytes());
+    let arg = if arg.len() > 4095 { &arg[..4095] } else { arg };
+    write_str(str_area + 128, arg);
+    write_str(str_area + 4224, b"TERM=term");
+    for i in 0..16u64 {
+        unsafe {
+            prim::mmio_write8(phys_of(str_area + 4352) + i, (0xa5 ^ (i * 37)) as u8)
+        };
+    }
+    let argc: u64 = if arg.is_empty() { 1 } else { 2 };
+    sp = str_area - 0x100;
+    // push auxv/envp/argv/argc downward from sp
+    let mut push = |sp: &mut u64, v: u64| {
+        *sp -= 8;
+        unsafe { prim::mmio_write64(phys_of(*sp), v) };
+    };
+    push(&mut sp, 0);
+    push(&mut sp, 0); // AT_NULL
+    push(&mut sp, str_area + 4352);
+    push(&mut sp, 25); // AT_RANDOM
+    push(&mut sp, str_area);
+    push(&mut sp, 31); // AT_EXECFN
+    push(&mut sp, 100);
+    push(&mut sp, 17); // AT_CLKTCK
+    push(&mut sp, 4096);
+    push(&mut sp, 6); // AT_PAGESZ
+    push(&mut sp, USER_BASE);
+    push(&mut sp, 9); // AT_ENTRY
+    push(&mut sp, 0); // envp NULL
+    push(&mut sp, str_area + 4224); // envp[0]
+    push(&mut sp, 0); // argv NULL
+    if argc == 2 {
+        push(&mut sp, str_area + 128); // argv[1]
+    }
+    push(&mut sp, str_area); // argv[0]
+    push(&mut sp, argc);
+    Some(sp)
+}
+
+fn reset_fds(p: &mut Process) {
+    for fd in p.fds.iter_mut() {
+        *fd = Fd { kind: 0, file_idx: -1, pos: 0, writable: false };
+    }
+    p.fds[0] = Fd { kind: 1, file_idx: -1, pos: 0, writable: false };
+    if p.capture >= 0 {
+        p.fds[1] = Fd { kind: 3, file_idx: p.capture, pos: 0, writable: true };
+        p.fds[2] = Fd { kind: 3, file_idx: p.capture, pos: 0, writable: true };
+    } else {
+        p.fds[1] = Fd { kind: 1, file_idx: -1, pos: 0, writable: true };
+        p.fds[2] = Fd { kind: 1, file_idx: -1, pos: 0, writable: true };
+    }
+}
+
+/// Spawn an embedded program as a new process. Returns pid.
+/// The child inherits the parent's cwd and capture pipe.
+pub fn spawn(name: &[u8], arg: &[u8], ppid: i32) -> Option<i32> {
+    spawn_inner(name, arg, ppid, -2)
+}
+
+/// Spawn with stdout+stderr redirected into a fresh kernel capture
+/// pipe (SYS_SPAWN_CAPTURE). The parent reads it back with
+/// SYS_CAPTURE_READ after waiting. Grandchildren inherit the pipe,
+/// so a shell's external commands are captured too.
+pub fn spawn_capture(name: &[u8], arg: &[u8], ppid: i32) -> Option<i32> {
+    let cap = capture_create(ppid)?;
+    match spawn_inner(name, arg, ppid, cap) {
+        Some(pid) => {
+            capture_set_child(cap, pid);
+            Some(pid)
+        }
+        None => {
+            capture_free(cap);
+            None
+        }
+    }
+}
+
+fn spawn_inner(name: &[u8], arg: &[u8], ppid: i32, capture_override: i32) -> Option<i32> {
+    let parent_cwd0: ([u8; 128], usize) = match find_by_pid(ppid) {
+        Some(pi) => (procs()[pi].cwd, procs()[pi].cwd_len),
+        None => ([0u8; 128], 0),
+    };
+    let (prog_file, prog_name, prog_name_len) =
+        resolve_program(name, &parent_cwd0.0[..parent_cwd0.1])?;
+    let flags = prim::irq_save();
+    let idx = match procs().iter().position(|p| p.state == ProcState::Free) {
+        Some(i) => i,
+        None => {
+            prim::irq_restore(flags);
+            return None;
+        }
+    };
+    let pid = NEXT_PID.fetch_add(1, Ordering::SeqCst) as i32;
+    // inherit cwd + capture from the parent process (if any)
+    let (parent_cwd, parent_cwd_len, parent_capture) = match find_by_pid(ppid) {
+        Some(pi) => {
+            let pp = &procs()[pi];
+            (pp.cwd, pp.cwd_len, pp.capture)
+        }
+        None => ([0u8; 128], 0usize, -1i32),
+    };
+    procs()[idx] = Process::new();
+    {
+        let p = &mut procs()[idx];
+        p.state = ProcState::Running;
+        p.pid = pid;
+        p.ppid = ppid;
+        p.name[..prog_name_len].copy_from_slice(&prog_name[..prog_name_len]);
+        p.cwd = parent_cwd;
+        p.cwd_len = parent_cwd_len;
+        p.capture = if capture_override >= 0 {
+            capture_override
+        } else {
+            parent_capture
+        };
+        reset_fds(p);
+    }
+    prim::irq_restore(flags);
+    let result = (|| -> Option<i32> {
+        build_page_table(&mut procs()[idx])?;
+        let entry = load_elf(idx, fs::file_data(prog_file))?;
+        let rsp = build_stack(idx, core::str::from_utf8(&prog_name[..prog_name_len]).unwrap_or("prog"), arg)?;
+        let cr3 = procs()[idx].cr3;
+        let tid = sched::task_create_user(
+            entry,
+            rsp,
+            0,
+            idx,
+            pid,
+            cr3,
+            &prog_name[..prog_name_len],
+            STACK_TOP_VA - MAIN_STACK_LEN,
+            MAIN_STACK_LEN,
+            true, // main thread detached; process reaped via wait
+        )?;
+        procs()[idx].main_tid = tid;
+        Some(pid)
+    })();
+    if result.is_none() {
+        free_all_mappings(&mut procs()[idx]);
+        procs()[idx] = Process::new();
+    }
+    result
+}
+
+/// Replace the current process image (exec). On success the caller
+/// resets the current task frame to (entry, rsp) under the new CR3.
+pub fn exec(idx: usize, name: &[u8], arg: &[u8]) -> Option<(u64, u64, u64)> {
+    let (cwd0, cwd0_len) = (procs()[idx].cwd, procs()[idx].cwd_len);
+    let (prog_file, prog_name, prog_name_len) =
+        resolve_program(name, &cwd0[..cwd0_len])?;
+    let pid = procs()[idx].pid;
+    // kill sibling threads, keep the calling task
+    net::close_owner(pid);
+    sched::kill_process_tasks_except(pid, sched::current_tid(), 0);
+    // We are running under the old CR3; switch to the boot table
+    // before freeing the old page tables, or the allocator reuses
+    // and zeroes the very tables translating this handler.
+    prim::write_cr3(sched::boot_cr3());
+    free_all_mappings(&mut procs()[idx]);
+    {
+        let p = &mut procs()[idx];
+        p.mmap_bump = MMAP_BASE;
+        p.next_key = 0;
+        p.name = [0; 24];
+        p.name[..prog_name_len].copy_from_slice(&prog_name[..prog_name_len]);
+        reset_fds(p);
+    }
+    build_page_table(&mut procs()[idx])?;
+    let entry = load_elf(idx, fs::file_data(prog_file))?;
+    let rsp = build_stack(idx, core::str::from_utf8(&prog_name[..prog_name_len]).unwrap_or("prog"), arg)?;
+    let cr3 = procs()[idx].cr3;
+    Some((entry, rsp, cr3))
+}
+
+/// Process exit: mark zombie, kill its tasks, wake the parent.
+/// Resources are freed when the parent waits (or by the kernel main
+/// loop for ppid 0/1 children it spawned).
+pub fn exit_process(pid: i32, code: i32) {
+    // Captures this process owned (its children's output pipes) die
+    // with it; a capture where it is the child stays for the parent.
+    capture_free_owner(pid);
+    if let Some(idx) = find_by_pid(pid) {
+        if procs()[idx].state == ProcState::Zombie {
+            return;
+        }
+        procs()[idx].state = ProcState::Zombie;
+        procs()[idx].exit_code = code;
+    }
+    sched::kill_process_tasks(pid, code);
+}
+
+/// Kill a process and its descendants (timeout handling). The root
+/// becomes a zombie for its parent to wait on; descendants nobody
+/// waits on are freed immediately so slots do not leak.
+pub fn kill_tree(root_pid: i32, code: i32, caller_pid: i32) {
+    let mut victims = [0i32; MAX_PROC];
+    let mut n = 0usize;
+    victims[n] = root_pid;
+    n += 1;
+    let mut i = 0usize;
+    while i < n {
+        let parent = victims[i];
+        i += 1;
+        for p in procs().iter() {
+            if p.state != ProcState::Free && p.ppid == parent && p.pid != parent {
+                let mut seen = false;
+                for v in victims[..n].iter() {
+                    if *v == p.pid {
+                        seen = true;
+                    }
+                }
+                if !seen && n < MAX_PROC {
+                    victims[n] = p.pid;
+                    n += 1;
+                }
+            }
+        }
+    }
+    for v in victims[..n].iter() {
+        exit_process(*v, code);
+    }
+    // free descendants that are not the caller's direct child
+    for v in victims[..n].iter() {
+        if *v == root_pid {
+            continue;
+        }
+        if let Some(idx) = find_by_pid(*v) {
+            if procs()[idx].ppid != caller_pid
+                && procs()[idx].state == ProcState::Zombie
+            {
+                free_all_mappings(&mut procs()[idx]);
+                procs()[idx] = Process::new();
+            }
+        }
+    }
+}
+
+/// Collect a zombie child of `ppid`: free resources, return code.
+/// None = still running or not a child.
+pub fn collect_child(ppid: i32, pid: i32) -> Option<i32> {
+    let idx = find_by_pid(pid)?;
+    let p = &procs()[idx];
+    if p.ppid != ppid || p.state != ProcState::Zombie {
+        return None;
+    }
+    let code = p.exit_code;
+    // If we are running under the child's CR3 (should not happen:
+    // the waiter is the parent), switch back first.
+    free_all_mappings(&mut procs()[idx]);
+    procs()[idx] = Process::new();
+    Some(code)
+}
+
+pub fn child_exists(ppid: i32, pid: i32) -> bool {
+    match find_by_pid(pid) {
+        Some(idx) => procs()[idx].ppid == ppid,
+        None => false,
+    }
+}
+
+// ---------------- fd table ----------------
+pub fn fd_get(idx: usize, fd: i64) -> Option<Fd> {
+    if fd < 0 || fd as usize >= MAX_FD {
+        return None;
+    }
+    let f = procs()[idx].fds[fd as usize];
+    if f.kind == 0 {
+        None
+    } else {
+        Some(f)
+    }
+}
+
+pub fn fd_alloc(idx: usize, file_idx: usize, writable: bool) -> Option<i64> {
+    let p = &mut procs()[idx];
+    for i in 3..MAX_FD {
+        if p.fds[i].kind == 0 {
+            p.fds[i] = Fd { kind: 2, file_idx: file_idx as i32, pos: 0, writable };
+            return Some(i as i64);
+        }
+    }
+    None
+}
+
+pub fn fd_set_pos(idx: usize, fd: i64, pos: u64) {
+    if fd >= 0 && (fd as usize) < MAX_FD {
+        procs()[idx].fds[fd as usize].pos = pos;
+    }
+}
+
+pub fn fd_close(idx: usize, fd: i64) -> bool {
+    if fd < 3 || fd as usize >= MAX_FD {
+        return false;
+    }
+    if procs()[idx].fds[fd as usize].kind == 0 {
+        return false;
+    }
+    procs()[idx].fds[fd as usize].kind = 0;
+    true
+}
+
+// ---------------- keys ----------------
+pub fn key_create(idx: usize) -> Option<u32> {
+    let p = &mut procs()[idx];
+    if p.next_key >= 32 {
+        return None;
+    }
+    let k = p.next_key;
+    p.next_key += 1;
+    Some(k)
+}
+
+// ---------------- thread stack ----------------
+/// Allocate a thread stack mapping; returns (va, len, top).
+pub fn alloc_thread_stack(idx: usize) -> Option<(u64, u64, u64)> {
+    let va = mem_alloc(idx, THREAD_STACK_LEN)?;
+    Some((va, THREAD_STACK_LEN, va + THREAD_STACK_LEN))
+}
+
+pub fn is_main_thread(idx: usize, tid: i32) -> bool {
+    procs()[idx].main_tid == tid
+}
+pub fn proc_cr3(idx: usize) -> u64 {
+    procs()[idx].cr3
+}
+pub fn proc_name(idx: usize) -> [u8; 24] {
+    procs()[idx].name
+}
+
+// ---------------- capture pipes ----------------
+// Kernel buffers holding a captured child's merged stdout+stderr.
+// Four concurrent captures, 64 KiB each; writes beyond the cap are
+// counted in `total` but dropped (the pi tool-result template
+// elides long output anyway).
+pub const MAX_CAPTURES: usize = 4;
+pub const CAPTURE_CAP: usize = 65536;
+
+#[derive(Clone, Copy)]
+struct Capture {
+    used: bool,
+    owner_pid: i32,
+    child_pid: i32,
+    len: usize,
+    total: usize,
+    data: [u8; CAPTURE_CAP],
+}
+impl Capture {
+    const fn new() -> Capture {
+        Capture {
+            used: false,
+            owner_pid: 0,
+            child_pid: 0,
+            len: 0,
+            total: 0,
+            data: [0; CAPTURE_CAP],
+        }
+    }
+}
+struct CaptureCell(UnsafeCell<[Capture; MAX_CAPTURES]>);
+unsafe impl Sync for CaptureCell {}
+static CAPTURES: CaptureCell =
+    CaptureCell(UnsafeCell::new([Capture::new(); MAX_CAPTURES]));
+
+fn captures() -> &'static mut [Capture; MAX_CAPTURES] {
+    unsafe { &mut *CAPTURES.0.get() }
+}
+
+fn capture_create(owner_pid: i32) -> Option<i32> {
+    let all = captures();
+    for i in 0..MAX_CAPTURES {
+        if !all[i].used {
+            all[i].used = true;
+            all[i].owner_pid = owner_pid;
+            all[i].child_pid = 0;
+            all[i].len = 0;
+            all[i].total = 0;
+            return Some(i as i32);
+        }
+    }
+    None
+}
+
+fn capture_set_child(id: i32, child_pid: i32) {
+    if id >= 0 && (id as usize) < MAX_CAPTURES {
+        captures()[id as usize].child_pid = child_pid;
+    }
+}
+
+fn capture_free(id: i32) {
+    if id >= 0 && (id as usize) < MAX_CAPTURES {
+        captures()[id as usize].used = false;
+        captures()[id as usize].len = 0;
+        captures()[id as usize].total = 0;
+    }
+}
+
+pub fn capture_free_owner(owner_pid: i32) {
+    for i in 0..MAX_CAPTURES {
+        if captures()[i].used && captures()[i].owner_pid == owner_pid {
+            capture_free(i as i32);
+        }
+    }
+}
+
+pub fn capture_append(id: i32, bytes: &[u8]) {
+    if id < 0 || id as usize >= MAX_CAPTURES {
+        return;
+    }
+    let cap = &mut captures()[id as usize];
+    if !cap.used {
+        return;
+    }
+    cap.total += bytes.len();
+    let room = CAPTURE_CAP - cap.len;
+    let n = bytes.len().min(room);
+    cap.data[cap.len..cap.len + n].copy_from_slice(&bytes[..n]);
+    cap.len += n;
+}
+
+/// Copy out and free the capture for `child_pid` owned by
+/// `owner_pid`. Returns (bytes copied, total bytes written).
+pub fn capture_take(
+    owner_pid: i32,
+    child_pid: i32,
+    out: &mut [u8],
+) -> Option<(usize, usize)> {
+    for i in 0..MAX_CAPTURES {
+        let cap = &mut captures()[i];
+        if cap.used && cap.owner_pid == owner_pid && cap.child_pid == child_pid {
+            let n = cap.len.min(out.len());
+            out[..n].copy_from_slice(&cap.data[..n]);
+            let total = cap.total;
+            cap.used = false;
+            cap.len = 0;
+            cap.total = 0;
+            return Some((n, total));
+        }
+    }
+    None
+}
+
+pub fn proc_capture(idx: usize) -> i32 {
+    procs()[idx].capture
+}
+
+// ---------------- cwd ----------------
+pub fn proc_cwd(idx: usize) -> ([u8; 128], usize) {
+    (procs()[idx].cwd, procs()[idx].cwd_len)
+}
+
+pub fn set_cwd(idx: usize, cwd: &[u8]) {
+    let p = &mut procs()[idx];
+    p.cwd = [0; 128];
+    let n = cwd.len().min(127);
+    p.cwd[..n].copy_from_slice(&cwd[..n]);
+    p.cwd_len = n;
+}

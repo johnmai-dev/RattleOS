@@ -1,0 +1,74 @@
+// RattleOS kernel core, written in Rattle on core+alloc (no std).
+// The only non-Rattle code in the OS is stub/stub.S: multiboot entry,
+// long-mode switch, trap stubs, and instruction primitives Rattle
+// cannot express. Drivers, memory, scheduler, processes, native
+// syscalls, ramfs and graphics mode-setting are all in this crate;
+// the shell and programs run as ring3 user processes (user/).
+#![dialect(Rust)]
+
+mod abi;
+mod console;
+mod font;
+mod fs;
+mod gfx;
+mod irq;
+mod mem;
+mod net;
+mod power;
+mod prim;
+mod proc;
+mod sched;
+mod syscall;
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+fn main() {
+    // Interrupts are off and no IDT exists until here. The runtime has
+    // already made compatibility-slot syscalls and pthread_key calls
+    // before main; those paths use only static state / early-boot asm.
+    sched::adopt_early_keys();
+    sched::register_foreign();
+    prim::set_ready();
+    console::serial_init();
+    console::kprint("RattleOS: Rattle kernel starting\n");
+    mem::init();
+    let initramfs_entries = fs::seed();
+    console::kprint("RattleOS: initramfs unpacked ");
+    console::kprint_i64(initramfs_entries as i64);
+    console::kprint(" entries into ramfs\n");
+    sched::init_kernel_state();
+    sched::init();
+    irq::idt_init();
+    irq::pic_init();
+    irq::pit_init();
+    irq::keyboard_init();
+    console::init();
+    net::init();
+    prim::sti();
+    console::kprint("RattleOS: interrupts on, scheduler up\n");
+    // Init: spawn the shell as a ring3 process, respawn it if it
+    // ever exits. ppid 1 = kernel main.
+    loop {
+        match proc::spawn(b"/bin/shell", b"", 1) {
+            Some(pid) => {
+                console::kprint("RattleOS: shell spawned pid=");
+                console::kprint_i64(pid as i64);
+                console::kprint(" ring3\n");
+                loop {
+                    if let Some(code) = proc::collect_child(1, pid) {
+                        console::kprint("[shell exited code=");
+                        console::kprint_i64(code as i64);
+                        console::kprint(", respawning]\n");
+                        break;
+                    }
+                    sched::sleep_ms(100);
+                }
+            }
+            None => {
+                console::kprint("RattleOS: cannot spawn shell\n");
+                sched::sleep_ms(1000);
+            }
+        }
+    }
+}

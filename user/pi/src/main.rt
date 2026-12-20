@@ -1,0 +1,1508 @@
+// pi: a from-scratch Rattle reimplementation of the pi coding
+// agent's core (earendil-works/pi, formerly badlogic/pi-mono;
+// design checked 2026-12-20), native ring3 on RattleOS. No
+// upstream code is copied. Core semantics kept:
+//   * a small fixed tool set: read, write, edit, bash (plus the
+//     read-only grep, find, ls helpers upstream also ships)
+//   * a short system prompt: role, tool list, guidelines, cwd
+//   * the agent loop: stream one assistant message, execute its
+//     tool calls, append tool results, repeat; a message with no
+//     tool calls ends the turn (there is no submit sentinel)
+//   * tool results are plain text (bash: output plus an exit-code
+//     line on failure; read: file text; edit/write: confirmation),
+//     truncated head/tail when very long
+//   * the session is appended to pi-session.jsonl in the cwd as
+//     JSONL entries with id/parentId, one per message
+// Model transports: built-in mock script (same tool protocol) or
+// HTTPS direct (TLS 1.3 in this crate) to an OpenAI-compatible
+// endpoint. Interactive TUI, extensions, compaction, branching
+// UI and multi-provider support are not implemented.
+// Usage: run pi mock|https[:ip:port:host] [key=value ...] [task...]
+// Config keys (/etc/pi.cfg, then pi.cfg, then args): provider
+// (pollinations|deepseek), model, base_url, cwd, timeout,
+// task_file. api_key is read only from the config files (never
+// from argv, never logged); DeepSeek needs it, Pollinations does
+// not. DeepSeek: base_url https://api.deepseek.com, model
+// deepseek-chat (or deepseek-reasoner), OpenAI-compatible. With no task argument the task is read from task_file
+// in the cwd (default task.txt, seeded in work/).
+#![dialect(Rust)]
+
+mod crypto;
+mod roots;
+mod tls;
+mod x509;
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+const TOOLS_JSON: &str = "[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read the contents of a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"number\"},\"limit\":{\"type\":\"number\"}},\"required\":[\"path\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"write\",\"description\":\"Write content to a file, creating or overwriting it\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"description\":\"Replace an exact string in a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}},\"required\":[\"path\",\"oldText\",\"newText\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute a bash command in the current working directory\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\"}},\"required\":[\"command\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"grep\",\"description\":\"Search file contents for a pattern\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"find\",\"description\":\"Find files matching a pattern\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"ls\",\"description\":\"List directory contents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}]";
+
+struct Buf {
+    data: [u8; 8192],
+    len: usize,
+}
+impl Buf {
+    fn new() -> Buf {
+        Buf { data: [0; 8192], len: 0 }
+    }
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+    fn push(&mut self, bytes: &[u8]) {
+        let n = bytes.len().min(self.data.len() - self.len);
+        self.data[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+    }
+    fn push_str(&mut self, s: &str) {
+        self.push(s.as_bytes());
+    }
+    fn push_u64(&mut self, mut v: u64) {
+        let mut tmp = [0u8; 20];
+        let mut i = tmp.len();
+        if v == 0 {
+            self.push(b"0");
+            return;
+        }
+        while v > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        self.push(&tmp[i..]);
+    }
+    fn push_i64(&mut self, v: i64) {
+        if v < 0 {
+            self.push(b"-");
+            self.push_u64(v.unsigned_abs());
+        } else {
+            self.push_u64(v as u64);
+        }
+    }
+    fn slice(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+    fn set(&mut self, bytes: &[u8]) {
+        self.clear();
+        self.push(bytes);
+    }
+}
+
+fn trim(s: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = s.len();
+    while start < end && (s[start] == b' ' || s[start] == b'\t') {
+        start += 1;
+    }
+    while end > start
+        && (s[end - 1] == b' '
+            || s[end - 1] == b'\t'
+            || s[end - 1] == b'\n'
+            || s[end - 1] == b'\r')
+    {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
+fn lstrip(s: &[u8]) -> &[u8] {
+    let mut start = 0;
+    while start < s.len()
+        && (s[start] == b' '
+            || s[start] == b'\t'
+            || s[start] == b'\n'
+            || s[start] == b'\r')
+    {
+        start += 1;
+    }
+    &s[start..]
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    find(hay, needle).is_some()
+}
+
+fn as_str(b: &[u8]) -> &str {
+    core::str::from_utf8(b).unwrap_or("")
+}
+
+fn parse_u64(s: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for &ch in trim(s) {
+        if ch.is_ascii_digit() {
+            v = v * 10 + (ch - b'0') as u64;
+        } else {
+            break;
+        }
+    }
+    v
+}
+
+// ---------- JSON helpers ----------
+fn json_escape_into_vec(out: &mut alloc::vec::Vec<u8>, bytes: &[u8]) {
+    for &ch in bytes {
+        match ch {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0..=31 => {
+                out.extend_from_slice(b"\\u00");
+                let hex = b"0123456789abcdef";
+                out.push(hex[(ch >> 4) as usize]);
+                out.push(hex[(ch & 15) as usize]);
+            }
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn json_escape_into(out: &mut Buf, bytes: &[u8]) {
+    for &ch in bytes {
+        match ch {
+            b'"' => out.push(b"\\\""),
+            b'\\' => out.push(b"\\\\"),
+            b'\n' => out.push(b"\\n"),
+            b'\r' => out.push(b"\\r"),
+            b'\t' => out.push(b"\\t"),
+            0..=31 => out.push(b" "),
+            _ => out.push(&[ch]),
+        }
+    }
+}
+
+/// Find `"key" : "..."` at or after `from`, unescape into out.
+/// Returns (len, end_position).
+fn json_field_from(
+    action: &[u8],
+    from: usize,
+    key: &str,
+    out: &mut [u8],
+) -> Option<(usize, usize)> {
+    let mut pat = [0u8; 40];
+    pat[0] = b'"';
+    pat[1..1 + key.len()].copy_from_slice(key.as_bytes());
+    pat[1 + key.len()] = b'"';
+    let rel = find(&action[from..], &pat[..key.len() + 2])?;
+    let mut i = from + rel + key.len() + 2;
+    while i < action.len() && action[i] != b':' {
+        i += 1;
+    }
+    i += 1;
+    while i < action.len() && (action[i] == b' ' || action[i] == b'\t') {
+        i += 1;
+    }
+    if i >= action.len() || action[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let mut n = 0usize;
+    while i < action.len() {
+        let ch = action[i];
+        i += 1;
+        if ch == b'"' {
+            return Some((n, i));
+        }
+        let decoded: u8 = if ch == b'\\' && i < action.len() {
+            let e = action[i];
+            i += 1;
+            match e {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'b' => 8,
+                b'f' => 12,
+                b'u' => {
+                    let mut v: u32 = 0;
+                    let mut k = 0;
+                    while k < 4 && i < action.len() {
+                        let d = action[i];
+                        i += 1;
+                        k += 1;
+                        v = v * 16
+                            + match d {
+                                b'0'..=b'9' => (d - b'0') as u32,
+                                b'a'..=b'f' => (d - b'a' + 10) as u32,
+                                b'A'..=b'F' => (d - b'A' + 10) as u32,
+                                _ => 0,
+                            };
+                    }
+                    if v < 128 {
+                        v as u8
+                    } else {
+                        b'?'
+                    }
+                }
+                other => other,
+            }
+        } else {
+            ch
+        };
+        if n < out.len() {
+            out[n] = decoded;
+            n += 1;
+        }
+    }
+    None
+}
+
+fn json_field(action: &[u8], key: &str, out: &mut [u8]) -> Option<usize> {
+    json_field_from(action, 0, key, out).map(|(n, _)| n)
+}
+
+
+// ---------- config ----------
+struct Config {
+    provider: [u8; 32],
+    provider_len: usize,
+    base_url: [u8; 128],
+    base_url_len: usize,
+    api_key: [u8; 128],
+    api_key_len: usize,
+    model: [u8; 64],
+    model_len: usize,
+    model_set: bool,
+    timeout_s: u64,
+    cwd: [u8; 128],
+    cwd_len: usize,
+    task_file: [u8; 128],
+    task_file_len: usize,
+}
+impl Config {
+    fn new() -> Config {
+        let mut c = Config {
+            provider: [0; 32], provider_len: 0,
+            base_url: [0; 128], base_url_len: 0,
+            api_key: [0; 128], api_key_len: 0,
+            model: [0; 64], model_len: 0, model_set: false, timeout_s: 30,
+            cwd: [0; 128], cwd_len: 0,
+            task_file: [0; 128], task_file_len: 0,
+        };
+        c.set_provider(b"pollinations");
+        c.set_model(b"openai-fast");
+        c.set_cwd(b"work");
+        c.set_task_file(b"task.txt");
+        c
+    }
+    fn set_model(&mut self, v: &[u8]) {
+        let n = v.len().min(64);
+        self.model[..n].copy_from_slice(&v[..n]); self.model_len = n;
+        self.model_set = true;
+    }
+    fn set_provider(&mut self, v: &[u8]) {
+        let n = v.len().min(32);
+        self.provider[..n].copy_from_slice(&v[..n]); self.provider_len = n;
+        if v == b"deepseek" && !self.model_set {
+            self.set_model(b"deepseek-chat");
+            self.model_set = false;
+        }
+    }
+    fn set_base_url(&mut self, v: &[u8]) {
+        let n = v.len().min(128);
+        self.base_url[..n].copy_from_slice(&v[..n]); self.base_url_len = n;
+    }
+    fn set_api_key(&mut self, v: &[u8]) {
+        let n = v.len().min(128);
+        self.api_key[..n].copy_from_slice(&v[..n]); self.api_key_len = n;
+    }
+    fn set_cwd(&mut self, v: &[u8]) {
+        let n = v.len().min(128);
+        self.cwd[..n].copy_from_slice(&v[..n]); self.cwd_len = n;
+    }
+    fn set_task_file(&mut self, v: &[u8]) {
+        let n = v.len().min(128);
+        self.task_file[..n].copy_from_slice(&v[..n]); self.task_file_len = n;
+    }
+    fn apply(&mut self, key: &[u8], val: &[u8]) {
+        match key {
+            b"provider" => self.set_provider(val),
+            b"base_url" => self.set_base_url(val),
+            b"api_key" | b"DEEPSEEK_API_KEY" => self.set_api_key(val),
+            b"model" => self.set_model(val),
+            b"timeout" => self.timeout_s = parse_u64(val),
+            b"cwd" => self.set_cwd(val),
+            b"task_file" => self.set_task_file(val),
+            _ => {}
+        }
+    }
+    fn apply_line(&mut self, line: &[u8]) {
+        let line = trim(line);
+        if line.is_empty() || line[0] == b'#' { return; }
+        if let Some(eq) = line.iter().position(|&b| b == b'=') {
+            self.apply(trim(&line[..eq]), trim(&line[eq + 1..]));
+        }
+    }
+}
+
+// ---------- history + session JSONL ----------
+struct History {
+    json: alloc::vec::Vec<u8>,
+    n_messages: u64,
+    session_id: u64,
+}
+impl History {
+    fn new() -> History {
+        History { json: alloc::vec::Vec::new(), n_messages: 0, session_id: 0 }
+    }
+    fn begin(&mut self) {
+        if !self.json.is_empty() { self.json.push(b','); }
+        self.n_messages += 1;
+    }
+    fn session_append(&mut self, role: &str, content: &[u8]) {
+        self.session_id += 1;
+        let fd = rt::open("pi-session.jsonl", rt::OPEN_APPEND);
+        if fd < 0 { return; }
+        let mut line = alloc::vec::Vec::new();
+        line.extend_from_slice(b"{\"type\":\"message\",\"id\":");
+        let mut tmp = Buf::new(); tmp.push_u64(self.session_id);
+        line.extend_from_slice(tmp.slice());
+        line.extend_from_slice(b",\"parentId\":");
+        let mut tmp = Buf::new();
+        if self.session_id > 1 { tmp.push_u64(self.session_id - 1); }
+        else { tmp.push_str("null"); }
+        line.extend_from_slice(tmp.slice());
+        line.extend_from_slice(b",\"message\":{\"role\":\"");
+        line.extend_from_slice(role.as_bytes());
+        line.extend_from_slice(b"\",\"content\":\"");
+        json_escape_into_vec(&mut line, content);
+        line.extend_from_slice(b"\"}}\n");
+        rt::write(fd, &line);
+        rt::close(fd);
+    }
+    fn push_msg(&mut self, role: &str, content: &[u8]) {
+        self.session_append(role, content);
+        self.begin();
+        self.json.extend_from_slice(b"{\"role\":\"");
+        self.json.extend_from_slice(role.as_bytes());
+        self.json.extend_from_slice(b"\",\"content\":\"");
+        json_escape_into_vec(&mut self.json, content);
+        self.json.extend_from_slice(b"\"}");
+    }
+    fn push_tool_msg(&mut self, tool_call_id: &[u8], name: &[u8], content: &[u8]) {
+        self.session_append("toolResult", content);
+        self.begin();
+        self.json.extend_from_slice(b"{\"role\":\"tool\",\"tool_call_id\":\"");
+        json_escape_into_vec(&mut self.json, tool_call_id);
+        self.json.extend_from_slice(b"\",\"name\":\"");
+        json_escape_into_vec(&mut self.json, name);
+        self.json.extend_from_slice(b"\",\"content\":\"");
+        json_escape_into_vec(&mut self.json, content);
+        self.json.extend_from_slice(b"\"}");
+    }
+    fn push_assistant(&mut self, reply: &ModelReply) {
+        self.session_append("assistant", reply.content.slice());
+        self.begin();
+        self.json.extend_from_slice(b"{\"role\":\"assistant\",\"content\":\"");
+        json_escape_into_vec(&mut self.json, reply.content.slice());
+        self.json.push(b'"');
+        if reply.n_actions > 0 {
+            self.json.extend_from_slice(b",\"tool_calls\":[");
+            for i in 0..reply.n_actions {
+                if i > 0 { self.json.push(b','); }
+                self.json.extend_from_slice(b"{\"id\":\"");
+                json_escape_into_vec(&mut self.json, reply.id(i));
+                self.json.extend_from_slice(b"\",\"type\":\"function\",\"function\":{\"name\":\"");
+                json_escape_into_vec(&mut self.json, reply.name(i));
+                self.json.extend_from_slice(b"\",\"arguments\":\"");
+                let mut once = alloc::vec::Vec::new();
+                json_escape_into_vec(&mut once, reply.args(i));
+                json_escape_into_vec(&mut self.json, &once);
+                self.json.extend_from_slice(b"\"}}");
+            }
+            self.json.push(b']');
+        }
+        self.json.push(b'}');
+    }
+}
+
+// ---------- model reply: text plus tool calls ----------
+struct ModelReply {
+    content: Buf,
+    ids: [[u8; 64]; 8],
+    id_lens: [usize; 8],
+    names: [[u8; 32]; 8],
+    name_lens: [usize; 8],
+    args: [[u8; 4096]; 8],
+    arg_lens: [usize; 8],
+    n_actions: usize,
+}
+impl ModelReply {
+    fn new() -> ModelReply {
+        ModelReply {
+            content: Buf::new(),
+            ids: [[0; 64]; 8], id_lens: [0; 8],
+            names: [[0; 32]; 8], name_lens: [0; 8],
+            args: [[0; 4096]; 8], arg_lens: [0; 8],
+            n_actions: 0,
+        }
+    }
+    fn id(&self, i: usize) -> &[u8] { &self.ids[i][..self.id_lens[i]] }
+    fn name(&self, i: usize) -> &[u8] { &self.names[i][..self.name_lens[i]] }
+    fn args(&self, i: usize) -> &[u8] { &self.args[i][..self.arg_lens[i]] }
+    fn add_action(&mut self, id: &[u8], name: &[u8], args: &[u8]) {
+        if self.n_actions < 8 {
+            let i = self.n_actions;
+            let n = id.len().min(64);
+            self.ids[i][..n].copy_from_slice(&id[..n]); self.id_lens[i] = n;
+            let n = name.len().min(32);
+            self.names[i][..n].copy_from_slice(&name[..n]); self.name_lens[i] = n;
+            let n = args.len().min(4096);
+            self.args[i][..n].copy_from_slice(&args[..n]); self.arg_lens[i] = n;
+            self.n_actions += 1;
+        }
+    }
+}
+
+/// Parse an OpenAI-compatible assistant message. No tool calls is
+/// a normal final answer in pi, not an error.
+fn parse_reply(body: &[u8], reply: &mut ModelReply) {
+    reply.n_actions = 0;
+    reply.content.clear();
+    let mut content = [0u8; 4096];
+    if let Some(n) = json_field(body, "content", &mut content) {
+        reply.content.set(&content[..n]);
+    }
+    let mut pos = 0usize;
+    loop {
+        let mut args = [0u8; 8192];
+        let (alen, end) = match json_field_from(body, pos, "arguments", &mut args) {
+            Some(v) => v,
+            None => break,
+        };
+        let mut name_buf = [0u8; 32];
+        let mut name_len = 0usize;
+        let mut id_buf = [0u8; 64];
+        let mut id_len = 0usize;
+        let mut search = pos;
+        loop {
+            let mut nm = [0u8; 32];
+            match json_field_from(body, search, "name", &mut nm) {
+                Some((n, e)) if e <= end => { name_buf = nm; name_len = n; search = e; }
+                _ => break,
+            }
+        }
+        let mut search = pos;
+        loop {
+            let mut v = [0u8; 64];
+            match json_field_from(body, search, "id", &mut v) {
+                Some((n, e)) if e <= end => { id_buf = v; id_len = n; search = e; }
+                _ => break,
+            }
+        }
+        if id_len == 0 {
+            let mut tmp = Buf::new();
+            tmp.push_str("call_"); tmp.push_u64((reply.n_actions + 1) as u64);
+            id_buf[..tmp.len].copy_from_slice(tmp.slice()); id_len = tmp.len;
+        }
+        if name_len > 0 {
+            reply.add_action(&id_buf[..id_len], &name_buf[..name_len], &args[..alen]);
+        }
+        pos = end;
+    }
+}
+
+// ---------- tools ----------
+fn read_file_vec(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let fd = rt::open(as_str(path), rt::OPEN_READ);
+    if fd < 0 { return None; }
+    let mut out = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        let n = rt::read(fd, &mut chunk);
+        if n <= 0 { break; }
+        out.extend_from_slice(&chunk[..n as usize]);
+        if out.len() > 32768 { break; }
+    }
+    rt::close(fd);
+    Some(out)
+}
+
+fn write_file(path: &[u8], content: &[u8]) -> bool {
+    // create parent directories best-effort (ramfs is shallow)
+    let mut i = 0usize;
+    while i < path.len() {
+        if path[i] == b'/' && i > 0 {
+            rt::mkdir(as_str(&path[..i]));
+        }
+        i += 1;
+    }
+    let fd = rt::open(as_str(path), rt::OPEN_WRITE);
+    if fd < 0 { return false; }
+    let ok = rt::write(fd, content) >= 0;
+    rt::close(fd);
+    ok
+}
+
+fn truncate_result(out: &mut alloc::vec::Vec<u8>) {
+    if out.len() > 10000 {
+        let mut t = alloc::vec::Vec::new();
+        t.extend_from_slice(&out[..5000]);
+        t.extend_from_slice(b"\n... [truncated] ...\n");
+        t.extend_from_slice(&out[out.len() - 5000..]);
+        *out = t;
+    }
+}
+
+fn run_bash(cfg: &Config, command: &[u8], timeout_s: u64) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::new();
+    let pid = rt::spawn_capture("sh", as_str(command));
+    if pid < 0 {
+        out.extend_from_slice(b"Error: failed to spawn shell");
+        return out;
+    }
+    let limit = if timeout_s > 0 { timeout_s } else { cfg.timeout_s };
+    let mut code = rt::wait_timeout(pid, limit * 1000);
+    let mut timed_out = false;
+    if code == -11 {
+        rt::kill(pid, 124);
+        let _ = rt::wait(pid);
+        timed_out = true;
+        code = -1;
+    }
+    let mut captured = alloc::vec::from_elem(0u8, 65536);
+    let n = rt::capture_read(pid, &mut captured);
+    if n > 0 {
+        captured.truncate(n as usize);
+        out = captured;
+    }
+    if timed_out {
+        out.extend_from_slice(b"\nCommand timed out after ");
+        let mut tmp = Buf::new(); tmp.push_u64(limit);
+        out.extend_from_slice(tmp.slice());
+        out.extend_from_slice(b" seconds");
+    } else if code != 0 {
+        if !out.is_empty() && out[out.len() - 1] != b'\n' { out.push(b'\n'); }
+        out.extend_from_slice(b"Command exited with code ");
+        let mut tmp = Buf::new(); tmp.push_i64(code);
+        out.extend_from_slice(tmp.slice());
+    }
+    if out.is_empty() { out.extend_from_slice(b"(no output)"); }
+    out
+}
+
+fn json_num(args: &[u8], key: &str) -> u64 {
+    let mut pat = [0u8; 40];
+    pat[0] = b'"';
+    pat[1..1 + key.len()].copy_from_slice(key.as_bytes());
+    pat[1 + key.len()] = b'"';
+    if let Some(i) = find(args, &pat[..key.len() + 2]) {
+        let mut j = i + key.len() + 2;
+        while j < args.len() && (args[j] == b':' || args[j] == b' ') { j += 1; }
+        return parse_u64(&args[j..]);
+    }
+    0
+}
+
+fn execute_tool(cfg: &Config, name: &[u8], args: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::new();
+    let mut path = [0u8; 256];
+    let path_len = json_field(args, "path", &mut path).unwrap_or(0);
+    let path = &path[..path_len];
+    match name {
+        b"read" => {
+            if path_len == 0 {
+                out.extend_from_slice(b"Error: read requires path");
+            } else if let Some(data) = read_file_vec(path) {
+                let offset = json_num(args, "offset");
+                let limit = json_num(args, "limit");
+                let mut line_no = 1u64;
+                let mut shown = 0u64;
+                let mut start = 0usize;
+                let mut i = 0usize;
+                while i <= data.len() {
+                    if i == data.len() || data[i] == b'\n' {
+                        if line_no >= offset.max(1)
+                            && (limit == 0 || shown < limit)
+                        {
+                            out.extend_from_slice(&data[start..i]);
+                            out.push(b'\n');
+                            shown += 1;
+                        }
+                        line_no += 1;
+                        start = i + 1;
+                    }
+                    i += 1;
+                }
+                if out.is_empty() { out.extend_from_slice(b"(empty file)"); }
+            } else {
+                out.extend_from_slice(b"Error: cannot read ");
+                out.extend_from_slice(path);
+            }
+        }
+        b"write" => {
+            let mut content = [0u8; 8192];
+            let n = json_field(args, "content", &mut content).unwrap_or(0);
+            if path_len == 0 {
+                out.extend_from_slice(b"Error: write requires path");
+            } else if write_file(path, &content[..n]) {
+                out.extend_from_slice(b"Successfully wrote ");
+                let mut tmp = Buf::new(); tmp.push_u64(n as u64);
+                out.extend_from_slice(tmp.slice());
+                out.extend_from_slice(b" bytes to ");
+                out.extend_from_slice(path);
+            } else {
+                out.extend_from_slice(b"Error: cannot write ");
+                out.extend_from_slice(path);
+            }
+        }
+        b"edit" => {
+            let mut old_text = [0u8; 4096];
+            let old_len = json_field(args, "oldText", &mut old_text).unwrap_or(0);
+            let mut new_text = [0u8; 4096];
+            let new_len = json_field(args, "newText", &mut new_text).unwrap_or(0);
+            if path_len == 0 || old_len == 0 {
+                out.extend_from_slice(b"Error: edit requires path and oldText");
+            } else if let Some(data) = read_file_vec(path) {
+                match find(&data, &old_text[..old_len]) {
+                    Some(at) => {
+                        let second = find(&data[at + old_len..], &old_text[..old_len]);
+                        if second.is_some() {
+                            out.extend_from_slice(b"Error: oldText occurs more than once in ");
+                            out.extend_from_slice(path);
+                        } else {
+                            let mut next = alloc::vec::Vec::new();
+                            next.extend_from_slice(&data[..at]);
+                            next.extend_from_slice(&new_text[..new_len]);
+                            next.extend_from_slice(&data[at + old_len..]);
+                            if write_file(path, &next) {
+                                out.extend_from_slice(b"Successfully replaced text in ");
+                                out.extend_from_slice(path);
+                            } else {
+                                out.extend_from_slice(b"Error: cannot write ");
+                                out.extend_from_slice(path);
+                            }
+                        }
+                    }
+                    None => {
+                        out.extend_from_slice(b"Error: oldText not found in ");
+                        out.extend_from_slice(path);
+                    }
+                }
+            } else {
+                out.extend_from_slice(b"Error: cannot read ");
+                out.extend_from_slice(path);
+            }
+        }
+        b"bash" => {
+            let mut cmd = [0u8; 4096];
+            let n = json_field(args, "command", &mut cmd).unwrap_or(0);
+            if n == 0 {
+                out.extend_from_slice(b"Error: bash requires command");
+            } else {
+                out = run_bash(cfg, &cmd[..n], json_num(args, "timeout"));
+            }
+        }
+        b"grep" => {
+            let mut pat = [0u8; 512];
+            let n = json_field(args, "pattern", &mut pat).unwrap_or(0);
+            let mut cmd = alloc::vec::Vec::new();
+            cmd.extend_from_slice(b"grep -rn '");
+            cmd.extend_from_slice(&pat[..n]);
+            cmd.extend_from_slice(b"' ");
+            if path_len > 0 { cmd.extend_from_slice(path); } else { cmd.extend_from_slice(b"."); }
+            out = run_bash(cfg, &cmd, 0);
+        }
+        b"find" => {
+            let mut pat = [0u8; 512];
+            let n = json_field(args, "pattern", &mut pat).unwrap_or(0);
+            let mut cmd = alloc::vec::Vec::new();
+            cmd.extend_from_slice(b"ls -la ");
+            if path_len > 0 { cmd.extend_from_slice(path); } else { cmd.extend_from_slice(b"."); }
+            cmd.extend_from_slice(b" | grep '");
+            cmd.extend_from_slice(&pat[..n]);
+            cmd.push(b'\'');
+            out = run_bash(cfg, &cmd, 0);
+        }
+        b"ls" => {
+            let mut cmd = alloc::vec::Vec::new();
+            cmd.extend_from_slice(b"ls -la ");
+            if path_len > 0 { cmd.extend_from_slice(path); } else { cmd.extend_from_slice(b"."); }
+            out = run_bash(cfg, &cmd, 0);
+        }
+        _ => {
+            out.extend_from_slice(b"Error: unknown tool ");
+            out.extend_from_slice(name);
+        }
+    }
+    truncate_result(&mut out);
+    out
+}
+
+// ---------- mock model (same tool protocol, scripted) ----------
+struct Mock { step: usize }
+impl Mock {
+    fn query(&mut self, reply: &mut ModelReply) {
+        self.step += 1;
+        reply.n_actions = 0;
+        reply.content.clear();
+        let (text, name, args): (&[u8], &[u8], &[u8]) = match self.step {
+            1 => (b"I'll look at the task files first.", b"read",
+                  b"{\"path\":\"calc.txt\"}"),
+            2 => (b"The operator is sub; I'll check the self-check.", b"bash",
+                  b"{\"command\":\"calc\"}"),
+            3 => (b"Fixing the operator with edit.", b"edit",
+                  b"{\"path\":\"calc.txt\",\"oldText\":\"op=sub\",\"newText\":\"op=add\"}"),
+            4 => (b"Verifying.", b"bash",
+                  b"{\"command\":\"cat calc.txt && calc\"}"),
+            _ => (b"Done. calc.txt now uses op=add and the self-check passes (2+3=5).",
+                  b"", b""),
+        };
+        reply.content.set(text);
+        if !name.is_empty() {
+            let mut id = Buf::new();
+            id.push_str("call_"); id.push_u64(self.step as u64);
+            reply.add_action(id.slice(), name, args);
+        }
+    }
+}
+
+fn read_file_bytes(path: &[u8], out: &mut Buf) -> bool {
+    out.clear();
+    if let Some(data) = read_file_vec(path) {
+        out.push(&data);
+        true
+    } else {
+        false
+    }
+}
+
+fn system_prompt(cfg: &Config) -> alloc::vec::Vec<u8> {
+    let mut p = alloc::vec::Vec::new();
+    p.extend_from_slice(b"You are pi, a coding agent running on RattleOS. You help users by reading files, executing commands, editing code, and writing new files.\n\nAvailable tools:\n- read: Read file contents\n- write: Create or overwrite files\n- edit: Make precise edits with exact text replacement\n- bash: Execute bash commands\n- grep: Search file contents for patterns\n- find: Find files by name pattern\n- ls: List directory contents\n\nGuidelines:\n- Use read to examine files before editing.\n- Use edit for precise changes; oldText must match exactly and occur once.\n- Use write only for new files or complete rewrites.\n- Use bash for running checks and exploring.\n- Be concise. Show file paths clearly.\n\nCurrent working directory: /");
+    p.extend_from_slice(&cfg.cwd[..cfg.cwd_len]);
+    p
+}
+
+fn main() {
+    let mut arg = [0u8; 1024];
+    let arg_len = if rt::argc() > 1 { rt::arg_copy(1, &mut arg) } else { 0 };
+    let arg = trim(&arg[..arg_len]);
+    let mut tokens = [[0u8; 256]; 16];
+    let mut token_lens = [0usize; 16];
+    let mut ntokens = 0usize;
+    {
+        let mut i = 0usize;
+        while i < arg.len() && ntokens < 16 {
+            while i < arg.len() && arg[i] == b' ' { i += 1; }
+            if i >= arg.len() { break; }
+            let start = i;
+            while i < arg.len() && arg[i] != b' ' { i += 1; }
+            let take = (i - start).min(256);
+            tokens[ntokens][..take].copy_from_slice(&arg[start..start + take]);
+            token_lens[ntokens] = take;
+            ntokens += 1;
+        }
+    }
+    let mode: &[u8] = if ntokens > 0 { &tokens[0][..token_lens[0]] } else { b"mock" };
+
+    let mut cfg = Config::new();
+    for cfg_path in [b"/etc/pi.cfg".as_slice(), b"pi.cfg".as_slice()] {
+        let mut cfg_text = Buf::new();
+        if read_file_bytes(cfg_path, &mut cfg_text) {
+            let mut start = 0usize;
+            for i in 0..=cfg_text.len {
+                if i == cfg_text.len || cfg_text.data[i] == b'\n' {
+                    let mut line = [0u8; 256];
+                    let take = (i - start).min(256);
+                    line[..take].copy_from_slice(&cfg_text.data[start..start + take]);
+                    cfg.apply_line(&line[..take]);
+                    start = i + 1;
+                }
+            }
+        }
+    }
+    // key=value tokens configure; the rest is the task prompt
+    let mut task_arg = alloc::vec::Vec::new();
+    for t in 1..ntokens {
+        let tok = &tokens[t][..token_lens[t]];
+        let key = match tok.iter().position(|&b| b == b'=') {
+            Some(eq) => &tok[..eq],
+            None => tok,
+        };
+        if key == b"api_key" || key == b"DEEPSEEK_API_KEY" {
+            rt::println("pi: api_key must go in /etc/pi.cfg, not argv (it would be logged)");
+            rt::exit(1);
+        }
+        if key == b"model" || key == b"cwd" || key == b"timeout" || key == b"task_file"
+            || key == b"provider" || key == b"base_url" {
+            cfg.apply_line(tok);
+        } else {
+            if !task_arg.is_empty() { task_arg.push(b' '); }
+            task_arg.extend_from_slice(tok);
+        }
+    }
+
+    let mut https = if mode == b"https" || mode.starts_with(b"https:") {
+        match parse_https_arg(mode, &cfg) {
+            Some(h) => Some(h),
+            None => {
+                rt::println("pi: bad https argument / DNS failure");
+                rt::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+    let mut mock = Mock { step: 0 };
+
+    rt::print("pi (RattleOS) pid=");
+    rt::print_i64(rt::getpid());
+    rt::print(if https.is_some() { " mode=https" } else { " mode=mock" });
+    rt::print(" model=");
+    rt::write_bytes(&cfg.model[..cfg.model_len]);
+    rt::print(" cwd=/");
+    rt::write_bytes(&cfg.cwd[..cfg.cwd_len]);
+    rt::print("\n");
+
+    if cfg.cwd_len > 0 && rt::chdir(as_str(&cfg.cwd[..cfg.cwd_len])) != 0 {
+        rt::print("pi: cannot chdir to /");
+        rt::write_bytes(&cfg.cwd[..cfg.cwd_len]);
+        rt::print("\n");
+        rt::exit(1);
+    }
+
+    let mut task = Buf::new();
+    if !task_arg.is_empty() {
+        task.set(&task_arg);
+    } else if !read_file_bytes(&cfg.task_file[..cfg.task_file_len], &mut task)
+        || trim(task.slice()).is_empty()
+    {
+        task.set(b"Fix calc.txt so that the calc self-check passes.");
+    }
+
+    let mut history = History::new();
+    history.push_msg("system", &system_prompt(&cfg));
+    history.push_msg("user", trim(task.slice()));
+
+    let mut n_calls = 0u64;
+    loop {
+        if n_calls >= 50 {
+            rt::println("pi: turn limit reached");
+            rt::exit(1);
+        }
+        n_calls += 1;
+        let mut reply = ModelReply::new();
+        let got = if let Some(h) = &mut https {
+            h.query(&cfg, &history, &mut reply)
+        } else {
+            mock.query(&mut reply);
+            true
+        };
+        if !got {
+            rt::print("pi: model error after ");
+            rt::print_u64(n_calls);
+            rt::print(" calls\n");
+            rt::exit(1);
+        }
+        if !reply.content.slice().is_empty() {
+            rt::write_bytes(reply.content.slice());
+            rt::print("\n");
+        }
+        history.push_assistant(&reply);
+        if reply.n_actions == 0 {
+            // pi: an assistant message without tool calls ends the turn
+            rt::print("pi: done (");
+            rt::print_u64(n_calls);
+            rt::print(" model calls, session pi-session.jsonl)\n");
+            rt::exit(0);
+        }
+        for a in 0..reply.n_actions {
+            rt::print("pi tool ");
+            rt::write_bytes(reply.name(a));
+            rt::print(" ");
+            rt::write_bytes(&reply.args(a)[..reply.args(a).len().min(200)]);
+            rt::print("\n");
+            let result = execute_tool(&cfg, reply.name(a), reply.args(a));
+            rt::write_bytes(&result[..result.len().min(512)]);
+            if result.len() > 512 { rt::print("..."); }
+            rt::print("\n");
+            history.push_tool_msg(reply.id(a), reply.name(a), &result);
+        }
+    }
+}
+struct TcpTransport {
+    id: i64,
+}
+impl tls::Transport for TcpTransport {
+    fn send_all(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut sent = 0usize;
+        while sent < data.len() {
+            let n = rt::tcp_send(self.id, &data[sent..]);
+            if n <= 0 {
+                return Err(str_cat(&["tcp_send failed ", &u64_str(n.unsigned_abs())]));
+            }
+            sent += n as usize;
+        }
+        Ok(())
+    }
+    fn recv_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        let mut got = 0usize;
+        while got < buf.len() {
+            let n = rt::tcp_recv(self.id, &mut buf[got..], 30000);
+            if n == 0 {
+                return Err("connection closed by peer".to_string2());
+            }
+            if n < 0 {
+                return Err(str_cat(&["tcp_recv failed ", &u64_str(n.unsigned_abs())]));
+            }
+            got += n as usize;
+        }
+        Ok(())
+    }
+}
+trait ToString2 {
+    fn to_string2(&self) -> String;
+}
+impl ToString2 for str {
+    fn to_string2(&self) -> String {
+        String::from_utf8_lossy(self.as_bytes())
+    }
+}
+
+fn now_unix() -> i64 {
+    let d = rt::date();
+    let (y, m, day) = (d[0], d[1], d[2]);
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    days * 86400 + d[3] * 3600 + d[4] * 60 + d[5]
+}
+
+fn load_roots() -> x509::CertList {
+    let mut roots = x509::CertList::new();
+    for der in roots::ROOTS_DER {
+        if let Ok(c) = x509::parse_cert(der) {
+            roots.push(c);
+        }
+    }
+    // ca.pem lives at the ramfs root; the pi cwd is work/
+    let mut fd = rt::open("/ca.pem", rt::OPEN_READ);
+    if fd < 0 {
+        fd = rt::open("ca.pem", rt::OPEN_READ);
+    }
+    if fd >= 0 {
+        let mut data = [0u8; 8192];
+        let got = rt::read(fd, &mut data);
+        rt::close(fd);
+        if got > 0 {
+            let text = as_str(&data[..got as usize]);
+            for der in x509::parse_pem_certs(text).as_slice() {
+                if let Ok(c) = x509::parse_cert(&der) {
+                    roots.push(c);
+                }
+            }
+            rt::println("pi https: ca.pem trust anchors added");
+        }
+    }
+    roots
+}
+
+struct Https {
+    host: [u8; 64],
+    host_len: usize,
+    path: [u8; 128],
+    path_len: usize,
+    api_key: [u8; 128],
+    api_key_len: usize,
+    ip: u32,
+    port: u16,
+    requests: u64,
+}
+impl Https {
+    fn host_str(&self) -> &str {
+        as_str(&self.host[..self.host_len])
+    }
+    // One chat-completions round trip; returns HTTP status and body.
+    fn round_trip(&mut self, body: &[u8]) -> Result<(u64, alloc::vec::Vec<u8>, u64), String> {
+        let id = rt::tcp_connect(self.ip, self.port);
+        if id < 0 {
+            return Err(str_cat(&["tcp_connect failed ", &u64_str(id.unsigned_abs())]));
+        }
+        let mut client = tls::TlsClient::new(TcpTransport { id });
+        let mut client_random = [0u8; 32];
+        let mut session_id = [0u8; 32];
+        let mut ephemeral = [0u8; 32];
+        if rt::random_bytes(&mut client_random) != 32
+            || rt::random_bytes(&mut session_id) != 32
+            || rt::random_bytes(&mut ephemeral) != 32
+        {
+            rt::tcp_close(id);
+            return Err("CSPRNG failed".to_string2());
+        }
+        let config = tls::TlsConfig {
+            hostname: self.host_str().to_string2(),
+            roots: load_roots(),
+            now_unix: now_unix(),
+            client_random,
+            session_id,
+            ephemeral_private: ephemeral,
+        };
+        if let Err(e) = client.handshake(&config) {
+            rt::tcp_close(id);
+            return Err(str_cat(&["TLS handshake: ", &e]));
+        }
+        rt::print("pi https: TLS ok alpn=");
+        match &client.alpn {
+            Some(a) => rt::write_bytes(a.as_bytes()),
+            None => rt::print("-"),
+        }
+        rt::print(" chain=");
+        for (i, s) in client.chain_subjects.as_slice().iter().enumerate() {
+            if i > 0 {
+                rt::print(" <- ");
+            }
+            rt::write_bytes(s.as_bytes());
+        }
+        rt::print("\n");
+        // request body supplied by query()
+        let mut req = alloc::vec::Vec::new();
+        req.extend_from_slice(b"POST ");
+        req.extend_from_slice(&self.path[..self.path_len]);
+        req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        req.extend_from_slice(self.host_str().as_bytes());
+        req.extend_from_slice(b"\r\nContent-Type: application/json");
+        if self.api_key_len > 0 {
+            req.extend_from_slice(b"\r\nAuthorization: Bearer ");
+            req.extend_from_slice(&self.api_key[..self.api_key_len]);
+        }
+        req.extend_from_slice(b"\r\nContent-Length: ");
+        req.extend_from_slice(u64_str(body.len() as u64).as_bytes());
+        req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+        req.extend_from_slice(body);
+        if let Err(e) = client.send_app(&req) {
+            rt::tcp_close(id);
+            return Err(e);
+        }
+        let mut resp = alloc::vec::Vec::new();
+        loop {
+            match client.recv_app() {
+                Ok(Some(chunk)) => {
+                    resp.extend_from_slice(&chunk);
+                    if resp.len() > 65536 {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    if resp.is_empty() {
+                        rt::tcp_close(id);
+                        return Err(e);
+                    }
+                    break;
+                }
+            }
+        }
+        let _ = client.close();
+        rt::tcp_close(id);
+        // parse status + Retry-After + body (chunked or plain)
+        let mut status = 0u64;
+        if resp.len() > 12 {
+            for &ch in &resp[9..12] {
+                if ch >= b'0' && ch <= b'9' {
+                    status = status * 10 + (ch - b'0') as u64;
+                }
+            }
+        }
+        let mut retry_after = 0u64;
+        if let Some(i) = find(&resp, b"Retry-After:") {
+            let mut j = i + 12;
+            while j < resp.len() && resp[j] == b' ' {
+                j += 1;
+            }
+            while j < resp.len() && resp[j] >= b'0' && resp[j] <= b'9' {
+                retry_after = retry_after * 10 + (resp[j] - b'0') as u64;
+                j += 1;
+            }
+        }
+        let body_off = match find(&resp, b"\r\n\r\n") {
+            Some(i) => i + 4,
+            None => resp.len(),
+        };
+        let raw = &resp[body_off..];
+        let mut out = alloc::vec::Vec::new();
+        if contains(&resp[..body_off], b"chunked") {
+            let mut off = 0usize;
+            while off < raw.len() {
+                // hex size line
+                let mut size = 0usize;
+                let mut j = off;
+                while j < raw.len() && raw[j] != b'\r' && raw[j] != b'\n' {
+                    let d = match raw[j] {
+                        b'0'..=b'9' => raw[j] - b'0',
+                        b'a'..=b'f' => raw[j] - b'a' + 10,
+                        b'A'..=b'F' => raw[j] - b'A' + 10,
+                        _ => 0,
+                    };
+                    size = size * 16 + d as usize;
+                    j += 1;
+                }
+                while j < raw.len() && (raw[j] == b'\r' || raw[j] == b'\n') {
+                    j += 1;
+                }
+                if size == 0 || j >= raw.len() {
+                    break;
+                }
+                let n = size.min(raw.len() - j);
+                out.extend_from_slice(&raw[j..j + n]);
+                off = j + n;
+                while off < raw.len() && (raw[off] == b'\r' || raw[off] == b'\n') {
+                    off += 1;
+                }
+            }
+        } else {
+            out.extend_from_slice(raw);
+        }
+        Ok((status, out, retry_after))
+    }
+    /// One model query: POST {model, messages, tools:[read,write,edit,bash,grep,find,ls]} and
+    /// parse the assistant tool calls. Rate-limit spacing/retry for
+    /// the anonymous Pollinations endpoint is preserved.
+    fn query(&mut self, cfg: &Config, history: &History, reply: &mut ModelReply) -> bool {
+        let mut body = alloc::vec::Vec::new();
+        body.extend_from_slice(b"{\"model\":\"");
+        json_escape_into_vec(&mut body, &cfg.model[..cfg.model_len]);
+        body.extend_from_slice(b"\",\"messages\":[");
+        body.extend_from_slice(&history.json);
+        body.extend_from_slice(b"],\"tools\":");
+        body.extend_from_slice(TOOLS_JSON.as_bytes());
+        body.extend_from_slice(b"}");
+        let mut attempt = 0u64;
+        loop {
+            attempt += 1;
+            if self.requests > 0 && self.host_str() == "text.pollinations.ai" {
+                rt::println("pi https: spacing 46s (anonymous rate limit)");
+                rt::sleep_ms(46000);
+            }
+            self.requests += 1;
+            match self.round_trip(&body) {
+                Ok((status, resp_body, retry_after)) => {
+                    rt::print("pi https: HTTP ");
+                    rt::print_u64(status);
+                    rt::print(" body=");
+                    rt::print_u64(resp_body.len() as u64);
+                    rt::print("\n");
+                    if status == 402 || status == 429 || status == 503 {
+                        if attempt >= 8 {
+                            rt::println("pi https: rate limited, giving up");
+                            return false;
+                        }
+                        let wait = if retry_after > 0 {
+                            retry_after.min(180)
+                        } else {
+                            46
+                        };
+                        rt::print("pi https: rate limited, waiting ");
+                        rt::print_u64(wait);
+                        rt::print("s\n");
+                        rt::sleep_ms(wait * 1000);
+                        continue;
+                    }
+                    if status != 200 {
+                        rt::print("pi https: error body: ");
+                        rt::write_bytes(&resp_body[..resp_body.len().min(512)]);
+                        rt::print("\n");
+                        return false;
+                    }
+                    parse_reply(&resp_body, reply);
+                    return true;
+                }
+                Err(e) => {
+                    rt::print("pi https: ");
+                    rt::write_bytes(e.as_bytes());
+                    rt::print("\n");
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+fn parse_https_arg(mode: &[u8], cfg: &Config) -> Option<Https> {
+    // mode is "https" (provider from config) or
+    // "https:<ip>:<port>:<host>" (explicit, for local tests)
+    let mut h = Https {
+        host: [0; 64],
+        host_len: 0,
+        path: [0; 128],
+        path_len: 0,
+        api_key: cfg.api_key,
+        api_key_len: cfg.api_key_len,
+        ip: 0,
+        port: 443,
+        requests: 0,
+    };
+    let set_path = |h: &mut Https, path: &[u8]| {
+        let n = path.len().min(128);
+        h.path[..n].copy_from_slice(&path[..n]);
+        h.path_len = n;
+    };
+    if mode == b"https" {
+        let provider = &cfg.provider[..cfg.provider_len];
+        // base_url overrides the provider default endpoint
+        let (host, path): (&[u8], &[u8]) = if cfg.base_url_len > 0 {
+            let url = &cfg.base_url[..cfg.base_url_len];
+            let rest = if url.starts_with(b"https://") {
+                &url[8..]
+            } else if url.starts_with(b"http://") {
+                rt::println("pi https: base_url must be https://");
+                return None;
+            } else {
+                url
+            };
+            match rest.iter().position(|&b| b == b'/') {
+                Some(i) => {
+                    let p = &rest[i..];
+                    if p == b"/" || p.is_empty() {
+                        (&rest[..i], b"/chat/completions".as_slice())
+                    } else if p.ends_with(b"/chat/completions") {
+                        (&rest[..i], p)
+                    } else {
+                        // base path + /chat/completions, assembled below
+                        (&rest[..i], p)
+                    }
+                }
+                None => (rest, b"/chat/completions".as_slice()),
+            }
+        } else if provider == b"deepseek" {
+            (b"api.deepseek.com".as_slice(), b"/chat/completions".as_slice())
+        } else {
+            (b"text.pollinations.ai".as_slice(), b"/openai/chat/completions".as_slice())
+        };
+        if provider == b"deepseek" && cfg.api_key_len == 0 {
+            rt::println("pi: provider=deepseek needs an API key.");
+            rt::println("pi: put it in ramfs /etc/pi.cfg (runtime only, not in the image):");
+            rt::println("pi:   provider=deepseek");
+            rt::println("pi:   api_key=<your DeepSeek API key>");
+            rt::println("pi:   model=deepseek-chat   (or deepseek-reasoner)");
+            return None;
+        }
+        if host.len() > 64 {
+            return None;
+        }
+        h.host[..host.len()].copy_from_slice(host);
+        h.host_len = host.len();
+        if path.ends_with(b"/chat/completions") {
+            set_path(&mut h, path);
+        } else {
+            let mut full = [0u8; 128];
+            let base = if path.ends_with(b"/") { &path[..path.len() - 1] } else { path };
+            full[..base.len()].copy_from_slice(base);
+            full[base.len()..base.len() + 17].copy_from_slice(b"/chat/completions");
+            set_path(&mut h, &full[..base.len() + 17]);
+        }
+        match rt::net_resolve(as_str(host)) {
+            Some(ip) => h.ip = ip,
+            None => {
+                rt::print("pi https: DNS resolve failed for ");
+                rt::write_bytes(host);
+                rt::print("\n");
+                return None;
+            }
+        }
+    } else if mode.starts_with(b"https:") {
+        set_path(&mut h, b"/openai/chat/completions");
+        let rest = &mode[6..];
+        let c1 = rest.iter().position(|&b| b == b':')?;
+        let c2rel = rest[c1 + 1..].iter().position(|&b| b == b':')?;
+        let c2 = c1 + 1 + c2rel;
+        h.ip = rt::parse_ip(&rest[..c1])?;
+        let mut port = 0u64;
+        for &ch in &rest[c1 + 1..c2] {
+            if ch < b'0' || ch > b'9' {
+                return None;
+            }
+            port = port * 10 + (ch - b'0') as u64;
+        }
+        h.port = port as u16;
+        let host = &rest[c2 + 1..];
+        if host.len() > 64 {
+            return None;
+        }
+        h.host[..host.len()].copy_from_slice(host);
+        h.host_len = host.len();
+    } else {
+        return None;
+    }
+    rt::print("pi https: host=");
+    rt::write_bytes(&h.host[..h.host_len]);
+    rt::print(" ip=");
+    rt::print_ip(h.ip);
+    rt::print(" port=");
+    rt::print_u64(h.port as u64);
+    rt::print(" path=");
+    rt::write_bytes(&h.path[..h.path_len]);
+    rt::print("\n");
+    Some(h)
+}
+
+// ---------------- minimal String (alloc has no String; std not used) ----
+// Just enough of the std String API for the TLS modules in this crate.
+#[derive(Clone)]
+pub struct String {
+    bytes: alloc::vec::Vec<u8>,
+}
+impl String {
+    pub const fn new() -> String {
+        String { bytes: alloc::vec::Vec::new() }
+    }
+    pub fn from_utf8_lossy(bytes: &[u8]) -> String {
+        let mut out = alloc::vec::Vec::new();
+        out.extend_from_slice(bytes);
+        String { bytes: out }
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes).unwrap_or("")
+    }
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+    pub fn push(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.push_str(c.encode_utf8(&mut buf));
+    }
+    pub fn push_str(&mut self, s: &str) {
+        self.bytes.extend_from_slice(s.as_bytes());
+    }
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+    }
+    pub fn to_lowercase(&self) -> String {
+        let mut out = self.clone();
+        for b in out.bytes.iter_mut() {
+            *b = b.to_ascii_lowercase();
+        }
+        out
+    }
+}
+impl core::ops::Deref for String {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl PartialEq for String {
+    fn eq(&self, other: &String) -> bool {
+        self.bytes == other.bytes
+    }
+}
+impl PartialEq<&str> for String {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+pub trait ToString {
+    fn to_string(&self) -> String;
+}
+impl ToString for str {
+    fn to_string(&self) -> String {
+        String::from_utf8_lossy(self.as_bytes())
+    }
+}
+impl ToString for String {
+    fn to_string(&self) -> String {
+        self.clone()
+    }
+}
+pub fn str_cat(parts: &[&str]) -> String {
+    let mut out = String::new();
+    for p in parts {
+        out.push_str(p);
+    }
+    out
+}
+pub fn u64_str(mut v: u64) -> String {
+    if v == 0 {
+        return "0".to_string();
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    while v > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    String::from_utf8_lossy(&tmp[i..])
+}
+pub fn hex_str(v: u64, width: usize) -> String {
+    let digits = b"0123456789abcdef";
+    let mut out = String::new();
+    let mut shift = (width - 1) * 4;
+    loop {
+        out.push(digits[((v >> shift) & 0xf) as usize] as char);
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+    }
+    out
+}
+pub trait ToVec {
+    fn to_vec(&self) -> alloc::vec::Vec<u8>;
+}
+impl ToVec for [u8] {
+    fn to_vec(&self) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::new();
+        out.extend_from_slice(self);
+        out
+    }
+}
+impl From<&str> for String {
+    fn from(s: &str) -> String {
+        String::from_utf8_lossy(s.as_bytes())
+    }
+}
+// Fixed-capacity string list: Vec<String> cannot link without std
+// (alloc buffer::resize for Drop types is undeclared), so TLS code
+// uses this instead of Vec<String>/Vec<Cert>/Vec<Vec<u8>>.
+#[derive(Clone)]
+pub struct StrList {
+    pub items: [String; 8],
+    pub len: usize,
+}
+impl StrList {
+    pub const fn new() -> StrList {
+        StrList {
+            items: [
+                String::new(), String::new(), String::new(), String::new(),
+                String::new(), String::new(), String::new(), String::new(),
+            ],
+            len: 0,
+        }
+    }
+    pub fn push(&mut self, s: String) {
+        if self.len < 8 {
+            self.items[self.len] = s;
+            self.len += 1;
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn as_slice(&self) -> &[String] {
+        &self.items[..self.len]
+    }
+}

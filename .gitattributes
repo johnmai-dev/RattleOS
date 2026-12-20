@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.rt text
+*.antt text
+*.S text
+*.ld text
+*.sh text eol=lf
+*.py text eol=lf
+*.md text
+*.png binary
+*.elf binary

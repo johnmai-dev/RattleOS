@@ -1,0 +1,83 @@
+// Graphics driver: Bochs VBE (dispi) framebuffer via port IO and a
+// PCI scan for the linear framebuffer BAR. The cube renderer itself
+// runs in the user shell (user/shell), mapping the framebuffer
+// through SYS_FB_ACQUIRE; the kernel only owns mode setting.
+#![dialect(Rust)]
+
+use crate::prim;
+
+const DISPI_INDEX: u16 = 0x1ce;
+const DISPI_DATA: u16 = 0x1cf;
+
+fn dispi_write(index: u16, value: u16) {
+    prim::outw(DISPI_INDEX, index);
+    prim::outw(DISPI_DATA, value);
+}
+fn dispi_read(index: u16) -> u16 {
+    prim::outw(DISPI_INDEX, index);
+    prim::inw(DISPI_DATA)
+}
+
+fn pci_read32(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
+    let addr = 0x8000_0000u32
+        | ((bus as u32) << 16)
+        | ((slot as u32) << 11)
+        | ((func as u32) << 8)
+        | (offset as u32 & 0xfc);
+    prim::outl(0xcf8, addr);
+    prim::inl(0xcfc)
+}
+
+/// Find the VGA device's framebuffer BAR (class 0x03 display).
+fn find_fb_bar() -> Option<u64> {
+    for slot in 0..32u8 {
+        let id = pci_read32(0, slot, 0, 0);
+        if id == 0xffff_ffff {
+            continue;
+        }
+        let class = pci_read32(0, slot, 0, 8) >> 24;
+        if class == 0x03 {
+            let bar0 = pci_read32(0, slot, 0, 0x10);
+            if bar0 & 1 == 0 && bar0 & 0xffff_fff0 != 0 {
+                return Some((bar0 & 0xffff_fff0) as u64);
+            }
+        }
+    }
+    None
+}
+
+pub struct Framebuffer {
+    pub addr: u64,
+    pub width: usize,
+    pub height: usize,
+    pub pitch: usize, // bytes per row
+}
+
+pub fn vbe_init(width: u16, height: u16) -> Option<Framebuffer> {
+    let id = dispi_read(0);
+    if !(0xb0c0..=0xb0c5).contains(&id) {
+        return None;
+    }
+    let addr = find_fb_bar()?;
+    dispi_write(4, 0); // disable
+    dispi_write(1, width);
+    dispi_write(2, height);
+    dispi_write(3, 32); // bpp
+    dispi_write(4, 0x41); // enable + linear framebuffer
+    dispi_write(5, 0); // bank
+    dispi_write(6, width); // virtual width
+    dispi_write(7, height); // virtual height
+    dispi_write(8, 0); // x offset
+    dispi_write(9, 0); // y offset
+    Some(Framebuffer {
+        addr,
+        width: width as usize,
+        height: height as usize,
+        pitch: width as usize * 4,
+    })
+}
+
+pub fn vbe_disable() {
+    dispi_write(4, 0);
+}
+

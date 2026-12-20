@@ -1,0 +1,1304 @@
+// Network stack, all Rattle: Intel e1000 (82540EM, QEMU -device
+// e1000) polling driver + Ethernet/ARP/IPv4/ICMP/UDP/TCP client,
+// DHCP client and DNS resolver. No interrupts: the driver polls the
+// RX ring inside net syscalls (and at boot for DHCP), with rdtsc
+// deadlines calibrated against the PIT. That keeps the asm machine
+// boundary unchanged (existing prim:: port/MMIO access only) at the
+// cost of busy-waiting for the duration of a net syscall; timer
+// ticks stall while a long net syscall polls, which is documented
+// in DESIGN.md. TLS is not implemented.
+#![dialect(Rust)]
+
+use core::cell::UnsafeCell;
+
+use crate::{console, mem, prim, sched};
+
+const RX_N: usize = 32;
+const TX_N: usize = 32;
+const BUF: usize = 2048;
+const MAX_CONN: usize = 4;
+const CONN_RX: usize = 8192;
+
+#[derive(Clone, Copy)]
+struct Conn {
+    used: bool,
+    state: u8, // 0 closed 1 syn-sent 2 established 3 close-wait
+    owner: i32,
+    local_port: u16,
+    remote_ip: u32,
+    remote_port: u16,
+    snd_una: u32,
+    snd_nxt: u32,
+    rcv_nxt: u32,
+    rx: [u8; CONN_RX],
+    rx_len: usize,
+    fin: bool,
+    rst: bool,
+}
+impl Conn {
+    const fn new() -> Conn {
+        Conn {
+            used: false,
+            state: 0,
+            owner: 0,
+            local_port: 0,
+            remote_ip: 0,
+            remote_port: 0,
+            snd_una: 0,
+            snd_nxt: 0,
+            rcv_nxt: 0,
+            rx: [0; CONN_RX],
+            rx_len: 0,
+            fin: false,
+            rst: false,
+        }
+    }
+}
+
+struct Net {
+    present: bool,
+    mmio: u64,
+    mac: [u8; 6],
+    ip: u32,
+    mask: u32,
+    gw: u32,
+    dns: u32,
+    dhcp: bool,
+    cycles_per_ms: u64,
+    rx_ring: u64,
+    rx_bufs: u64,
+    tx_ring: u64,
+    tx_bufs: u64,
+    rx_tail: usize,
+    tx_tail: usize,
+    arp_ip: [u32; 8],
+    arp_mac: [[u8; 6]; 8],
+    arp_used: [bool; 8],
+    ip_id: u16,
+    ping_seq: u16,
+    ping_reply_seq: i32,
+    udp_wait_port: u16,
+    udp_from_ip: u32,
+    udp_from_port: u16,
+    udp_len: usize,
+    udp_data: [u8; 1024],
+    next_port: u16,
+    conns: [Conn; MAX_CONN],
+}
+struct NetCell(UnsafeCell<Net>);
+unsafe impl Sync for NetCell {}
+static NET: NetCell = NetCell(UnsafeCell::new(Net {
+    present: false,
+    mmio: 0,
+    mac: [0; 6],
+    ip: 0,
+    mask: 0,
+    gw: 0,
+    dns: 0,
+    dhcp: false,
+    cycles_per_ms: 2_000_000,
+    rx_ring: 0,
+    rx_bufs: 0,
+    tx_ring: 0,
+    tx_bufs: 0,
+    rx_tail: 0,
+    tx_tail: 0,
+    arp_ip: [0; 8],
+    arp_mac: [[0; 6]; 8],
+    arp_used: [false; 8],
+    ip_id: 1,
+    ping_seq: 0,
+    ping_reply_seq: -1,
+    udp_wait_port: 0,
+    udp_from_ip: 0,
+    udp_from_port: 0,
+    udp_len: 0,
+    udp_data: [0; 1024],
+    next_port: 40000,
+    conns: [const { Conn::new() }; MAX_CONN],
+}));
+fn net() -> &'static mut Net {
+    unsafe { &mut *NET.0.get() }
+}
+
+// ---------------- byte order / checksum helpers ----------------
+fn be16(b: &[u8], o: usize) -> u16 {
+    ((b[o] as u16) << 8) | b[o + 1] as u16
+}
+fn be32(b: &[u8], o: usize) -> u32 {
+    ((b[o] as u32) << 24)
+        | ((b[o + 1] as u32) << 16)
+        | ((b[o + 2] as u32) << 8)
+        | b[o + 3] as u32
+}
+fn put16(b: &mut [u8], o: usize, v: u16) {
+    b[o] = (v >> 8) as u8;
+    b[o + 1] = v as u8;
+}
+fn put32(b: &mut [u8], o: usize, v: u32) {
+    b[o] = (v >> 24) as u8;
+    b[o + 1] = (v >> 16) as u8;
+    b[o + 2] = (v >> 8) as u8;
+    b[o + 3] = v as u8;
+}
+fn csum(data: &[u8], mut sum: u32) -> u16 {
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += be16(data, i) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+fn pseudo_sum(src: u32, dst: u32, proto: u8, len: usize) -> u32 {
+    let mut s = (src >> 16) + (src & 0xffff) + (dst >> 16) + (dst & 0xffff);
+    s += proto as u32 + len as u32;
+    s
+}
+pub fn ip4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | d as u32
+}
+fn print_ip(ip: u32) {
+    for i in 0..4 {
+        if i > 0 {
+            console::kprint(".");
+        }
+        console::kprint_u64(((ip >> (24 - 8 * i)) & 0xff) as u64);
+    }
+}
+
+// ---------------- time (rdtsc, calibrated) ----------------
+fn deadline(ms: u64) -> u64 {
+    prim::rdtsc() + ms * net().cycles_per_ms
+}
+fn expired(d: u64) -> bool {
+    prim::rdtsc() >= d
+}
+fn elapsed_ms(start: u64) -> u64 {
+    (prim::rdtsc() - start) / net().cycles_per_ms.max(1)
+}
+
+// ---------------- e1000 driver ----------------
+fn reg(r: u64) -> u32 {
+    unsafe { prim::mmio_read32(net().mmio + r) }
+}
+fn regw(r: u64, v: u32) {
+    unsafe { prim::mmio_write32(net().mmio + r, v) }
+}
+fn pci_read32(slot: u8, offset: u8) -> u32 {
+    let addr = 0x8000_0000u32 | ((slot as u32) << 11) | (offset as u32 & 0xfc);
+    prim::outl(0xcf8, addr);
+    prim::inl(0xcfc)
+}
+fn pci_write32(slot: u8, offset: u8, v: u32) {
+    let addr = 0x8000_0000u32 | ((slot as u32) << 11) | (offset as u32 & 0xfc);
+    prim::outl(0xcf8, addr);
+    prim::outl(0xcfc, v);
+}
+
+fn find_e1000() -> Option<(u8, u64)> {
+    for slot in 0..32u8 {
+        let id = pci_read32(slot, 0);
+        if id == 0xffff_ffff {
+            continue;
+        }
+        let vendor = id & 0xffff;
+        let device = id >> 16;
+        // 82540EM (QEMU e1000), 82545EM, 82574L (e1000e is a
+        // different register map in places; only claim the first two
+        // plus 100f which shares the legacy layout used here).
+        if vendor == 0x8086 && (device == 0x100e || device == 0x100f) {
+            let bar0 = pci_read32(slot, 0x10);
+            if bar0 & 1 == 0 && bar0 & 0xffff_fff0 != 0 {
+                return Some((slot, (bar0 & 0xffff_fff0) as u64));
+            }
+        }
+    }
+    None
+}
+
+fn tx_frame(frame: &[u8]) -> bool {
+    let n = net();
+    if !n.present || frame.len() > BUF {
+        return false;
+    }
+    let i = n.tx_tail;
+    let buf = n.tx_bufs + (i * BUF) as u64;
+    for (j, b) in frame.iter().enumerate() {
+        unsafe { prim::mmio_write8(buf + j as u64, *b) };
+    }
+    let desc = n.tx_ring + (i * 16) as u64;
+    unsafe {
+        prim::mmio_write64(desc, buf);
+        prim::mmio_write16(desc + 8, frame.len() as u16);
+        prim::mmio_write8(desc + 10, 0); // cso
+        prim::mmio_write8(desc + 11, 0x0b); // EOP | IFCS | RS
+        prim::mmio_write8(desc + 12, 0); // status
+        prim::mmio_write8(desc + 13, 0); // css
+        prim::mmio_write16(desc + 14, 0);
+    }
+    n.tx_tail = (i + 1) % TX_N;
+    regw(0x3818, n.tx_tail as u32); // TDT
+    let d = deadline(200);
+    loop {
+        let st = unsafe { prim::mmio_read8(desc + 12) };
+        if st & 1 != 0 {
+            return true;
+        }
+        if expired(d) {
+            return false;
+        }
+        prim::pause();
+    }
+}
+
+/// Drain the RX ring once, dispatching frames. Called from every
+/// wait loop; handlers may transmit (ARP/ICMP replies, TCP ACKs).
+fn poll() {
+    loop {
+        let n = net();
+        if !n.present {
+            return;
+        }
+        let i = n.rx_tail;
+        let desc = n.rx_ring + (i * 16) as u64;
+        let st = unsafe { prim::mmio_read8(desc + 12) };
+        if st & 1 == 0 {
+            return;
+        }
+        let len = unsafe {
+            let lo = prim::mmio_read8(desc + 8) as usize;
+            let hi = prim::mmio_read8(desc + 9) as usize;
+            lo | (hi << 8)
+        }
+        .min(BUF);
+        let buf = n.rx_bufs + (i * BUF) as u64;
+        let mut frame = [0u8; BUF];
+        for j in 0..len {
+            frame[j] = unsafe { prim::mmio_read8(buf + j as u64) };
+        }
+        unsafe { prim::mmio_write8(desc + 12, 0) };
+        n.rx_tail = (i + 1) % RX_N;
+        regw(0x2818, i as u32); // RDT: return descriptor i to hardware
+        handle_frame(&frame[..len]);
+    }
+}
+
+fn wait_poll(ms: u64) {
+    let d = deadline(ms);
+    while !expired(d) {
+        poll();
+        prim::pause();
+    }
+}
+
+// ---------------- Ethernet / ARP ----------------
+fn send_eth(dst_mac: [u8; 6], ethertype: u16, payload: &[u8]) -> bool {
+    let mut frame = [0u8; BUF];
+    if 14 + payload.len() > BUF {
+        return false;
+    }
+    frame[0..6].copy_from_slice(&dst_mac);
+    frame[6..12].copy_from_slice(&net().mac);
+    put16(&mut frame, 12, ethertype);
+    frame[14..14 + payload.len()].copy_from_slice(payload);
+    // Pad to minimum Ethernet frame (without FCS).
+    let len = (14 + payload.len()).max(60);
+    tx_frame(&frame[..len])
+}
+
+fn arp_cache(ip: u32, mac: [u8; 6]) {
+    let n = net();
+    for i in 0..8 {
+        if n.arp_used[i] && n.arp_ip[i] == ip {
+            n.arp_mac[i] = mac;
+            return;
+        }
+    }
+    for i in 0..8 {
+        if !n.arp_used[i] {
+            n.arp_used[i] = true;
+            n.arp_ip[i] = ip;
+            n.arp_mac[i] = mac;
+            return;
+        }
+    }
+    n.arp_ip[0] = ip;
+    n.arp_mac[0] = mac;
+}
+fn arp_lookup(ip: u32) -> Option<[u8; 6]> {
+    let n = net();
+    for i in 0..8 {
+        if n.arp_used[i] && n.arp_ip[i] == ip {
+            return Some(n.arp_mac[i]);
+        }
+    }
+    None
+}
+fn arp_resolve(ip: u32) -> Option<[u8; 6]> {
+    if let Some(m) = arp_lookup(ip) {
+        return Some(m);
+    }
+    for _ in 0..3 {
+        let mut p = [0u8; 28];
+        put16(&mut p, 0, 1);
+        put16(&mut p, 2, 0x0800);
+        p[4] = 6;
+        p[5] = 4;
+        put16(&mut p, 6, 1);
+        p[8..14].copy_from_slice(&net().mac);
+        put32(&mut p, 14, net().ip);
+        put32(&mut p, 24, ip);
+        send_eth([0xff; 6], 0x0806, &p);
+        let d = deadline(400);
+        while !expired(d) {
+            poll();
+            if let Some(m) = arp_lookup(ip) {
+                return Some(m);
+            }
+            prim::pause();
+        }
+    }
+    None
+}
+
+fn handle_arp(p: &[u8]) {
+    if p.len() < 28 || be16(p, 0) != 1 || be16(p, 2) != 0x0800 {
+        return;
+    }
+    let op = be16(p, 6);
+    let mut sender_mac = [0u8; 6];
+    sender_mac.copy_from_slice(&p[8..14]);
+    let sender_ip = be32(p, 14);
+    let target_ip = be32(p, 24);
+    if sender_ip != 0 {
+        arp_cache(sender_ip, sender_mac);
+    }
+    if op == 1 && target_ip == net().ip && net().ip != 0 {
+        let mut r = [0u8; 28];
+        put16(&mut r, 0, 1);
+        put16(&mut r, 2, 0x0800);
+        r[4] = 6;
+        r[5] = 4;
+        put16(&mut r, 6, 2);
+        r[8..14].copy_from_slice(&net().mac);
+        put32(&mut r, 14, net().ip);
+        r[18..24].copy_from_slice(&sender_mac);
+        put32(&mut r, 24, sender_ip);
+        send_eth(sender_mac, 0x0806, &r);
+    }
+}
+
+// ---------------- IPv4 ----------------
+fn send_ipv4(dst: u32, proto: u8, payload: &[u8]) -> bool {
+    let n = net();
+    let dst_mac = if dst == 0xffff_ffff {
+        [0xff; 6]
+    } else {
+        let next = if n.ip == 0 || (dst & n.mask) == (n.ip & n.mask) {
+            dst
+        } else {
+            n.gw
+        };
+        match arp_resolve(next) {
+            Some(m) => m,
+            None => return false,
+        }
+    };
+    let mut pkt = [0u8; BUF - 14];
+    let total = 20 + payload.len();
+    if total > pkt.len() {
+        return false;
+    }
+    pkt[0] = 0x45;
+    put16(&mut pkt, 2, total as u16);
+    let id = net().ip_id;
+    net().ip_id = id.wrapping_add(1);
+    put16(&mut pkt, 4, id);
+    put16(&mut pkt, 6, 0x4000); // DF
+    pkt[8] = 64;
+    pkt[9] = proto;
+    put32(&mut pkt, 12, net().ip);
+    put32(&mut pkt, 16, dst);
+    let c = csum(&pkt[..20], 0);
+    put16(&mut pkt, 10, c);
+    pkt[20..20 + payload.len()].copy_from_slice(payload);
+    send_eth(dst_mac, 0x0800, &pkt[..total])
+}
+
+// ---------------- ICMP ----------------
+fn handle_icmp(src: u32, p: &[u8]) {
+    if p.len() < 8 {
+        return;
+    }
+    match p[0] {
+        8 => {
+            // Echo request -> reply with same id/seq/data.
+            let mut r = [0u8; 512];
+            let len = p.len().min(r.len());
+            r[..len].copy_from_slice(&p[..len]);
+            r[0] = 0;
+            r[2] = 0;
+            r[3] = 0;
+            let c = csum(&r[..len], 0);
+            put16(&mut r, 2, c);
+            send_ipv4(src, 1, &r[..len]);
+        }
+        0 => {
+            net().ping_reply_seq = be16(p, 6) as i32;
+        }
+        _ => {}
+    }
+}
+
+pub fn ping(dst: u32, timeout_ms: u64) -> i64 {
+    if !net().present {
+        return -1;
+    }
+    net().ping_seq = net().ping_seq.wrapping_add(1);
+    let seq = net().ping_seq;
+    net().ping_reply_seq = -1;
+    let mut p = [0u8; 40];
+    p[0] = 8;
+    put16(&mut p, 4, 0x5241);
+    put16(&mut p, 6, seq);
+    for i in 0..32 {
+        p[8 + i] = i as u8;
+    }
+    let c = csum(&p, 0);
+    put16(&mut p, 2, c);
+    let start = prim::rdtsc();
+    if !send_ipv4(dst, 1, &p) {
+        return -1;
+    }
+    let d = deadline(timeout_ms.max(1));
+    while !expired(d) {
+        poll();
+        if net().ping_reply_seq == seq as i32 {
+            return elapsed_ms(start) as i64;
+        }
+        prim::pause();
+    }
+    -1
+}
+
+// ---------------- UDP ----------------
+fn udp_send(src_port: u16, dst: u32, dst_port: u16, payload: &[u8]) -> bool {
+    let mut p = [0u8; BUF - 14 - 20];
+    let len = 8 + payload.len();
+    if len > p.len() {
+        return false;
+    }
+    put16(&mut p, 0, src_port);
+    put16(&mut p, 2, dst_port);
+    put16(&mut p, 4, len as u16);
+    p[8..8 + payload.len()].copy_from_slice(payload);
+    let c = csum(
+        &p[..len],
+        pseudo_sum(net().ip, dst, 17, len),
+    );
+    put16(&mut p, 6, if c == 0 { 0xffff } else { c });
+    send_ipv4(dst, 17, &p[..len])
+}
+
+fn handle_udp(src: u32, p: &[u8]) {
+    if p.len() < 8 {
+        return;
+    }
+    let dst_port = be16(p, 2);
+    let n = net();
+    if n.udp_wait_port != 0 && dst_port == n.udp_wait_port {
+        let len = (p.len() - 8).min(n.udp_data.len());
+        n.udp_data[..len].copy_from_slice(&p[8..8 + len]);
+        n.udp_len = len;
+        n.udp_from_ip = src;
+        n.udp_from_port = be16(p, 0);
+    }
+}
+
+/// Send one UDP datagram and wait for one reply on src_port.
+/// Returns reply length or -1. Caller retries if needed.
+fn udp_exchange(
+    src_port: u16,
+    dst: u32,
+    dst_port: u16,
+    payload: &[u8],
+    out: &mut [u8],
+    timeout_ms: u64,
+) -> i64 {
+    net().udp_wait_port = src_port;
+    net().udp_len = 0;
+    if !udp_send(src_port, dst, dst_port, payload) {
+        net().udp_wait_port = 0;
+        return -1;
+    }
+    let d = deadline(timeout_ms);
+    let mut result = -1i64;
+    while !expired(d) {
+        poll();
+        if net().udp_len > 0 {
+            let len = net().udp_len.min(out.len());
+            out[..len].copy_from_slice(&net().udp_data[..len]);
+            result = len as i64;
+            break;
+        }
+        prim::pause();
+    }
+    net().udp_wait_port = 0;
+    result
+}
+
+// ---------------- DHCP ----------------
+fn dhcp_packet(msg_type: u8, xid: u32, req_ip: u32, server: u32) -> ([u8; 300], usize) {
+    let mut p = [0u8; 300];
+    p[0] = 1;
+    p[1] = 1;
+    p[2] = 6;
+    put32(&mut p, 4, xid);
+    put16(&mut p, 10, 0x8000); // broadcast flag
+    p[28..34].copy_from_slice(&net().mac);
+    put32(&mut p, 236, 0x6382_5363);
+    let mut o = 240;
+    p[o] = 53;
+    p[o + 1] = 1;
+    p[o + 2] = msg_type;
+    o += 3;
+    if req_ip != 0 {
+        p[o] = 50;
+        p[o + 1] = 4;
+        put32(&mut p, o + 2, req_ip);
+        o += 6;
+    }
+    if server != 0 {
+        p[o] = 54;
+        p[o + 1] = 4;
+        put32(&mut p, o + 2, server);
+        o += 6;
+    }
+    p[o] = 55;
+    p[o + 1] = 4;
+    p[o + 2] = 1;
+    p[o + 3] = 3;
+    p[o + 4] = 6;
+    p[o + 5] = 51;
+    o += 6;
+    p[o] = 255;
+    o += 1;
+    (p, o)
+}
+
+fn dhcp_parse(p: &[u8]) -> Option<(u8, u32, u32, u32, u32, u32)> {
+    // (msg_type, yiaddr, mask, gw, dns, server)
+    if p.len() < 240 || p[0] != 2 {
+        return None;
+    }
+    let yiaddr = be32(p, 16);
+    let (mut ty, mut mask, mut gw, mut dns, mut server) = (0u8, 0u32, 0u32, 0u32, 0u32);
+    let mut o = 240;
+    while o + 1 < p.len() {
+        let code = p[o];
+        if code == 255 {
+            break;
+        }
+        if code == 0 {
+            o += 1;
+            continue;
+        }
+        let len = p[o + 1] as usize;
+        if o + 2 + len > p.len() {
+            break;
+        }
+        let v = &p[o + 2..o + 2 + len];
+        match code {
+            53 if len >= 1 => ty = v[0],
+            1 if len >= 4 => mask = be32(v, 0),
+            3 if len >= 4 => gw = be32(v, 0),
+            6 if len >= 4 => dns = be32(v, 0),
+            54 if len >= 4 => server = be32(v, 0),
+            _ => {}
+        }
+        o += 2 + len;
+    }
+    Some((ty, yiaddr, mask, gw, dns, server))
+}
+
+pub fn dhcp() -> bool {
+    if !net().present {
+        return false;
+    }
+    let xid = (prim::rdtsc() as u32) | 1;
+    for _ in 0..3 {
+        let (pkt, len) = dhcp_packet(1, xid, 0, 0);
+        let mut reply = [0u8; 1024];
+        let n = udp_exchange(68, 0xffff_ffff, 67, &pkt[..len], &mut reply, 1500);
+        if n < 0 {
+            continue;
+        }
+        let offer = match dhcp_parse(&reply[..n as usize]) {
+            Some(o) if o.0 == 2 => o,
+            _ => continue,
+        };
+        let (pkt, len) = dhcp_packet(3, xid, offer.1, offer.5);
+        let n = udp_exchange(68, 0xffff_ffff, 67, &pkt[..len], &mut reply, 1500);
+        if n < 0 {
+            continue;
+        }
+        if let Some(ack) = dhcp_parse(&reply[..n as usize]) {
+            if ack.0 == 5 && ack.1 != 0 {
+                let net = net();
+                net.ip = ack.1;
+                net.mask = if ack.2 != 0 { ack.2 } else { ip4(255, 255, 255, 0) };
+                net.gw = ack.3;
+                net.dns = ack.4;
+                net.dhcp = true;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// ---------------- DNS ----------------
+pub fn resolve(name: &[u8]) -> i64 {
+    resolve_at(name, net().dns)
+}
+
+pub fn resolve_at(name: &[u8], server: u32) -> i64 {
+    resolve_at_port(name, server, 53)
+}
+
+pub fn resolve_at_port(name: &[u8], server: u32, port: u16) -> i64 {
+    if !net().present || server == 0 || name.is_empty() || name.len() > 200 {
+        return -1;
+    }
+    // Dotted quad literal?
+    let mut parts = [0u32; 4];
+    let mut pi = 0usize;
+    let mut cur: i64 = -1;
+    let mut literal = true;
+    for &ch in name {
+        if ch == b'.' {
+            if cur < 0 || pi >= 3 {
+                literal = false;
+                break;
+            }
+            parts[pi] = cur as u32;
+            pi += 1;
+            cur = -1;
+        } else if ch.is_ascii_digit() {
+            cur = if cur < 0 { (ch - b'0') as i64 } else { cur * 10 + (ch - b'0') as i64 };
+            if cur > 255 {
+                literal = false;
+                break;
+            }
+        } else {
+            literal = false;
+            break;
+        }
+    }
+    if literal && pi == 3 && cur >= 0 {
+        parts[3] = cur as u32;
+        return ip4(parts[0] as u8, parts[1] as u8, parts[2] as u8, parts[3] as u8) as i64;
+    }
+
+    let id = (prim::rdtsc() & 0xffff) as u16;
+    let mut q = [0u8; 300];
+    put16(&mut q, 0, id);
+    put16(&mut q, 2, 0x0100); // RD
+    put16(&mut q, 4, 1);
+    let mut o = 12;
+    let mut start = 0;
+    for i in 0..=name.len() {
+        if i == name.len() || name[i] == b'.' {
+            let label = &name[start..i];
+            if label.is_empty() || label.len() > 63 || o + 1 + label.len() + 5 > q.len() {
+                return -1;
+            }
+            q[o] = label.len() as u8;
+            q[o + 1..o + 1 + label.len()].copy_from_slice(label);
+            o += 1 + label.len();
+            start = i + 1;
+        }
+    }
+    q[o] = 0;
+    put16(&mut q, o + 1, 1); // A
+    put16(&mut q, o + 3, 1); // IN
+    let qlen = o + 5;
+
+    for _ in 0..2 {
+        let mut reply = [0u8; 1024];
+        let n = udp_exchange(53000, server, port, &q[..qlen], &mut reply, 2000);
+        if n < 12 {
+            continue;
+        }
+        if let Some(ip) = parse_dns_response(&reply[..n as usize], id) {
+            return ip as i64;
+        }
+    }
+    -1
+}
+
+
+/// Parse a DNS response, return first A record.
+fn parse_dns_response(r: &[u8], id: u16) -> Option<u32> {
+    if r.len() < 12 || be16(r, 0) != id || be16(r, 2) & 0x8000 == 0 {
+        return None;
+    }
+    let qd = be16(r, 4) as usize;
+    let an = be16(r, 6) as usize;
+    let skip_name = |r: &[u8], mut o: usize| -> Option<usize> {
+        loop {
+            if o >= r.len() {
+                return None;
+            }
+            let l = r[o] as usize;
+            if l == 0 {
+                return Some(o + 1);
+            }
+            if l & 0xc0 == 0xc0 {
+                return Some(o + 2);
+            }
+            o += 1 + l;
+        }
+    };
+    let mut o = 12;
+    for _ in 0..qd {
+        o = skip_name(r, o)? + 4;
+    }
+    for _ in 0..an {
+        o = skip_name(r, o)?;
+        if o + 10 > r.len() {
+            return None;
+        }
+        let ty = be16(r, o);
+        let rdlen = be16(r, o + 8) as usize;
+        if ty == 1 && rdlen == 4 && o + 14 <= r.len() {
+            return Some(be32(r, o + 10));
+        }
+        o += 10 + rdlen;
+    }
+    None
+}
+
+/// Boot self-test: canned response for example.com with a
+/// compression pointer; verifies the parser where the sandbox
+/// cannot forward real DNS (slirp resolver unreachable).
+fn dns_parser_selftest() -> bool {
+    let mut r = [0u8; 64];
+    put16(&mut r, 0, 0x1234);
+    put16(&mut r, 2, 0x8180);
+    put16(&mut r, 4, 1);
+    put16(&mut r, 6, 1);
+    let q: &[u8] = b"\x07example\x03com\x00";
+    r[12..12 + q.len()].copy_from_slice(q);
+    let mut o = 12 + q.len();
+    put16(&mut r, o, 1);
+    put16(&mut r, o + 2, 1);
+    o += 4;
+    r[o] = 0xc0;
+    r[o + 1] = 0x0c;
+    put16(&mut r, o + 2, 1);
+    put16(&mut r, o + 4, 1);
+    put32(&mut r, o + 6, 60);
+    put16(&mut r, o + 10, 4);
+    put32(&mut r, o + 12, ip4(93, 184, 215, 14));
+    parse_dns_response(&r[..o + 16], 0x1234) == Some(ip4(93, 184, 215, 14))
+}
+
+// ---------------- TCP client ----------------
+fn tcp_send_segment(c: &Conn, flags: u8, seq: u32, payload: &[u8]) -> bool {
+    let mut p = [0u8; BUF - 14 - 20];
+    let hlen = if flags & 0x02 != 0 { 24 } else { 20 };
+    let len = hlen + payload.len();
+    if len > p.len() {
+        return false;
+    }
+    put16(&mut p, 0, c.local_port);
+    put16(&mut p, 2, c.remote_port);
+    put32(&mut p, 4, seq);
+    put32(&mut p, 8, c.rcv_nxt);
+    p[12] = ((hlen / 4) as u8) << 4;
+    p[13] = flags;
+    put16(&mut p, 14, (CONN_RX - c.rx_len.min(CONN_RX)) as u16);
+    if flags & 0x02 != 0 {
+        p[20] = 2; // MSS option
+        p[21] = 4;
+        put16(&mut p, 22, 1200);
+    }
+    p[hlen..hlen + payload.len()].copy_from_slice(payload);
+    let sum = csum(&p[..len], pseudo_sum(net().ip, c.remote_ip, 6, len));
+    put16(&mut p, 16, sum);
+    send_ipv4(c.remote_ip, 6, &p[..len])
+}
+
+fn handle_tcp(src: u32, p: &[u8]) {
+    if p.len() < 20 {
+        return;
+    }
+    let src_port = be16(p, 0);
+    let dst_port = be16(p, 2);
+    let seq = be32(p, 4);
+    let ack = be32(p, 8);
+    let hlen = ((p[12] >> 4) as usize) * 4;
+    if hlen < 20 || hlen > p.len() {
+        return;
+    }
+    let flags = p[13];
+    let payload = &p[hlen..];
+    let n = net();
+    let mut idx: Option<usize> = None;
+    for i in 0..MAX_CONN {
+        let c = &n.conns[i];
+        if c.used && c.local_port == dst_port && c.remote_port == src_port
+            && c.remote_ip == src
+        {
+            idx = Some(i);
+            break;
+        }
+    }
+    let i = match idx {
+        Some(i) => i,
+        None => return,
+    };
+    if flags & 0x04 != 0 {
+        n.conns[i].rst = true;
+        return;
+    }
+    if flags & 0x10 != 0 {
+        // ACK: advance snd_una (serial-number safe for our ranges)
+        let una = n.conns[i].snd_una;
+        if (ack.wrapping_sub(una) as i32) > 0
+            && (ack.wrapping_sub(n.conns[i].snd_nxt) as i32) <= 0
+        {
+            n.conns[i].snd_una = ack;
+        }
+    }
+    if n.conns[i].state == 1 && flags & 0x12 == 0x12 {
+        // SYN-ACK
+        n.conns[i].rcv_nxt = seq.wrapping_add(1);
+        n.conns[i].state = 2;
+        let c = n.conns[i];
+        tcp_send_segment(&c, 0x10, c.snd_nxt, &[]);
+        return;
+    }
+    if n.conns[i].state < 2 {
+        return;
+    }
+    let mut need_ack = false;
+    if !payload.is_empty() {
+        let rcv_nxt = n.conns[i].rcv_nxt;
+        let rel = seq.wrapping_sub(rcv_nxt) as i32;
+        if rel <= 0 {
+            let skip = (-rel) as usize;
+            if skip < payload.len() {
+                let data = &payload[skip..];
+                let room = CONN_RX - n.conns[i].rx_len;
+                let take = data.len().min(room);
+                if take > 0 {
+                    let at = n.conns[i].rx_len;
+                    n.conns[i].rx[at..at + take].copy_from_slice(&data[..take]);
+                    n.conns[i].rx_len += take;
+                    n.conns[i].rcv_nxt = rcv_nxt.wrapping_add(take as u32);
+                }
+            }
+        }
+        need_ack = true;
+    }
+    if flags & 0x01 != 0 && !n.conns[i].fin {
+        // FIN only counts in order; an out-of-order FIN (data still
+        // missing) is dropped and the peer retransmits it after the
+        // missing data, driven by our duplicate ACKs.
+        if seq.wrapping_add(payload.len() as u32) == n.conns[i].rcv_nxt {
+            n.conns[i].rcv_nxt = n.conns[i].rcv_nxt.wrapping_add(1);
+            n.conns[i].fin = true;
+            if n.conns[i].state == 2 {
+                n.conns[i].state = 3;
+            }
+        }
+        need_ack = true;
+    }
+    if need_ack {
+        let c = n.conns[i];
+        tcp_send_segment(&c, 0x10, c.snd_nxt, &[]);
+    }
+}
+
+pub fn tcp_connect(dst: u32, port: u16, owner: i32) -> i64 {
+    if !net().present || port == 0 {
+        return -1;
+    }
+    // Resolve next-hop ARP first so SYN retries are not spent on it.
+    let next = if (dst & net().mask) == (net().ip & net().mask) {
+        dst
+    } else {
+        net().gw
+    };
+    if arp_resolve(next).is_none() {
+        return -1;
+    }
+    let n = net();
+    let mut idx: Option<usize> = None;
+    for i in 0..MAX_CONN {
+        if !n.conns[i].used {
+            idx = Some(i);
+            break;
+        }
+    }
+    let i = match idx {
+        Some(i) => i,
+        None => return -11,
+    };
+    let local_port = n.next_port;
+    n.next_port = n.next_port.wrapping_add(1);
+    if n.next_port < 40000 {
+        n.next_port = 40000;
+    }
+    let isn = (prim::rdtsc() as u32) & 0x7fff_ffff;
+    n.conns[i] = Conn::new();
+    n.conns[i].used = true;
+    n.conns[i].state = 1;
+    n.conns[i].owner = owner;
+    n.conns[i].local_port = local_port;
+    n.conns[i].remote_ip = dst;
+    n.conns[i].remote_port = port;
+    n.conns[i].snd_una = isn;
+    n.conns[i].snd_nxt = isn.wrapping_add(1);
+    for _ in 0..4 {
+        let c = net().conns[i];
+        tcp_send_segment(&c, 0x02, isn, &[]);
+        let d = deadline(800);
+        while !expired(d) {
+            poll();
+            if net().conns[i].state == 2 {
+                return i as i64;
+            }
+            if net().conns[i].rst {
+                net().conns[i].used = false;
+                return -1;
+            }
+            prim::pause();
+        }
+    }
+    net().conns[i].used = false;
+    -1
+}
+
+pub fn tcp_send(id: i64, data: &[u8]) -> i64 {
+    if id < 0 || id as usize >= MAX_CONN {
+        return -9;
+    }
+    let i = id as usize;
+    if !net().conns[i].used || net().conns[i].state < 2 {
+        return -9;
+    }
+    let mut sent = 0usize;
+    while sent < data.len() {
+        let chunk = (data.len() - sent).min(1200);
+        let seq = net().conns[i].snd_nxt;
+        net().conns[i].snd_nxt = seq.wrapping_add(chunk as u32);
+        let mut acked = false;
+        for _ in 0..5 {
+            let c = net().conns[i];
+            tcp_send_segment(&c, 0x18, seq, &data[sent..sent + chunk]);
+            let d = deadline(800);
+            while !expired(d) {
+                poll();
+                if net().conns[i].rst {
+                    return -1;
+                }
+                if (net().conns[i].snd_una.wrapping_sub(seq.wrapping_add(chunk as u32))
+                    as i32)
+                    >= 0
+                {
+                    acked = true;
+                    break;
+                }
+                prim::pause();
+            }
+            if acked {
+                break;
+            }
+        }
+        if !acked {
+            return if sent > 0 { sent as i64 } else { -1 };
+        }
+        sent += chunk;
+    }
+    sent as i64
+}
+
+/// Returns bytes copied, 0 on orderly close with no data, -11 on
+/// timeout, -9 bad id, -1 reset.
+pub fn tcp_recv(id: i64, out: &mut [u8], timeout_ms: u64) -> i64 {
+    if id < 0 || id as usize >= MAX_CONN {
+        return -9;
+    }
+    let i = id as usize;
+    if !net().conns[i].used {
+        return -9;
+    }
+    let d = deadline(timeout_ms);
+    loop {
+        poll();
+        let c = &mut net().conns[i];
+        if c.rx_len > 0 {
+            let take = c.rx_len.min(out.len());
+            out[..take].copy_from_slice(&c.rx[..take]);
+            let rest = c.rx_len - take;
+            for j in 0..rest {
+                c.rx[j] = c.rx[take + j];
+            }
+            c.rx_len = rest;
+            return take as i64;
+        }
+        if c.rst {
+            return -1;
+        }
+        if c.fin {
+            return 0;
+        }
+        if expired(d) {
+            return -11;
+        }
+        prim::pause();
+    }
+}
+
+pub fn tcp_close(id: i64) -> i64 {
+    if id < 0 || id as usize >= MAX_CONN {
+        return -9;
+    }
+    let i = id as usize;
+    if !net().conns[i].used {
+        return -9;
+    }
+    if net().conns[i].state >= 2 && !net().conns[i].rst {
+        let seq = net().conns[i].snd_nxt;
+        net().conns[i].snd_nxt = seq.wrapping_add(1);
+        for _ in 0..3 {
+            let c = net().conns[i];
+            tcp_send_segment(&c, 0x11, seq, &[]);
+            let d = deadline(500);
+            let mut done = false;
+            while !expired(d) {
+                poll();
+                let una = net().conns[i].snd_una;
+                if (una.wrapping_sub(seq.wrapping_add(1)) as i32) >= 0 {
+                    done = true;
+                    break;
+                }
+                if net().conns[i].rst {
+                    done = true;
+                    break;
+                }
+                prim::pause();
+            }
+            if done {
+                break;
+            }
+        }
+        // Briefly wait for peer FIN so its final ACK is not a RST
+        // storm; not required for correctness of our side.
+        if !net().conns[i].fin {
+            wait_poll(200);
+        }
+    }
+    net().conns[i].used = false;
+    net().conns[i].state = 0;
+    0
+}
+
+pub fn close_owner(pid: i32) {
+    for i in 0..MAX_CONN {
+        if net().conns[i].used && net().conns[i].owner == pid {
+            tcp_close(i as i64);
+        }
+    }
+}
+
+// ---------------- frame dispatch ----------------
+fn handle_frame(f: &[u8]) {
+    if f.len() < 14 {
+        return;
+    }
+    let ethertype = be16(f, 12);
+    match ethertype {
+        0x0806 => handle_arp(&f[14..]),
+        0x0800 => {
+            let p = &f[14..];
+            if p.len() < 20 || p[0] >> 4 != 4 {
+                return;
+            }
+            let ihl = ((p[0] & 0xf) as usize) * 4;
+            if ihl < 20 || ihl > p.len() {
+                return;
+            }
+            let total = (be16(p, 2) as usize).min(p.len());
+            if total < ihl {
+                return;
+            }
+            let src = be32(p, 12);
+            let dst = be32(p, 16);
+            if dst != net().ip && dst != 0xffff_ffff {
+                return;
+            }
+            let payload = &p[ihl..total];
+            match p[9] {
+                1 => handle_icmp(src, payload),
+                17 => handle_udp(src, payload),
+                6 => handle_tcp(src, payload),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------- init / info ----------------
+pub struct Info {
+    pub present: bool,
+    pub mac: [u8; 6],
+    pub ip: u32,
+    pub mask: u32,
+    pub gw: u32,
+    pub dns: u32,
+    pub dhcp: bool,
+}
+pub fn info() -> Info {
+    let n = net();
+    Info {
+        present: n.present,
+        mac: n.mac,
+        ip: n.ip,
+        mask: n.mask,
+        gw: n.gw,
+        dns: n.dns,
+        dhcp: n.dhcp,
+    }
+}
+
+pub fn init() {
+    // Calibrate rdtsc against the 100 Hz PIT via scheduler sleep.
+    let t0 = prim::rdtsc();
+    sched::sleep_ms(50);
+    let delta = prim::rdtsc() - t0;
+    if delta > 0 {
+        net().cycles_per_ms = delta / 50;
+    }
+
+    let (slot, mmio) = match find_e1000() {
+        Some(v) => v,
+        None => {
+            console::kprint("RattleOS: no e1000 NIC found, network disabled\n");
+            return;
+        }
+    };
+    // Enable memory space + bus mastering.
+    let cmd = pci_read32(slot, 4);
+    pci_write32(slot, 4, cmd | 0x6);
+    net().mmio = mmio;
+
+    // Reset, mask all interrupts (polling driver).
+    regw(0x00, reg(0x00) | 0x0400_0000);
+    wait_poll(10);
+    regw(0xd8, 0xffff_ffff); // IMC
+    let _ = reg(0xc0); // ICR clear
+
+    let ral = reg(0x5400);
+    let rah = reg(0x5404);
+    let n = net();
+    n.mac = [
+        ral as u8,
+        (ral >> 8) as u8,
+        (ral >> 16) as u8,
+        (ral >> 24) as u8,
+        rah as u8,
+        (rah >> 8) as u8,
+    ];
+
+    let rx_ring = match mem::page_alloc(1) {
+        Some(v) => v,
+        None => return,
+    };
+    let rx_bufs = match mem::page_alloc(RX_N * BUF / 4096) {
+        Some(v) => v,
+        None => return,
+    };
+    let tx_ring = match mem::page_alloc(1) {
+        Some(v) => v,
+        None => return,
+    };
+    let tx_bufs = match mem::page_alloc(TX_N * BUF / 4096) {
+        Some(v) => v,
+        None => return,
+    };
+    let n = net();
+    n.rx_ring = rx_ring;
+    n.rx_bufs = rx_bufs;
+    n.tx_ring = tx_ring;
+    n.tx_bufs = tx_bufs;
+    for i in 0..RX_N {
+        let desc = rx_ring + (i * 16) as u64;
+        unsafe {
+            prim::mmio_write64(desc, rx_bufs + (i * BUF) as u64);
+            prim::mmio_write64(desc + 8, 0);
+        }
+    }
+    for i in 0..TX_N {
+        let desc = tx_ring + (i * 16) as u64;
+        unsafe {
+            prim::mmio_write64(desc, tx_bufs + (i * BUF) as u64);
+            prim::mmio_write64(desc + 8, 0);
+        }
+    }
+    regw(0x2800, rx_ring as u32); // RDBAL
+    regw(0x2804, (rx_ring >> 32) as u32);
+    regw(0x2808, (RX_N * 16) as u32); // RDLEN
+    regw(0x2810, 0); // RDH
+    regw(0x2818, (RX_N - 1) as u32); // RDT
+    regw(0x3800, tx_ring as u32); // TDBAL
+    regw(0x3804, (tx_ring >> 32) as u32);
+    regw(0x3808, (TX_N * 16) as u32); // TDLEN
+    regw(0x3810, 0); // TDH
+    regw(0x3818, 0); // TDT
+    regw(0x0410, 0x0060_200a); // TIPG
+    regw(0x0100, 0x0400_8002); // RCTL: EN | BAM | SECRC, 2048B buffers
+    regw(0x0400, 0x0004_010a); // TCTL: EN | PSP | CT=0x10 | COLD=0x40
+    net().present = true;
+
+    console::kprint("RattleOS: e1000 mac=");
+    for i in 0..6 {
+        if i > 0 {
+            console::kprint(":");
+        }
+        console::kprint_hex(net().mac[i] as u64);
+    }
+    console::kprint("\n");
+
+    if dns_parser_selftest() {
+        console::kprint("RattleOS: dns parser selftest ok\n");
+    }
+    if dhcp() {
+        console::kprint("RattleOS: dhcp ip=");
+        print_ip(net().ip);
+        console::kprint(" gw=");
+        print_ip(net().gw);
+        console::kprint(" dns=");
+        print_ip(net().dns);
+        console::kprint("\n");
+    } else {
+        // QEMU user-net static fallback.
+        let n = net();
+        n.ip = ip4(10, 0, 2, 15);
+        n.mask = ip4(255, 255, 255, 0);
+        n.gw = ip4(10, 0, 2, 2);
+        n.dns = ip4(10, 0, 2, 3);
+        n.dhcp = false;
+        console::kprint("RattleOS: dhcp failed, static ip=10.0.2.15 gw=10.0.2.2 dns=10.0.2.3\n");
+    }
+}

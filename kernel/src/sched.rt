@@ -1,0 +1,1000 @@
+// Scheduler, trap dispatch, and the pthread implementation the Rattle
+// runtime imports in the kernel. Single CPU. Kernel tasks run ring 0
+// in the boot address space; user tasks run ring 3 in a per-process
+// address space (proc.rt) on a per-task kernel stack. Context =
+// trap Frame + XSAVE buffer + FS base + CR3 + kernel stack (TSS rsp0
+// and the syscall-entry stack). The asm stub XSAVEs the interrupted
+// SIMD state into a stack area; schedule() copies it into the
+// outgoing task and the incoming task's state back out.
+#![dialect(Rust)]
+
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use crate::{console, irq, mem, prim, proc, syscall};
+
+pub const MAX_TASKS: usize = 64;
+pub const VECTOR_SYSCALL: u64 = 256;
+pub const VECTOR_TASK_START: u64 = 257; // fabricated ring0 start (jmp)
+pub const VECTOR_USER_START: u64 = 258; // fabricated ring3 start (iretq)
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rax: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub vector: u64,
+    pub error: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+impl Frame {
+    pub const fn zero() -> Frame {
+        Frame {
+            r15: 0, r14: 0, r13: 0, r12: 0, rbp: 0, rbx: 0, r11: 0, r10: 0,
+            r9: 0, r8: 0, rax: 0, rcx: 0, rdx: 0, rsi: 0, rdi: 0,
+            vector: 0, error: 0, rip: 0, cs: 0, rflags: 0, rsp: 0, ss: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct TrapResult {
+    pub frame: *mut Frame,
+    pub xsave: *mut u8,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum TaskState {
+    Free,
+    Running,
+    Ready,
+    Waiting,
+    Sleeping,
+    Zombie,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum WaitKind {
+    None,
+    Input,
+    Futex,
+    Child,
+    Join,
+}
+
+#[derive(Clone, Copy)]
+struct Task {
+    frame: Frame,
+    state: TaskState,
+    wait: WaitKind,
+    wake_tick: u64,
+    futex_addr: u64,
+    futex_timed_out: bool,
+    tid: i32,
+    pid: i32,       // 0 = kernel task
+    proc_idx: i32,  // -1 = kernel task
+    cr3: u64,
+    name: [u8; 24],
+    cpu_ticks: u64,
+    stack_base: u64, // ring0 task stack (kernel tasks) 
+    stack_pages: usize,
+    kernel_stack_base: u64, // trap stack for user tasks
+    kernel_stack_pages: usize,
+    kernel_stack_top: u64,
+    user_stack_va: u64,
+    user_stack_len: u64,
+    wait_pid: i32,
+    join_tid: i32,
+    wait_deadline: u64,
+    xsave: [u8; 1024],
+    fs_base: u64,
+    clear_tid_addr: u64,
+    pthread_keys: [usize; 32],
+    trap_depth: u64,
+    detached: bool,
+    exit_code: i32,
+    quantum: i32,
+}
+
+impl Task {
+    const fn new() -> Task {
+        Task {
+            frame: Frame::zero(),
+            state: TaskState::Free,
+            wait: WaitKind::None,
+            wake_tick: 0,
+            futex_addr: 0,
+            futex_timed_out: false,
+            tid: 0,
+            pid: 0,
+            proc_idx: -1,
+            cr3: 0,
+            name: [0; 24],
+            cpu_ticks: 0,
+            stack_base: 0,
+            stack_pages: 0,
+            kernel_stack_base: 0,
+            kernel_stack_pages: 0,
+            kernel_stack_top: 0,
+            user_stack_va: 0,
+            user_stack_len: 0,
+            wait_pid: 0,
+            join_tid: 0,
+            wait_deadline: 0,
+            xsave: [0; 1024],
+            fs_base: 0,
+            clear_tid_addr: 0,
+            pthread_keys: [0; 32],
+            trap_depth: 0,
+            detached: true,
+            exit_code: 0,
+            quantum: 0,
+        }
+    }
+}
+
+struct TasksCell(UnsafeCell<[Task; MAX_TASKS]>);
+unsafe impl Sync for TasksCell {}
+static TASKS: TasksCell = TasksCell(UnsafeCell::new([Task::new(); MAX_TASKS]));
+
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+// Plain mirror of CURRENT for the asm getspecific/setspecific path:
+// a Rattle AtomicUsize is not necessarily a bare usize in memory.
+struct CurrentCell(UnsafeCell<usize>);
+unsafe impl Sync for CurrentCell {}
+static CURRENT_IDX: CurrentCell = CurrentCell(UnsafeCell::new(0));
+fn set_current(idx: usize) {
+    CURRENT.store(idx, Ordering::SeqCst);
+    unsafe { *CURRENT_IDX.0.get() = idx };
+}
+static IDLE: AtomicUsize = AtomicUsize::new(usize::MAX);
+static NEXT_TID: AtomicUsize = AtomicUsize::new(1);
+static NEXT_KEY: AtomicUsize = AtomicUsize::new(0);
+pub static INITIALIZED: AtomicBool = AtomicBool::new(false);
+pub static TICKS: AtomicU64 = AtomicU64::new(0); // 100 Hz
+static BOOT_CR3: AtomicU64 = AtomicU64::new(0);
+static CURRENT_CR3: AtomicU64 = AtomicU64::new(0);
+
+fn tasks() -> &'static mut [Task; MAX_TASKS] {
+    unsafe { &mut *TASKS.0.get() }
+}
+
+pub fn ticks() -> u64 {
+    TICKS.load(Ordering::SeqCst)
+}
+pub fn uptime_ms() -> u64 {
+    ticks() * 10
+}
+pub fn current_tid() -> i32 {
+    let t = tasks()[CURRENT.load(Ordering::SeqCst)].tid;
+    if t == 0 { 1 } else { t }
+}
+pub fn current_pid() -> i32 {
+    tasks()[CURRENT.load(Ordering::SeqCst)].pid
+}
+pub fn current_proc_idx() -> i32 {
+    tasks()[CURRENT.load(Ordering::SeqCst)].proc_idx
+}
+pub fn boot_cr3() -> u64 {
+    BOOT_CR3.load(Ordering::SeqCst)
+}
+
+fn set_name(task: &mut Task, name: &[u8]) {
+    task.name = [0; 24];
+    for (i, b) in name.iter().take(23).enumerate() {
+        task.name[i] = *b;
+    }
+}
+
+fn copy_xsave(dst: *mut u8, src: *const u8) {
+    for i in 0..1024 {
+        unsafe { *dst.add(i) = *src.add(i) };
+    }
+}
+
+/// Switch from the interrupted task to the next ready one.
+fn schedule(frame: *mut Frame, xsave_area: *mut u8) -> TrapResult {
+    let cur_idx = CURRENT.load(Ordering::SeqCst);
+    let idle_idx = IDLE.load(Ordering::SeqCst);
+    let all = tasks();
+    all[cur_idx].frame = unsafe { *frame };
+    copy_xsave(all[cur_idx].xsave.as_mut_ptr(), xsave_area);
+    all[cur_idx].fs_base = prim::rdmsr(0xc0000100);
+    if all[cur_idx].state == TaskState::Running {
+        all[cur_idx].state = TaskState::Ready;
+    }
+    let mut next = usize::MAX;
+    for i in 1..=MAX_TASKS {
+        let idx = (cur_idx + i) % MAX_TASKS;
+        if idx == idle_idx {
+            continue;
+        }
+        if all[idx].state == TaskState::Ready {
+            next = idx;
+            break;
+        }
+    }
+    if next == usize::MAX {
+        next = idle_idx;
+    }
+    if next == cur_idx || next == usize::MAX {
+        all[cur_idx].state = TaskState::Running;
+        all[cur_idx].quantum = 5;
+        return TrapResult { frame, xsave: xsave_area };
+    }
+    reap_zombies(next);
+    // trap_depth is the depth outside the handler. The stub will
+    // decrement in_trap after trap_dispatch returns, in whichever
+    // task resumes, so set it one above the next task's depth.
+    all[cur_idx].trap_depth = prim::get_in_trap().saturating_sub(1);
+    prim::set_in_trap(all[next].trap_depth + 1);
+    set_current(next);
+    all[next].state = TaskState::Running;
+    all[next].quantum = 5;
+    prim::wrmsr(0xc0000100, all[next].fs_base);
+    // Address space + trap stack for the incoming task. Kernel
+    // identity mappings are present (supervisor) in every process
+    // page table, so the handler keeps working across the switch.
+    let next_cr3 = if all[next].cr3 != 0 { all[next].cr3 } else { boot_cr3() };
+    if CURRENT_CR3.load(Ordering::SeqCst) != next_cr3 {
+        CURRENT_CR3.store(next_cr3, Ordering::SeqCst);
+        prim::write_cr3(next_cr3);
+    }
+    if all[next].kernel_stack_top != 0 {
+        prim::set_tss_rsp0(all[next].kernel_stack_top);
+        prim::set_syscall_stack(all[next].kernel_stack_top);
+    }
+    copy_xsave(xsave_area, all[next].xsave.as_ptr());
+    let next_frame = &mut all[next].frame as *mut Frame;
+    TrapResult { frame: next_frame, xsave: xsave_area }
+}
+
+fn free_task_resources(t: &mut Task) {
+    if t.stack_base != 0 {
+        mem::page_free(t.stack_base, t.stack_pages);
+        t.stack_base = 0;
+    }
+    if t.kernel_stack_base != 0 {
+        mem::page_free(t.kernel_stack_base, t.kernel_stack_pages);
+        t.kernel_stack_base = 0;
+    }
+    if t.proc_idx >= 0 && t.user_stack_va != 0 {
+        proc::free_mapping(t.proc_idx as usize, t.user_stack_va, t.user_stack_len);
+        t.user_stack_va = 0;
+    }
+}
+
+fn reap_zombies(except: usize) {
+    let idle_idx = IDLE.load(Ordering::SeqCst);
+    let all = tasks();
+    for i in 0..MAX_TASKS {
+        if i == except || i == idle_idx {
+            continue;
+        }
+        if all[i].state == TaskState::Zombie && all[i].detached {
+            free_task_resources(&mut all[i]);
+            let keys = all[i].pthread_keys;
+            all[i] = Task::new();
+            all[i].pthread_keys = keys;
+        }
+    }
+}
+
+fn any_ready() -> bool {
+    let idle_idx = IDLE.load(Ordering::SeqCst);
+    tasks()
+        .iter()
+        .enumerate()
+        .any(|(i, t)| i != idle_idx && t.state == TaskState::Ready)
+}
+
+pub fn wake_input() {
+    for t in tasks().iter_mut() {
+        if t.state == TaskState::Waiting && t.wait == WaitKind::Input {
+            t.state = TaskState::Ready;
+            t.wait = WaitKind::None;
+        }
+    }
+}
+
+/// Futex wake, matched within one address space (pid; 0 = kernel).
+pub fn futex_wake(pid: i32, addr: u64, n: i32) -> i32 {
+    let mut woken = 0;
+    for t in tasks().iter_mut() {
+        if woken >= n {
+            break;
+        }
+        if t.state == TaskState::Waiting
+            && t.wait == WaitKind::Futex
+            && t.pid == pid
+            && t.futex_addr == addr
+        {
+            t.state = TaskState::Ready;
+            t.wait = WaitKind::None;
+            t.wake_tick = 0;
+            woken += 1;
+        }
+    }
+    woken
+}
+
+pub fn wake_child_waiters(pid: i32) {
+    for t in tasks().iter_mut() {
+        if t.state == TaskState::Waiting
+            && t.wait == WaitKind::Child
+            && t.wait_pid == pid
+        {
+            t.state = TaskState::Ready;
+            t.wait = WaitKind::None;
+        }
+    }
+}
+
+pub fn wake_joiners(tid: i32) {
+    for t in tasks().iter_mut() {
+        if t.state == TaskState::Waiting
+            && t.wait == WaitKind::Join
+            && t.join_tid == tid
+        {
+            t.state = TaskState::Ready;
+            t.wait = WaitKind::None;
+        }
+    }
+}
+
+/// Block the current task inside a syscall; the syscall instruction
+/// is re-executed when the task is woken (rip rewound by 2).
+pub fn block_syscall(
+    frame: *mut Frame,
+    xsave_area: *mut u8,
+    kind: WaitKind,
+    futex_addr: u64,
+    deadline_tick: u64,
+) -> TrapResult {
+    let cur = CURRENT.load(Ordering::SeqCst);
+    let all = tasks();
+    all[cur].state = TaskState::Waiting;
+    all[cur].wait = kind;
+    all[cur].futex_addr = futex_addr;
+    all[cur].wake_tick = deadline_tick;
+    unsafe {
+        // Keep rax = syscall number: the instruction re-executes
+        // on wake and must dispatch the same call again.
+        (*frame).rip -= 2;
+    }
+    schedule(frame, xsave_area)
+}
+
+pub fn block_child(frame: *mut Frame, xsave_area: *mut u8, pid: i32) -> TrapResult {
+    let cur = CURRENT.load(Ordering::SeqCst);
+    tasks()[cur].wait_pid = pid;
+    block_syscall(frame, xsave_area, WaitKind::Child, 0, 0)
+}
+
+/// Block waiting for a child with a deadline tick (0 = none). The
+/// syscall re-executes on wake; the caller compares ticks() against
+/// wait_deadline() to tell timeout from child exit.
+pub fn block_child_timeout(
+    frame: *mut Frame,
+    xsave_area: *mut u8,
+    pid: i32,
+    deadline_tick: u64,
+) -> TrapResult {
+    let cur = CURRENT.load(Ordering::SeqCst);
+    tasks()[cur].wait_pid = pid;
+    tasks()[cur].wait_deadline = deadline_tick;
+    block_syscall(frame, xsave_area, WaitKind::Child, 0, deadline_tick)
+}
+
+pub fn wait_deadline() -> u64 {
+    tasks()[CURRENT.load(Ordering::SeqCst)].wait_deadline
+}
+
+pub fn clear_wait_deadline() {
+    tasks()[CURRENT.load(Ordering::SeqCst)].wait_deadline = 0;
+}
+
+pub fn block_join(frame: *mut Frame, xsave_area: *mut u8, tid: i32) -> TrapResult {
+    let cur = CURRENT.load(Ordering::SeqCst);
+    tasks()[cur].join_tid = tid;
+    block_syscall(frame, xsave_area, WaitKind::Join, 0, 0)
+}
+
+pub fn yield_syscall(frame: *mut Frame, xsave_area: *mut u8) -> TrapResult {
+    unsafe { (*frame).rax = 0 };
+    schedule(frame, xsave_area)
+}
+
+pub fn schedule_now(frame: *mut Frame, xsave_area: *mut u8) -> TrapResult {
+    schedule(frame, xsave_area)
+}
+
+pub fn take_futex_timed_out() -> bool {
+    let cur = CURRENT.load(Ordering::SeqCst);
+    let v = tasks()[cur].futex_timed_out;
+    tasks()[cur].futex_timed_out = false;
+    v
+}
+
+pub fn set_clear_tid(addr: u64) {
+    let cur = CURRENT.load(Ordering::SeqCst);
+    tasks()[cur].clear_tid_addr = addr;
+}
+
+// ---- cooperative blocking from Rattle kernel code ----
+pub fn task_yield() {
+    prim::int81();
+}
+
+pub fn sleep_ms(ms: u64) {
+    if ms == 0 {
+        task_yield();
+        return;
+    }
+    let cur = CURRENT.load(Ordering::SeqCst);
+    tasks()[cur].state = TaskState::Sleeping;
+    tasks()[cur].wake_tick = ticks() + (ms + 9) / 10;
+    prim::int81();
+}
+
+extern "C" fn idle_loop(_arg: u64) {
+    loop {
+        prim::sti();
+        prim::hlt();
+    }
+}
+
+extern "C" fn thread_exit_trampoline() {
+    task_exit(0);
+}
+
+/// Create a ring0 kernel task running `entry(arg)`. Returns tid.
+pub fn task_create(entry: u64, arg: u64, name: &str, stack_bytes: usize) -> Option<i32> {
+    let flags = prim::irq_save();
+    let all = tasks();
+    let idx = all.iter().position(|t| t.state == TaskState::Free)?;
+    let pages = (stack_bytes / 4096).max(16);
+    let stack_base = mem::page_alloc(pages)?;
+    let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst) as i32;
+    let keys = all[idx].pthread_keys;
+    all[idx] = Task::new();
+    all[idx].pthread_keys = keys;
+    let t = &mut all[idx];
+    t.tid = tid;
+    set_name(t, name.as_bytes());
+    t.stack_base = stack_base;
+    t.stack_pages = pages;
+    t.kernel_stack_top = stack_base + (pages as u64) * 4096;
+    t.cr3 = boot_cr3();
+    prim::xsave(t.xsave.as_mut_ptr());
+    let stack_top = stack_base + (pages as u64) * 4096;
+    let rsp = stack_top - 8;
+    unsafe {
+        prim::mmio_write64(
+            rsp,
+            core::mem::transmute::<extern "C" fn(), u64>(thread_exit_trampoline),
+        )
+    };
+    t.frame.vector = VECTOR_TASK_START;
+    t.frame.rip = entry;
+    t.frame.rdi = arg;
+    t.frame.rsp = rsp;
+    t.frame.rflags = 0x202;
+    t.frame.cs = 0x08;
+    t.frame.ss = 0x10;
+    t.frame.r15 = stack_base + 4096;
+    t.frame.r13 = 0;
+    t.frame.r14 = 0;
+    t.state = TaskState::Ready;
+    t.detached = true;
+    prim::irq_restore(flags);
+    Some(tid)
+}
+
+/// Create a ring3 task in process `proc_idx`. `rsp` is the initial
+/// user stack pointer (argv layout already built by the loader for
+/// the main thread; thread stacks get a return address written by
+/// the caller through the mapping). Returns tid.
+pub fn task_create_user(
+    entry: u64,
+    rsp: u64,
+    arg: u64,
+    proc_idx: usize,
+    pid: i32,
+    cr3: u64,
+    name: &[u8],
+    user_stack_va: u64,
+    user_stack_len: u64,
+    detached: bool,
+) -> Option<i32> {
+    let flags = prim::irq_save();
+    let all = tasks();
+    let idx = all.iter().position(|t| t.state == TaskState::Free)?;
+    let kpages = 64usize; // 256 KiB trap stack: fs/capture handlers use large locals
+    let kstack = match mem::page_alloc(kpages) {
+        Some(a) => a,
+        None => {
+            prim::irq_restore(flags);
+            return None;
+        }
+    };
+    let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst) as i32;
+    all[idx] = Task::new(); // user threads start with zeroed keys
+    let t = &mut all[idx];
+    t.tid = tid;
+    t.pid = pid;
+    t.proc_idx = proc_idx as i32;
+    t.cr3 = cr3;
+    set_name(t, name);
+    t.kernel_stack_base = kstack;
+    t.kernel_stack_pages = kpages;
+    t.kernel_stack_top = kstack + (kpages as u64) * 4096;
+    t.user_stack_va = user_stack_va;
+    t.user_stack_len = user_stack_len;
+    prim::xsave(t.xsave.as_mut_ptr());
+    t.frame.vector = VECTOR_USER_START;
+    t.frame.rip = entry;
+    t.frame.rdi = arg;
+    t.frame.rsp = rsp;
+    t.frame.rflags = 0x202;
+    t.frame.cs = 0x1b; // user code | RPL 3
+    t.frame.ss = 0x23; // user data | RPL 3
+    t.frame.r15 = user_stack_va + 4096;
+    t.frame.r13 = 0;
+    t.frame.r14 = 0;
+    t.state = TaskState::Ready;
+    t.detached = detached;
+    prim::irq_restore(flags);
+    Some(tid)
+}
+
+/// Mark every task of a process zombie (process exit / kill).
+/// Returns the main thread's tid if found.
+pub fn kill_process_tasks(pid: i32, code: i32) {
+    let flags = prim::irq_save();
+    let mut tids = [0i32; MAX_TASKS];
+    let mut n = 0usize;
+    for t in tasks().iter_mut() {
+        if t.pid == pid && t.state != TaskState::Free && t.state != TaskState::Zombie {
+            t.state = TaskState::Zombie;
+            t.exit_code = code;
+            t.wait = WaitKind::None;
+            tids[n] = t.tid;
+            n += 1;
+        }
+    }
+    prim::irq_restore(flags);
+    for i in 0..n {
+        wake_joiners(tids[i]);
+    }
+    wake_child_waiters(pid);
+}
+
+/// Kill sibling tasks of a process except one (exec).
+pub fn kill_process_tasks_except(pid: i32, except_tid: i32, code: i32) {
+    let flags = prim::irq_save();
+    let mut tids = [0i32; MAX_TASKS];
+    let mut n = 0usize;
+    for t in tasks().iter_mut() {
+        if t.pid == pid && t.tid != except_tid
+            && t.state != TaskState::Free && t.state != TaskState::Zombie
+        {
+            t.state = TaskState::Zombie;
+            t.exit_code = code;
+            t.wait = WaitKind::None;
+            tids[n] = t.tid;
+            n += 1;
+        }
+    }
+    prim::irq_restore(flags);
+    for i in 0..n {
+        wake_joiners(tids[i]);
+    }
+}
+
+/// Exit the current thread. If it is a process main thread, the
+/// whole process exits (handled by the caller via proc::exit).
+pub fn task_exit(code: i32) -> ! {
+    let flags = prim::irq_save();
+    let cur = CURRENT.load(Ordering::SeqCst);
+    let all = tasks();
+    all[cur].exit_code = code;
+    all[cur].state = TaskState::Zombie;
+    let tid = all[cur].tid;
+    let pid = all[cur].pid;
+    let clear = all[cur].clear_tid_addr;
+    if clear != 0 {
+        // clear_tid lives in the task's address space; we are still
+        // running with its CR3, so the direct write is valid.
+        unsafe { prim::mmio_write32(clear, 0) };
+        all[cur].clear_tid_addr = 0;
+    }
+    prim::irq_restore(flags);
+    if clear != 0 {
+        futex_wake(pid, clear, 1);
+    }
+    wake_joiners(tid);
+    prim::int81();
+    loop {
+        prim::cli();
+        prim::hlt();
+    }
+}
+
+/// Join a zombie thread: collect exit code and free the slot.
+/// None = not a joinable zombie yet (caller blocks or errors).
+pub fn collect_thread(tid: i32) -> Option<i32> {
+    let flags = prim::irq_save();
+    let all = tasks();
+    let mut result = None;
+    for i in 0..MAX_TASKS {
+        if all[i].tid == tid && all[i].state == TaskState::Zombie {
+            let code = all[i].exit_code;
+            free_task_resources(&mut all[i]);
+            let keys = all[i].pthread_keys;
+            all[i] = Task::new();
+            all[i].pthread_keys = keys;
+            result = Some(code);
+            break;
+        }
+    }
+    prim::irq_restore(flags);
+    result
+}
+
+pub fn thread_exists(tid: i32) -> bool {
+    tasks()
+        .iter()
+        .any(|t| t.tid == tid && t.state != TaskState::Free)
+}
+
+pub fn set_detached(tid: i32) {
+    for t in tasks().iter_mut() {
+        if t.tid == tid {
+            t.detached = true;
+        }
+    }
+}
+
+/// Reset the current task for exec: new image, same kernel stack.
+pub fn exec_reset(frame: *mut Frame, entry: u64, rsp: u64, cr3: u64, name: &[u8]) {
+    let cur = CURRENT.load(Ordering::SeqCst);
+    let all = tasks();
+    all[cur].cr3 = cr3;
+    all[cur].pthread_keys = [0; 32];
+    all[cur].clear_tid_addr = 0;
+    all[cur].fs_base = 0;
+    set_name(&mut all[cur], name);
+    CURRENT_CR3.store(cr3, Ordering::SeqCst);
+    prim::write_cr3(cr3);
+    prim::wrmsr(0xc0000100, 0);
+    unsafe {
+        let f = &mut *frame;
+        *f = Frame::zero();
+        f.vector = VECTOR_SYSCALL;
+        f.rip = entry;
+        f.rsp = rsp;
+        f.rflags = 0x202;
+        f.cs = 0x1b;
+        f.ss = 0x23;
+    }
+}
+
+/// Adopt pthread keys/values the asm early-boot path created before
+/// Rattle main ran (the runtime's thread key among them).
+pub fn adopt_early_keys() {
+    let count = prim::early_key_count() as usize;
+    NEXT_KEY.store(count, Ordering::SeqCst);
+    for k in 0..count.min(32) {
+        tasks()[0].pthread_keys[k] = prim::early_key_value(k as u64) as usize;
+    }
+}
+
+/// Dedicated kernel thread state for _enter in trap context.
+pub fn init_kernel_state() {
+    let main_state = (tasks()[0].pthread_keys[0] as u64) & !1;
+    if main_state == 0 {
+        return;
+    }
+    if let Some(addr) = crate::mem::mmap(0, 4096, 0x22) {
+        for i in 0..8u64 {
+            unsafe {
+                prim::mmio_write64(addr + i * 8, prim::mmio_read64(main_state + i * 8))
+            };
+        }
+        unsafe {
+            prim::mmio_write64(addr + 8, addr + 0x100);
+            prim::mmio_write64(addr + 0x100, 0);
+            prim::mmio_write64(addr + 16, 0);
+        }
+        prim::register_kernel_state(addr | 1);
+    }
+}
+
+pub fn init() {
+    if INITIALIZED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    BOOT_CR3.store(prim::read_cr3(), Ordering::SeqCst);
+    CURRENT_CR3.store(boot_cr3(), Ordering::SeqCst);
+    let all = tasks();
+    let keys = all[0].pthread_keys;
+    let clear = all[0].clear_tid_addr;
+    all[0] = Task::new();
+    all[0].pthread_keys = keys;
+    all[0].clear_tid_addr = clear;
+    all[0].state = TaskState::Running;
+    all[0].tid = NEXT_TID.fetch_add(1, Ordering::SeqCst) as i32;
+    all[0].cr3 = boot_cr3();
+    all[0].kernel_stack_top = mem::STACK_TOP;
+    set_name(&mut all[0], b"rattleos-main");
+    all[0].quantum = 5;
+    set_current(0);
+    prim::set_tss_rsp0(mem::STACK_TOP);
+    prim::set_syscall_stack(mem::STACK_TOP);
+    let idle_tid = task_create(
+        unsafe { core::mem::transmute::<extern "C" fn(u64), u64>(idle_loop) },
+        0,
+        "idle",
+        65536,
+    )
+    .expect("idle task");
+    for i in 0..MAX_TASKS {
+        if tasks()[i].tid == idle_tid {
+            IDLE.store(i, Ordering::SeqCst);
+        }
+    }
+}
+
+pub struct TaskInfo {
+    pub tid: i32,
+    pub pid: i32,
+    pub ring: u64,
+    pub cpu_ms: u64,
+    pub state: &'static str,
+    pub name: [u8; 24],
+}
+
+/// Fill `out` with up to out.len() task infos; returns count.
+pub fn task_list(out: &mut [TaskInfo]) -> usize {
+    let mut n = 0usize;
+    for t in tasks().iter() {
+        if t.state == TaskState::Free || n >= out.len() {
+            continue;
+        }
+        let state = match t.state {
+            TaskState::Running => "run",
+            TaskState::Ready => "ready",
+            TaskState::Waiting => "wait",
+            TaskState::Sleeping => "sleep",
+            TaskState::Zombie => "zombie",
+            TaskState::Free => "free",
+        };
+        out[n] = TaskInfo {
+            tid: t.tid,
+            pid: t.pid,
+            ring: if t.pid == 0 { 0 } else { 3 },
+            cpu_ms: t.cpu_ticks * 10,
+            state,
+            name: t.name,
+        };
+        n += 1;
+    }
+    n
+}
+
+pub fn task_count() -> usize {
+    tasks().iter().filter(|t| t.state != TaskState::Free).count()
+}
+
+// ---------------- trap dispatch (called from asm stub) ----------------
+#[unsafe(no_mangle)]
+pub extern "C" fn trap_dispatch(frame: *mut Frame, xsave_area: *mut u8) -> TrapResult {
+    let vector = unsafe { (*frame).vector };
+    if vector == VECTOR_SYSCALL {
+        return syscall::dispatch(frame, xsave_area);
+    }
+    if vector < 32 {
+        let cs = unsafe { (*frame).cs };
+        if cs & 3 == 3 {
+            // User fault: kill only the process.
+            let pid = current_pid();
+            let code = 128 + vector as i32;
+            console::kprint("\n[pid ");
+            console::kprint_i64(pid as i64);
+            console::kprint(" killed: ");
+            console::kprint(irq::exception_name(vector));
+            console::kprint(" rip=");
+            console::kprint_hex(unsafe { (*frame).rip });
+            console::kprint(" cr2=");
+            console::kprint_hex(prim::read_cr2());
+            console::kprint("]\n");
+            proc::exit_process(pid, code);
+            return schedule(frame, xsave_area);
+        }
+        irq::exception(frame);
+    }
+    if vector == 0x81 {
+        return schedule(frame, xsave_area);
+    }
+    if (0x20..0x30).contains(&vector) {
+        let irq_no = (vector - 0x20) as u8;
+        let mut need_sched = false;
+        match irq_no {
+            0 => {
+                TICKS.fetch_add(1, Ordering::SeqCst);
+                let now = ticks();
+                let cur = CURRENT.load(Ordering::SeqCst);
+                let all = tasks();
+                all[cur].cpu_ticks += 1;
+                for t in all.iter_mut() {
+                    let due = t.wake_tick != 0 && now >= t.wake_tick;
+                    if due
+                        && (t.state == TaskState::Sleeping
+                            || t.state == TaskState::Waiting)
+                    {
+                        if t.wait == WaitKind::Futex {
+                            t.futex_timed_out = true;
+                        }
+                        t.state = TaskState::Ready;
+                        t.wait = WaitKind::None;
+                        t.wake_tick = 0;
+                    }
+                }
+                all[cur].quantum -= 1;
+                if all[cur].quantum <= 0 && any_ready() {
+                    need_sched = true;
+                }
+                if cur == IDLE.load(Ordering::SeqCst) && any_ready() {
+                    need_sched = true;
+                }
+            }
+            1 => {
+                irq::keyboard_irq();
+                if CURRENT.load(Ordering::SeqCst) == IDLE.load(Ordering::SeqCst)
+                    && any_ready()
+                {
+                    need_sched = true;
+                }
+            }
+            4 => {
+                while let Some(ch) = console::serial_try_getc() {
+                    console::input_push(if ch == b'\r' { b'\n' } else { ch });
+                }
+                if CURRENT.load(Ordering::SeqCst) == IDLE.load(Ordering::SeqCst)
+                    && any_ready()
+                {
+                    need_sched = true;
+                }
+            }
+            _ => {}
+        }
+        irq::pic_eoi(irq_no);
+        if need_sched {
+            return schedule(frame, xsave_area);
+        }
+        return TrapResult { frame, xsave: xsave_area };
+    }
+    console::kprint("unexpected interrupt ");
+    console::kprint_u64(vector);
+    console::kprint("\n");
+    TrapResult { frame, xsave: xsave_area }
+}
+
+// ---------------- pthread (kernel runtime foreign symbols) ----------------
+// Internal functions, NOT exports: the export trampoline's _enter
+// calls pthread_getspecific, so exporting it would recurse. main
+// registers their addresses with the asm trampolines instead. User
+// processes get pthread_* from their own stub over native syscalls.
+pub fn register_foreign() {
+    unsafe {
+        prim::register_foreign(
+            core::mem::transmute::<extern "C" fn(i32) -> !, u64>(rattleos_exit),
+            core::mem::transmute::<extern "C" fn(u64, u64, i32) -> i32, u64>(
+                rattleos_mprotect,
+            ),
+            core::mem::transmute::<extern "C" fn(*mut u64, *const u8, u64, u64) -> i32, u64>(
+                rattleos_pthread_create,
+            ),
+            core::mem::transmute::<extern "C" fn(u64) -> i32, u64>(
+                rattleos_pthread_detach,
+            ),
+            core::mem::transmute::<extern "C" fn() -> u64, u64>(rattleos_pthread_self),
+            core::mem::transmute::<extern "C" fn(*mut u32, u64) -> i32, u64>(
+                rattleos_pthread_key_create,
+            ),
+        );
+        prim::register_key_storage(
+            tasks().as_ptr() as u64,
+            core::mem::size_of::<Task>() as u64,
+            core::mem::offset_of!(Task, pthread_keys) as u64,
+            CURRENT_IDX.0.get() as u64,
+        );
+    }
+}
+pub extern "C" fn rattleos_pthread_create(
+    tid_out: *mut u64,
+    _attr: *const u8,
+    start: u64,
+    arg: u64,
+) -> i32 {
+    match task_create(start, arg, "thread", 131072) {
+        Some(tid) => {
+            for t in tasks().iter_mut() {
+                if t.tid == tid {
+                    t.detached = false;
+                }
+            }
+            if !tid_out.is_null() {
+                unsafe { *tid_out = tid as u64 };
+            }
+            0
+        }
+        None => 11,
+    }
+}
+
+pub extern "C" fn rattleos_pthread_detach(tid: u64) -> i32 {
+    set_detached(tid as i32);
+    0
+}
+
+pub extern "C" fn rattleos_pthread_self() -> u64 {
+    current_tid() as u64
+}
+
+pub extern "C" fn rattleos_pthread_key_create(
+    key: *mut u32,
+    _destructor: u64,
+) -> i32 {
+    let k = NEXT_KEY.fetch_add(1, Ordering::SeqCst);
+    if k >= 32 {
+        return 11;
+    }
+    unsafe { *key = k as u32 };
+    0
+}
+
+pub fn getspecific(key: u32) -> usize {
+    if key >= 32 {
+        return 0;
+    }
+    let cur = CURRENT.load(Ordering::SeqCst);
+    tasks()[cur].pthread_keys[key as usize]
+}
+
+pub fn setspecific(key: u32, value: usize) {
+    if key < 32 {
+        let cur = CURRENT.load(Ordering::SeqCst);
+        tasks()[cur].pthread_keys[key as usize] = value;
+    }
+}
+
+pub extern "C" fn rattleos_mprotect(_addr: u64, _len: u64, _prot: i32) -> i32 {
+    0
+}
+
+pub extern "C" fn rattleos_exit(code: i32) -> ! {
+    console::kprint("\n[kernel exit ");
+    console::kprint_i64(code as i64);
+    console::kprint("]\n");
+    crate::power::shutdown();
+}

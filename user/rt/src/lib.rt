@@ -1,0 +1,757 @@
+// rattleos-rt: the RattleOS user runtime, written in Rattle on core+alloc
+// (no std). Every service is a RattleOS native syscall (numbers 4096+,
+// defined here and in kernel/src/abi.rt); the only asm underneath is
+// user/stub/user.S (entry, syscall instruction, runtime foreign
+// symbols). Formatting is hand-written: core has no fmt in Rattle.
+#![dialect(Rust)]
+
+
+pub const SYS_EXIT: u64 = 4096;
+pub const SYS_THREAD_EXIT: u64 = 4097;
+pub const SYS_CONSOLE_WRITE: u64 = 4098;
+pub const SYS_CONSOLE_READ: u64 = 4099;
+pub const SYS_OPEN: u64 = 4100;
+pub const SYS_READ: u64 = 4101;
+pub const SYS_WRITE: u64 = 4102;
+pub const SYS_CLOSE: u64 = 4103;
+pub const SYS_LIST: u64 = 4104;
+pub const SYS_REMOVE: u64 = 4105;
+pub const SYS_SPAWN: u64 = 4106;
+pub const SYS_WAIT: u64 = 4107;
+pub const SYS_GETPID: u64 = 4108;
+pub const SYS_THREAD_CREATE: u64 = 4109;
+pub const SYS_THREAD_JOIN: u64 = 4110;
+pub const SYS_YIELD: u64 = 4111;
+pub const SYS_SLEEP_MS: u64 = 4112;
+pub const SYS_TIME_MS: u64 = 4113;
+pub const SYS_DATE: u64 = 4114;
+pub const SYS_MEM_INFO: u64 = 4115;
+pub const SYS_PS: u64 = 4116;
+pub const SYS_SYSINFO: u64 = 4117;
+pub const SYS_POWER: u64 = 4118;
+pub const SYS_FB_ACQUIRE: u64 = 4119;
+pub const SYS_GETSPECIFIC: u64 = 4120;
+pub const SYS_SETSPECIFIC: u64 = 4121;
+pub const SYS_KEY_CREATE: u64 = 4122;
+pub const SYS_THREAD_SELF: u64 = 4123;
+pub const SYS_THREAD_DETACH: u64 = 4124;
+pub const SYS_MEM_ALLOC: u64 = 4125;
+pub const SYS_MEM_FREE: u64 = 4126;
+pub const SYS_RAW_MODE: u64 = 4127;
+pub const SYS_EXEC: u64 = 4128;
+pub const SYS_FB_RELEASE: u64 = 4129;
+pub const SYS_POLL_KEY: u64 = 4130;
+pub const SYS_NET_INFO: u64 = 4131;
+pub const SYS_NET_PING: u64 = 4132;
+pub const SYS_NET_RESOLVE: u64 = 4133;
+pub const SYS_TCP_CONNECT: u64 = 4134;
+pub const SYS_TCP_SEND: u64 = 4135;
+pub const SYS_TCP_RECV: u64 = 4136;
+pub const SYS_TCP_CLOSE: u64 = 4137;
+pub const SYS_NET_DHCP: u64 = 4138;
+pub const SYS_NET_RESOLVE_AT: u64 = 4139;
+pub const SYS_RANDOM: u64 = 4140;
+pub const SYS_SPAWN_CAPTURE: u64 = 4141;
+pub const SYS_CAPTURE_READ: u64 = 4142;
+pub const SYS_CHDIR: u64 = 4143;
+pub const SYS_GETCWD: u64 = 4144;
+pub const SYS_KILL: u64 = 4145;
+pub const SYS_MKDIR: u64 = 4146;
+pub const SYS_STAT: u64 = 4147;
+pub const SYS_LIST2: u64 = 4148;
+pub const SYS_WAIT_TIMEOUT: u64 = 4149;
+pub const SYS_RENAME: u64 = 4150;
+pub const SYS_ISATTY: u64 = 4151;
+
+unsafe extern "C" {
+    #[unconfined]
+    safe fn asm_syscall(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64;
+    #[total]
+    safe fn asm_rt_argc() -> u64;
+    #[total]
+    safe fn asm_thread_exit_addr() -> u64;
+    #[total]
+    safe fn asm_rt_arg_copy(i: u64, buf: *mut u8, cap: u64) -> u64;
+    #[unconfined]
+    safe fn asm_poke32(addr: u64, val: u32);
+}
+
+pub fn syscall(num: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    unsafe { asm_syscall(num, a1, a2, a3, 0, 0) }
+}
+pub fn syscall5(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    unsafe { asm_syscall(num, a1, a2, a3, a4, a5) }
+}
+
+// ---------------- process / thread ----------------
+pub fn exit(code: i32) -> ! {
+    syscall(SYS_EXIT, code as u64, 0, 0);
+    loop {}
+}
+pub fn thread_exit(code: i32) -> ! {
+    syscall(SYS_THREAD_EXIT, code as u64, 0, 0);
+    loop {}
+}
+
+/// Return address the kernel puts on a new thread's stack (the user
+/// stub passes this symbol to SYS_THREAD_CREATE).
+
+pub fn getpid() -> i64 {
+    syscall(SYS_GETPID, 0, 0, 0)
+}
+pub fn yield_now() {
+    syscall(SYS_YIELD, 0, 0, 0);
+}
+pub fn sleep_ms(ms: u64) {
+    syscall(SYS_SLEEP_MS, ms, 0, 0);
+}
+pub fn time_ms() -> u64 {
+    syscall(SYS_TIME_MS, 0, 0, 0) as u64
+}
+
+/// Spawn a program by name ("hello", "shell", ...) with one argument
+/// string. Returns pid or negative error.
+pub fn spawn(name: &str, arg: &str) -> i64 {
+    syscall5(
+        SYS_SPAWN,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        arg.as_ptr() as u64,
+        arg.len() as u64,
+        0,
+    )
+}
+/// Replace this process image with another program. Only returns on error.
+pub fn exec(name: &str, arg: &str) -> i64 {
+    syscall5(
+        SYS_EXEC,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        arg.as_ptr() as u64,
+        arg.len() as u64,
+        0,
+    )
+}
+/// Wait for a child pid; returns its exit code.
+pub fn wait(pid: i64) -> i64 {
+    syscall(SYS_WAIT, pid as u64, 0, 0)
+}
+
+/// Create a thread in this process running entry(arg). The entry must
+/// be an extern "C" fn; pass its address via transmute. Returns tid.
+pub fn thread_create(entry: u64, arg: u64) -> i64 {
+    syscall(
+        SYS_THREAD_CREATE,
+        entry,
+        arg,
+        unsafe { asm_thread_exit_addr() },
+    )
+}
+pub fn thread_join(tid: i64) -> i64 {
+    syscall(SYS_THREAD_JOIN, tid as u64, 0, 0)
+}
+pub fn power(action: u64) -> i64 {
+    // 0 = shutdown, 1 = reboot
+    syscall(SYS_POWER, action, 0, 0)
+}
+pub fn raw_mode(on: bool) {
+    syscall(SYS_RAW_MODE, on as u64, 0, 0);
+}
+pub fn mem_alloc(len: u64) -> u64 {
+    syscall(SYS_MEM_ALLOC, len, 0, 0) as u64
+}
+pub fn mem_free(addr: u64, len: u64) {
+    syscall(SYS_MEM_FREE, addr, len, 0);
+}
+
+// ---------------- args ----------------
+pub fn argc() -> usize {
+    unsafe { asm_rt_argc() as usize }
+}
+pub fn arg_copy(i: usize, buf: &mut [u8]) -> usize {
+    unsafe { asm_rt_arg_copy(i as u64, buf.as_mut_ptr(), buf.len() as u64) as usize }
+}
+
+// ---------------- console output ----------------
+pub fn write_bytes(bytes: &[u8]) {
+    syscall(
+        SYS_CONSOLE_WRITE,
+        bytes.as_ptr() as u64,
+        bytes.len() as u64,
+        0,
+    );
+}
+pub fn print(s: &str) {
+    write_bytes(s.as_bytes());
+}
+pub fn println(s: &str) {
+    print(s);
+    print("\n");
+}
+pub fn print_u64(mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    if v == 0 {
+        print("0");
+        return;
+    }
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    write_bytes(&buf[i..]);
+}
+pub fn print_i64(v: i64) {
+    if v < 0 {
+        print("-");
+        print_u64(v.unsigned_abs());
+    } else {
+        print_u64(v as u64);
+    }
+}
+pub fn print_hex(v: u64) {
+    print("0x");
+    let mut started = false;
+    for i in (0..16).rev() {
+        let n = ((v >> (i * 4)) & 15) as usize;
+        if n != 0 || started || i == 0 {
+            started = true;
+            write_bytes(&[b"0123456789abcdef"[n]]);
+        }
+    }
+}
+/// Right-aligned decimal in a field of `width` (space padded).
+pub fn print_u64_w(v: u64, width: usize) {
+    let mut digits = 1usize;
+    let mut t = v;
+    while t >= 10 {
+        digits += 1;
+        t /= 10;
+    }
+    for _ in digits..width {
+        print(" ");
+    }
+    print_u64(v);
+}
+/// Zero-padded decimal, at least `width` digits.
+pub fn print_u64_z(v: u64, width: usize) {
+    let mut digits = 1usize;
+    let mut t = v;
+    while t >= 10 {
+        digits += 1;
+        t /= 10;
+    }
+    for _ in digits..width {
+        print("0");
+    }
+    print_u64(v);
+}
+/// Left-aligned string in a field of `width`.
+pub fn print_str_w(s: &str, width: usize) {
+    print(s);
+    for _ in s.len()..width {
+        print(" ");
+    }
+}
+/// One decimal place, for fps-style numbers.
+pub fn print_f64_1(v: f64) {
+    let whole = v as u64;
+    let tenth = ((v - whole as f64) * 10.0) as u64;
+    print_u64(whole);
+    print(".");
+    print_u64(tenth);
+}
+
+// ---------------- console input ----------------
+/// Read one line (kernel line discipline: echo, backspace, Ctrl-C/D).
+/// Returns bytes read including '\n', 0 on EOF, negative on Ctrl-C.
+pub fn read_line(buf: &mut [u8]) -> i64 {
+    syscall(
+        SYS_CONSOLE_READ,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+    )
+}
+/// Non-blocking raw key poll: true if a key was ready (consumed).
+pub fn poll_key(buf: &mut [u8; 1]) -> bool {
+    syscall(SYS_POLL_KEY, buf.as_mut_ptr() as u64, 0, 0) == 1
+}
+
+/// Read raw bytes (after raw_mode(true)); blocks for at least one.
+pub fn read_raw(buf: &mut [u8]) -> i64 {
+    syscall(
+        SYS_CONSOLE_READ,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        1,
+    )
+}
+
+// ---------------- files (ramfs) ----------------
+pub const OPEN_READ: u64 = 0;
+pub const OPEN_WRITE: u64 = 1; // create/truncate
+pub const OPEN_APPEND: u64 = 2;
+
+pub fn open(name: &str, flags: u64) -> i64 {
+    syscall(
+        SYS_OPEN,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        flags,
+    )
+}
+pub fn read(fd: i64, buf: &mut [u8]) -> i64 {
+    syscall(SYS_READ, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+pub fn write(fd: i64, bytes: &[u8]) -> i64 {
+    syscall(
+        SYS_WRITE,
+        fd as u64,
+        bytes.as_ptr() as u64,
+        bytes.len() as u64,
+    )
+}
+pub fn close(fd: i64) -> i64 {
+    syscall(SYS_CLOSE, fd as u64, 0, 0)
+}
+pub fn remove(name: &str) -> i64 {
+    syscall(SYS_REMOVE, name.as_ptr() as u64, name.len() as u64, 0)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ListEntry {
+    pub size: u64,
+    pub kind: u64, // 0 file, 1 program
+    pub name: [u8; 64],
+}
+impl ListEntry {
+    pub fn new() -> ListEntry {
+        ListEntry { size: 0, kind: 0, name: [0; 64] }
+    }
+    pub fn name_str(&self) -> &str {
+        let len = self.name.iter().position(|&b| b == 0).unwrap_or(64);
+        core::str::from_utf8(&self.name[..len]).unwrap_or("?")
+    }
+}
+
+fn get_u64(buf: &[u8], off: usize) -> u64 {
+    let mut v = 0u64;
+    let mut i = 0usize;
+    while i < 8 {
+        v |= (buf[off + i] as u64) << (8 * i);
+        i += 1;
+    }
+    v
+}
+
+/// Enumerate ramfs files and embedded programs by index.
+pub fn list(index: u64, out: &mut ListEntry) -> i64 {
+    let mut buf = [0u8; 80];
+    let r = syscall(SYS_LIST, index, buf.as_mut_ptr() as u64, 0);
+    if r >= 0 {
+        out.size = get_u64(&buf, 0);
+        out.kind = get_u64(&buf, 8);
+        out.name.copy_from_slice(&buf[16..80]);
+    }
+    r
+}
+
+/// Stream a ramfs file to the console. False if it does not exist.
+pub fn cat_file(name: &str) -> bool {
+    let fd = open(name, OPEN_READ);
+    if fd < 0 {
+        return false;
+    }
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = read(fd, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        write_bytes(&buf[..n as usize]);
+    }
+    close(fd);
+    true
+}
+
+// ---------------- system info ----------------
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MemInfo {
+    pub total: u64,
+    pub used: u64,
+    pub regions: u64,
+    pub free_slots: u64,
+    pub largest: u64,
+}
+pub fn mem_info() -> MemInfo {
+    let mut buf = [0u8; 40];
+    syscall(SYS_MEM_INFO, buf.as_mut_ptr() as u64, 0, 0);
+    MemInfo {
+        total: get_u64(&buf, 0),
+        used: get_u64(&buf, 8),
+        regions: get_u64(&buf, 16),
+        free_slots: get_u64(&buf, 24),
+        largest: get_u64(&buf, 32),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PsEntry {
+    pub tid: i64,
+    pub pid: i64,
+    pub ring: u64,
+    pub cpu_ms: u64,
+    pub state: [u8; 8],
+    pub name: [u8; 24],
+}
+impl PsEntry {
+    pub fn new() -> PsEntry {
+        PsEntry { tid: 0, pid: 0, ring: 0, cpu_ms: 0, state: [0; 8], name: [0; 24] }
+    }
+    pub fn state_str(&self) -> &str {
+        let len = self.state.iter().position(|&b| b == 0).unwrap_or(8);
+        core::str::from_utf8(&self.state[..len]).unwrap_or("?")
+    }
+    pub fn name_str(&self) -> &str {
+        let len = self.name.iter().position(|&b| b == 0).unwrap_or(24);
+        core::str::from_utf8(&self.name[..len]).unwrap_or("?")
+    }
+}
+pub fn ps(index: u64, out: &mut PsEntry) -> i64 {
+    let mut buf = [0u8; 64];
+    let r = syscall(SYS_PS, index, buf.as_mut_ptr() as u64, 0);
+    if r >= 0 {
+        out.tid = get_u64(&buf, 0) as i64;
+        out.pid = get_u64(&buf, 8) as i64;
+        out.ring = get_u64(&buf, 16);
+        out.cpu_ms = get_u64(&buf, 24);
+        out.state.copy_from_slice(&buf[32..40]);
+        out.name.copy_from_slice(&buf[40..64]);
+    }
+    r
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SysInfo {
+    pub ram: u64,
+    pub uptime_ms: u64,
+    pub tasks: u64,
+    pub kernel_end: u64,
+    pub brand: [u8; 64],
+}
+pub fn sysinfo() -> SysInfo {
+    let mut buf = [0u8; 96];
+    syscall(SYS_SYSINFO, buf.as_mut_ptr() as u64, 0, 0);
+    let mut info = SysInfo {
+        ram: get_u64(&buf, 0),
+        uptime_ms: get_u64(&buf, 8),
+        tasks: get_u64(&buf, 16),
+        kernel_end: get_u64(&buf, 24),
+        brand: [0; 64],
+    };
+    info.brand.copy_from_slice(&buf[32..96]);
+    info
+}
+
+/// (year, month, day, hour, minute, second) from the RTC.
+pub fn date() -> [i64; 6] {
+    let mut out = [0i64; 6];
+    syscall(SYS_DATE, out.as_mut_ptr() as u64, 0, 0);
+    out
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FbInfo {
+    pub addr: u64,
+    pub width: u64,
+    pub height: u64,
+    pub pitch: u64,
+}
+/// Switch to 800x600x32 VBE mode and map the framebuffer into this
+/// process. Returns None when no VBE framebuffer exists.
+pub fn fb_acquire() -> Option<FbInfo> {
+    let mut buf = [0u8; 32];
+    let r = syscall(SYS_FB_ACQUIRE, buf.as_mut_ptr() as u64, 0, 0);
+    if r < 0 {
+        None
+    } else {
+        Some(FbInfo {
+            addr: get_u64(&buf, 0),
+            width: get_u64(&buf, 8),
+            height: get_u64(&buf, 16),
+            pitch: get_u64(&buf, 24),
+        })
+    }
+}
+pub fn fb_release() {
+    syscall(SYS_FB_RELEASE, 0, 0, 0);
+}
+
+pub fn poke32(addr: u64, val: u32) {
+    unsafe { asm_poke32(addr, val) }
+}
+
+// ---------------- network ----------------
+/// IPv4 addresses are u32 a<<24|b<<16|c<<8|d throughout.
+pub fn ip4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | d as u32
+}
+pub fn print_ip(ip: u32) {
+    for i in 0..4 {
+        if i > 0 {
+            print(".");
+        }
+        print_u64(((ip >> (24 - 8 * i)) & 0xff) as u64);
+    }
+}
+/// Parse "a.b.c.d"; None if not a dotted quad.
+pub fn parse_ip(s: &[u8]) -> Option<u32> {
+    let mut parts = [0u32; 4];
+    let mut pi = 0usize;
+    let mut cur: i64 = -1;
+    for &ch in s {
+        if ch == b'.' {
+            if cur < 0 || pi >= 3 {
+                return None;
+            }
+            parts[pi] = cur as u32;
+            pi += 1;
+            cur = -1;
+        } else if ch.is_ascii_digit() {
+            cur = if cur < 0 { (ch - b'0') as i64 } else { cur * 10 + (ch - b'0') as i64 };
+            if cur > 255 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    if pi != 3 || cur < 0 {
+        return None;
+    }
+    parts[3] = cur as u32;
+    Some(ip4(parts[0] as u8, parts[1] as u8, parts[2] as u8, parts[3] as u8))
+}
+
+#[derive(Clone, Copy)]
+pub struct NetInfo {
+    pub present: bool,
+    pub mac: [u8; 6],
+    pub ip: u32,
+    pub mask: u32,
+    pub gw: u32,
+    pub dns: u32,
+    pub dhcp: bool,
+}
+pub fn net_info() -> NetInfo {
+    let mut buf = [0u8; 56];
+    syscall(SYS_NET_INFO, buf.as_mut_ptr() as u64, 0, 0);
+    let mac = get_u64(&buf, 8);
+    let mut m = [0u8; 6];
+    for i in 0..6 {
+        m[i] = (mac >> (8 * i)) as u8;
+    }
+    NetInfo {
+        present: get_u64(&buf, 0) != 0,
+        mac: m,
+        ip: get_u64(&buf, 16) as u32,
+        mask: get_u64(&buf, 24) as u32,
+        gw: get_u64(&buf, 32) as u32,
+        dns: get_u64(&buf, 40) as u32,
+        dhcp: get_u64(&buf, 48) != 0,
+    }
+}
+/// ICMP echo; returns RTT ms or negative.
+pub fn net_ping(ip: u32, timeout_ms: u64) -> i64 {
+    syscall(SYS_NET_PING, ip as u64, timeout_ms, 0)
+}
+/// DNS A-record resolve (dotted quads pass through). None on failure.
+pub fn net_resolve(name: &str) -> Option<u32> {
+    let mut out = [0u8; 8];
+    let r = syscall5(
+        SYS_NET_RESOLVE,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        out.as_mut_ptr() as u64,
+        0,
+        0,
+    );
+    if r < 0 {
+        None
+    } else {
+        Some(get_u64(&out, 0) as u32)
+    }
+}
+/// Resolve via a specific DNS server instead of the DHCP one.
+pub fn net_resolve_at(name: &str, server: u32) -> Option<u32> {
+    let mut out = [0u8; 8];
+    let r = syscall5(
+        SYS_NET_RESOLVE_AT,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        out.as_mut_ptr() as u64,
+        server as u64,
+        0,
+    );
+    if r < 0 {
+        None
+    } else {
+        Some(get_u64(&out, 0) as u32)
+    }
+}
+pub fn net_resolve_at_port(name: &str, server: u32, port: u16) -> Option<u32> {
+    let mut out = [0u8; 8];
+    let r = syscall5(
+        SYS_NET_RESOLVE_AT,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        out.as_mut_ptr() as u64,
+        server as u64,
+        port as u64,
+    );
+    if r < 0 {
+        None
+    } else {
+        Some(get_u64(&out, 0) as u32)
+    }
+}
+pub fn net_dhcp() -> i64 {
+    syscall(SYS_NET_DHCP, 0, 0, 0)
+}
+/// TCP client connect; returns socket id or negative error.
+pub fn tcp_connect(ip: u32, port: u16) -> i64 {
+    syscall(SYS_TCP_CONNECT, ip as u64, port as u64, 0)
+}
+pub fn tcp_send(id: i64, bytes: &[u8]) -> i64 {
+    syscall(SYS_TCP_SEND, id as u64, bytes.as_ptr() as u64, bytes.len() as u64)
+}
+/// Returns bytes read, 0 = peer closed, -11 = timeout.
+pub fn tcp_recv(id: i64, buf: &mut [u8], timeout_ms: u64) -> i64 {
+    syscall5(
+        SYS_TCP_RECV,
+        id as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        timeout_ms,
+        0,
+    )
+}
+pub fn tcp_close(id: i64) -> i64 {
+    syscall(SYS_TCP_CLOSE, id as u64, 0, 0)
+}
+
+/// CSPRNG bytes from the kernel (rdrand). Returns bytes filled.
+pub fn random_bytes(buf: &mut [u8]) -> i64 {
+    syscall(SYS_RANDOM, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
+}
+
+
+// ---------------- capture / cwd / fs extensions ----------------
+/// Spawn with stdout+stderr merged into a kernel capture pipe.
+/// Grandchildren inherit the pipe. Returns pid or negative error.
+pub fn spawn_capture(name: &str, arg: &str) -> i64 {
+    syscall5(
+        SYS_SPAWN_CAPTURE,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        arg.as_ptr() as u64,
+        arg.len() as u64,
+        0,
+    )
+}
+/// Copy out (and free) the capture of a waited-for child.
+pub fn capture_read(pid: i64, buf: &mut [u8]) -> i64 {
+    syscall(
+        SYS_CAPTURE_READ,
+        pid as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    )
+}
+/// Wait with timeout: exit code, or -11 if still running.
+pub fn wait_timeout(pid: i64, timeout_ms: u64) -> i64 {
+    syscall(SYS_WAIT_TIMEOUT, pid as u64, timeout_ms, 0)
+}
+/// Kill a child process and its descendants with an exit code.
+pub fn kill(pid: i64, code: i64) -> i64 {
+    syscall(SYS_KILL, pid as u64, code as u64, 0)
+}
+pub fn chdir(path: &str) -> i64 {
+    syscall(SYS_CHDIR, path.as_ptr() as u64, path.len() as u64, 0)
+}
+/// Current directory without leading slash ("" = root) into buf.
+pub fn getcwd(buf: &mut [u8]) -> i64 {
+    syscall(SYS_GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
+}
+pub fn mkdir(path: &str) -> i64 {
+    syscall(SYS_MKDIR, path.as_ptr() as u64, path.len() as u64, 0)
+}
+pub fn rename(from: &str, to: &str) -> i64 {
+    syscall5(
+        SYS_RENAME,
+        from.as_ptr() as u64,
+        from.len() as u64,
+        to.as_ptr() as u64,
+        to.len() as u64,
+        0,
+    )
+}
+/// (kind, size): kind 0 file, 1 directory. None if missing.
+pub fn stat(path: &str) -> Option<(u64, u64)> {
+    let mut buf = [0u8; 16];
+    let r = syscall5(
+        SYS_STAT,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        buf.as_mut_ptr() as u64,
+        0,
+        0,
+    );
+    if r < 0 {
+        None
+    } else {
+        Some((get_u64(&buf, 0), get_u64(&buf, 8)))
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ListEntry2 {
+    pub size: u64,
+    pub kind: u64, // 0 file, 1 program, 2 directory
+    pub name: [u8; 128],
+}
+impl ListEntry2 {
+    pub fn new() -> ListEntry2 {
+        ListEntry2 { size: 0, kind: 0, name: [0; 128] }
+    }
+    pub fn name_str(&self) -> &str {
+        let len = self.name.iter().position(|&b| b == 0).unwrap_or(128);
+        core::str::from_utf8(&self.name[..len]).unwrap_or("?")
+    }
+}
+/// Enumerate with full paths (SYS_LIST2).
+pub fn list2(index: u64, out: &mut ListEntry2) -> i64 {
+    let mut buf = [0u8; 144];
+    let r = syscall(SYS_LIST2, index, buf.as_mut_ptr() as u64, 0);
+    if r >= 0 {
+        out.size = get_u64(&buf, 0);
+        out.kind = get_u64(&buf, 8);
+        out.name.copy_from_slice(&buf[16..144]);
+    }
+    r
+}
+
+/// True when fd is the console tty (not a capture pipe or file).
+/// Like isatty(3): --color=auto tools colorize only then, so pi
+/// tool results captured through the pipe stay plain.
+pub fn isatty(fd: i64) -> bool {
+    syscall(SYS_ISATTY, fd as u64, 0, 0) == 1
+}

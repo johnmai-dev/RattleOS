@@ -1,0 +1,1294 @@
+// Native syscall dispatch. User processes (ring 3) use the RattleOS
+// native ABI (abi.rt, numbers 4096+). The only other numbers
+// answered are the compatibility slots the Rattle backend/runtime
+// emits by itself, in ring 0 (kernel heap/locks/startup) and ring 3
+// (user heap/locks/startup): mmap 9, munmap 11, rt_sigaction 13,
+// rt_sigprocmask 14, mremap 25, getrlimit 97, sysinfo 99, futex 202.
+// Everything else returns ERR_NOSYS. Blocking calls rewind rip by 2
+// so the syscall instruction re-executes when the task is woken;
+// the handler runs under the caller's CR3 (kernel identity mappings
+// are supervisor-mapped in every process page table), so validated
+// user buffers can be dereferenced directly.
+#![dialect(Rust)]
+
+use core::cell::UnsafeCell;
+
+use crate::abi;
+use crate::sched::{self, Frame, TrapResult, WaitKind};
+use crate::{console, fs, gfx, irq, mem, net, power, prim, proc};
+
+enum SysResult {
+    Value(i64),
+    Switched(TrapResult),
+}
+
+fn val(v: i64) -> SysResult {
+    SysResult::Value(v)
+}
+
+pub fn dispatch(frame: *mut Frame, xsave_area: *mut u8) -> TrapResult {
+    let f = unsafe { &*frame };
+    let (num, a1, a2, a3, a4, a5) = (
+        f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8,
+    );
+    let ring3 = f.cs & 3 == 3;
+    let result = syscall(frame, xsave_area, ring3, num, a1, a2, a3, a4, a5);
+    match result {
+        SysResult::Value(v) => {
+            unsafe { (*frame).rax = v as u64 };
+            TrapResult { frame, xsave: xsave_area }
+        }
+        SysResult::Switched(trap) => trap,
+    }
+}
+
+// ---------------- user buffer helpers ----------------
+fn user_ok(addr: u64, len: u64) -> bool {
+    let idx = sched::current_proc_idx();
+    idx >= 0 && proc::user_range_ok(idx as usize, addr, len)
+}
+
+fn read_user_str(addr: u64, len: u64, buf: &mut [u8]) -> Option<usize> {
+    let n = (len as usize).min(buf.len());
+    if !user_ok(addr, n as u64) {
+        return None;
+    }
+    for i in 0..n {
+        buf[i] = unsafe { prim::mmio_read8(addr + i as u64) };
+    }
+    Some(n)
+}
+
+fn write_user(addr: u64, bytes: &[u8]) -> bool {
+    if !user_ok(addr, bytes.len() as u64) {
+        return false;
+    }
+    for (i, b) in bytes.iter().enumerate() {
+        unsafe { prim::mmio_write8(addr + i as u64, *b) };
+    }
+    true
+}
+
+fn write_user_u64(addr: u64, v: u64) {
+    unsafe { prim::mmio_write64(addr, v) };
+}
+
+/// Resolve `name` against the process cwd into a normalized
+/// absolute ramfs path (no leading slash, "" = root). "." and ".."
+/// are folded, ".." at the root clamps like POSIX.
+fn resolve_path(idx: usize, name: &[u8]) -> Option<([u8; 128], usize)> {
+    let mut joined = [0u8; 256];
+    let mut jlen = 0usize;
+    if name.first() != Some(&b'/') {
+        let (cwd, cwd_len) = proc::proc_cwd(idx);
+        if cwd_len > 0 {
+            joined[..cwd_len].copy_from_slice(&cwd[..cwd_len]);
+            jlen = cwd_len;
+            joined[jlen] = b'/';
+            jlen += 1;
+        }
+    }
+    if jlen + name.len() > joined.len() {
+        return None;
+    }
+    joined[jlen..jlen + name.len()].copy_from_slice(name);
+    jlen += name.len();
+    // normalize components
+    let mut out = [0u8; 128];
+    let mut olen = 0usize;
+    let mut i = 0usize;
+    while i < jlen {
+        while i < jlen && joined[i] == b'/' {
+            i += 1;
+        }
+        if i >= jlen {
+            break;
+        }
+        let start = i;
+        while i < jlen && joined[i] != b'/' {
+            i += 1;
+        }
+        let comp = &joined[start..i];
+        if comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            // pop last component
+            if olen > 0 {
+                let mut j = olen;
+                while j > 0 && out[j - 1] != b'/' {
+                    j -= 1;
+                }
+                olen = if j > 0 { j - 1 } else { 0 };
+            }
+            continue;
+        }
+        let need = if olen > 0 { olen + 1 + comp.len() } else { comp.len() };
+        if need > 127 {
+            return None;
+        }
+        if olen > 0 {
+            out[olen] = b'/';
+            olen += 1;
+        }
+        out[olen..olen + comp.len()].copy_from_slice(comp);
+        olen += comp.len();
+    }
+    Some((out, olen))
+}
+
+// ---------------- console read (line discipline / raw) ----------------
+struct LineState {
+    buf: [u8; 1024],
+    len: usize,
+    pos: usize,
+    ready: bool,
+}
+struct LineCell(UnsafeCell<LineState>);
+unsafe impl Sync for LineCell {}
+static LINE: LineCell = LineCell(UnsafeCell::new(LineState {
+    buf: [0; 1024],
+    len: 0,
+    pos: 0,
+    ready: false,
+}));
+
+fn console_read(
+    frame: *mut Frame,
+    xsave: *mut u8,
+    buf: u64,
+    count: u64,
+    raw: bool,
+) -> SysResult {
+    if count == 0 {
+        return val(0);
+    }
+    if !user_ok(buf, count) {
+        return val(abi::ERR_INVAL);
+    }
+    if raw || console::raw_mode() {
+        match console::input_try_pop() {
+            None => {
+                return SysResult::Switched(sched::block_syscall(
+                    frame,
+                    xsave,
+                    WaitKind::Input,
+                    0,
+                    0,
+                ))
+            }
+            Some(first) => {
+                let mut n = 0u64;
+                unsafe { prim::mmio_write8(buf + n, first) };
+                n += 1;
+                while n < count {
+                    match console::input_try_pop() {
+                        Some(ch) => {
+                            unsafe { prim::mmio_write8(buf + n, ch) };
+                            n += 1;
+                        }
+                        None => break,
+                    }
+                }
+                return val(n as i64);
+            }
+        }
+    }
+    let line = unsafe { &mut *LINE.0.get() };
+    if !line.ready {
+        while let Some(ch) = console::input_try_pop() {
+            match ch {
+                0x03 => {
+                    line.len = 0;
+                    return val(-4); // interrupted (Ctrl-C)
+                }
+                0x04 => {
+                    if line.len == 0 {
+                        return val(0);
+                    }
+                    line.ready = true;
+                    break;
+                }
+                0x7f | 0x08 => {
+                    if line.len > 0 {
+                        line.len -= 1;
+                    }
+                }
+                _ => {
+                    let ch = if ch == b'\r' { b'\n' } else { ch };
+                    if line.len < line.buf.len() - 1 {
+                        line.buf[line.len] = ch;
+                        line.len += 1;
+                    }
+                    if ch == b'\n' {
+                        line.ready = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !line.ready {
+            return SysResult::Switched(sched::block_syscall(
+                frame,
+                xsave,
+                WaitKind::Input,
+                0,
+                0,
+            ));
+        }
+    }
+    let avail = (line.len - line.pos) as u64;
+    let n = count.min(avail);
+    for i in 0..n {
+        unsafe { prim::mmio_write8(buf + i, line.buf[line.pos + i as usize]) };
+    }
+    line.pos += n as usize;
+    if line.pos >= line.len {
+        line.len = 0;
+        line.pos = 0;
+        line.ready = false;
+    }
+    val(n as i64)
+}
+
+// ---------------- futex compatibility slot ----------------
+fn timespec_ms(ts: u64) -> u64 {
+    unsafe {
+        let sec = prim::mmio_read64(ts);
+        let nsec = prim::mmio_read64(ts + 8);
+        sec * 1000 + nsec / 1_000_000
+    }
+}
+
+fn sys_futex(
+    frame: *mut Frame,
+    xsave: *mut u8,
+    ring3: bool,
+    addr: u64,
+    op: i64,
+    value: u32,
+    timeout: u64,
+) -> SysResult {
+    if ring3 && !user_ok(addr, 4) {
+        return val(abi::ERR_INVAL);
+    }
+    match op & 0x7f {
+        0 => {
+            if sched::take_futex_timed_out() {
+                return val(-110); // timed out
+            }
+            let current = unsafe { prim::mmio_read32(addr) };
+            if current != value {
+                return val(abi::ERR_AGAIN);
+            }
+            let deadline = if timeout != 0 {
+                if ring3 && !user_ok(timeout, 16) {
+                    return val(abi::ERR_INVAL);
+                }
+                let ms = timespec_ms(timeout);
+                let d = sched::ticks() + (ms + 9) / 10;
+                if d <= sched::ticks() {
+                    return val(-110);
+                }
+                d
+            } else {
+                0
+            };
+            SysResult::Switched(sched::block_syscall(
+                frame,
+                xsave,
+                WaitKind::Futex,
+                addr,
+                deadline,
+            ))
+        }
+        1 => val(sched::futex_wake(sched::current_pid(), addr, value as i32) as i64),
+        _ => val(abi::ERR_NOSYS),
+    }
+}
+
+fn sleep_block(frame: *mut Frame, xsave: *mut u8, ms: u64) -> SysResult {
+    if ms == 0 {
+        return val(0);
+    }
+    if sched::take_futex_timed_out() {
+        return val(0);
+    }
+    let deadline = sched::ticks() + (ms + 9) / 10;
+    SysResult::Switched(sched::block_syscall(
+        frame,
+        xsave,
+        WaitKind::Futex,
+        0,
+        deadline,
+    ))
+}
+
+// ---------------- native ABI ----------------
+fn native(
+    frame: *mut Frame,
+    xsave: *mut u8,
+    num: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> SysResult {
+    let idx = sched::current_proc_idx();
+    if idx < 0 {
+        return val(abi::ERR_NOSYS); // native ABI is ring3 only
+    }
+    let idx = idx as usize;
+    let pid = sched::current_pid();
+    match num {
+        abi::SYS_EXIT => {
+            proc::exit_process(pid, a1 as i32);
+            SysResult::Switched(sched::schedule_now(frame, xsave))
+        }
+        abi::SYS_THREAD_EXIT => {
+            // Main thread exit exits the process.
+            if proc::is_main_thread(idx, sched::current_tid()) {
+                proc::exit_process(pid, a1 as i32);
+                SysResult::Switched(sched::schedule_now(frame, xsave))
+            } else {
+                sched::task_exit(a1 as i32);
+            }
+        }
+        abi::SYS_CONSOLE_WRITE => {
+            if !user_ok(a1, a2) {
+                return val(abi::ERR_INVAL);
+            }
+            let bytes =
+                unsafe { core::slice::from_raw_parts(a1 as *const u8, a2 as usize) };
+            let cap = proc::proc_capture(idx);
+            if cap >= 0 {
+                // stdout redirected into the parent's capture pipe
+                let mut buf = [0u8; 1024];
+                let mut off = 0usize;
+                while off < bytes.len() {
+                    let n = (bytes.len() - off).min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[off..off + n]);
+                    proc::capture_append(cap, &buf[..n]);
+                    off += n;
+                }
+                return val(a2 as i64);
+            }
+            let flags = prim::irq_save();
+            console::write(bytes);
+            prim::irq_restore(flags);
+            val(a2 as i64)
+        }
+        abi::SYS_CONSOLE_READ => console_read(frame, xsave, a1, a2, a3 != 0),
+        abi::SYS_OPEN => {
+            let mut raw = [0u8; 160];
+            let rn = match read_user_str(a1, a2, &mut raw) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            let (name, n) = match resolve_path(idx, &raw[..rn]) {
+                Some(v) => v,
+                None => return val(abi::ERR_INVAL),
+            };
+            let flags = a3;
+            if n == 0 {
+                return val(abi::ERR_INVAL); // root directory
+            }
+            if flags != 0 && fs::is_dir(&name[..n]) {
+                return val(abi::ERR_INVAL);
+            }
+            let file_idx = if flags == 0 {
+                match fs::find(&name[..n]) {
+                    Some(i) => i,
+                    None => return val(abi::ERR_NOENT),
+                }
+            } else {
+                match fs::create(&name[..n]) {
+                    Some(i) => {
+                        if flags == 1 {
+                            if let Some(f) = fs::file_mut(i) {
+                                f.data.clear();
+                            }
+                        }
+                        i
+                    }
+                    None => return val(abi::ERR_NOMEM),
+                }
+            };
+            let writable = flags != 0;
+            match proc::fd_alloc(idx, file_idx, writable) {
+                Some(fd) => {
+                    if flags == 2 {
+                        let len = fs::file_mut(file_idx).map(|f| f.data.len()).unwrap_or(0);
+                        proc::fd_set_pos(idx, fd, len as u64);
+                    }
+                    val(fd)
+                }
+                None => val(abi::ERR_AGAIN),
+            }
+        }
+        abi::SYS_READ => {
+            let fd = match proc::fd_get(idx, a1 as i64) {
+                Some(f) => f,
+                None => return val(abi::ERR_BADF),
+            };
+            if fd.kind == 1 {
+                return console_read(frame, xsave, a2, a3, false);
+            }
+            if fd.kind == 3 {
+                return val(abi::ERR_BADF); // capture pipe is write-only
+            }
+            if !user_ok(a2, a3) {
+                return val(abi::ERR_INVAL);
+            }
+            let file = match fs::file_mut(fd.file_idx as usize) {
+                Some(f) => f,
+                None => return val(abi::ERR_BADF),
+            };
+            if file.kind == fs::KIND_DIR {
+                return val(abi::ERR_INVAL);
+            }
+            let avail = file.data.len().saturating_sub(fd.pos as usize);
+            let n = (a3 as usize).min(avail);
+            for i in 0..n {
+                unsafe {
+                    prim::mmio_write8(a2 + i as u64, file.data[fd.pos as usize + i])
+                };
+            }
+            proc::fd_set_pos(idx, a1 as i64, fd.pos + n as u64);
+            val(n as i64)
+        }
+        abi::SYS_WRITE => {
+            let fd = match proc::fd_get(idx, a1 as i64) {
+                Some(f) => f,
+                None => return val(abi::ERR_BADF),
+            };
+            if fd.kind == 1 || fd.kind == 3 {
+                if !user_ok(a2, a3) {
+                    return val(abi::ERR_INVAL);
+                }
+                let bytes =
+                    unsafe { core::slice::from_raw_parts(a2 as *const u8, a3 as usize) };
+                if fd.kind == 3 {
+                    let mut buf = [0u8; 1024];
+                    let mut off = 0usize;
+                    while off < bytes.len() {
+                        let n = (bytes.len() - off).min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[off..off + n]);
+                        proc::capture_append(fd.file_idx, &buf[..n]);
+                        off += n;
+                    }
+                    return val(a3 as i64);
+                }
+                let flags = prim::irq_save();
+                console::write(bytes);
+                prim::irq_restore(flags);
+                return val(a3 as i64);
+            }
+            if !fd.writable {
+                return val(abi::ERR_BADF);
+            }
+            if !user_ok(a2, a3) {
+                return val(abi::ERR_INVAL);
+            }
+            let file = match fs::file_mut(fd.file_idx as usize) {
+                Some(f) => f,
+                None => return val(abi::ERR_BADF),
+            };
+            let pos = fd.pos as usize;
+            let mut written = 0u64;
+            for i in 0..a3 as usize {
+                if pos + i >= fs::MAX_FILE_LEN {
+                    break;
+                }
+                let b = unsafe { prim::mmio_read8(a2 + i as u64) };
+                if pos + i >= file.data.len() {
+                    while file.data.len() <= pos + i {
+                        file.data.push(0);
+                    }
+                }
+                file.data[pos + i] = b;
+                written += 1;
+            }
+            proc::fd_set_pos(idx, a1 as i64, fd.pos + written);
+            val(written as i64)
+        }
+        abi::SYS_CLOSE => {
+            if proc::fd_close(idx, a1 as i64) {
+                val(0)
+            } else {
+                val(abi::ERR_BADF)
+            }
+        }
+        abi::SYS_LIST => {
+            if !user_ok(a2, 80) {
+                return val(abi::ERR_INVAL);
+            }
+            let index = a1 as usize;
+            let nfiles = fs::count();
+            let mut entry = abi::ListEntry { size: 0, kind: 0, name: [0; 64] };
+            if index < nfiles {
+                let fi = match fs::nth(index) {
+                    Some(i) => i,
+                    None => return val(abi::ERR),
+                };
+                let file = match fs::file_mut(fi) {
+                    Some(f) => f,
+                    None => return val(abi::ERR),
+                };
+                entry.size = file.data.len() as u64;
+                entry.kind = if file.kind == fs::KIND_DIR { 2 } else { 0 };
+                let nm = fs::name_of(file);
+                let take = nm.len().min(63);
+                entry.name[..take].copy_from_slice(&nm[..take]);
+            } else {
+                return val(abi::ERR);
+            }
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    &entry as *const abi::ListEntry as *const u8,
+                    80,
+                )
+            };
+            if write_user(a2, bytes) {
+                val(0)
+            } else {
+                val(abi::ERR_INVAL)
+            }
+        }
+        abi::SYS_REMOVE => {
+            let mut raw = [0u8; 160];
+            let rn = match read_user_str(a1, a2, &mut raw) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            let (name, n) = match resolve_path(idx, &raw[..rn]) {
+                Some(v) => v,
+                None => return val(abi::ERR_INVAL),
+            };
+            if fs::remove(&name[..n]) {
+                val(0)
+            } else {
+                val(abi::ERR_NOENT)
+            }
+        }
+        abi::SYS_SPAWN => {
+            let mut name = [0u8; 64];
+            let mut arg = [0u8; 4096];
+            let n = match read_user_str(a1, a2, &mut name) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            let m = match read_user_str(a3, a4, &mut arg) {
+                Some(m) => m,
+                None => return val(abi::ERR_INVAL),
+            };
+            match proc::spawn(&name[..n], &arg[..m], pid) {
+                Some(child) => val(child as i64),
+                None => val(abi::ERR_NOENT),
+            }
+        }
+        abi::SYS_EXEC => {
+            let mut name = [0u8; 64];
+            let mut arg = [0u8; 4096];
+            let n = match read_user_str(a1, a2, &mut name) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            let m = match read_user_str(a3, a4, &mut arg) {
+                Some(m) => m,
+                None => return val(abi::ERR_INVAL),
+            };
+            // Copy name/arg: exec frees the old address space.
+            let mut name2 = [0u8; 64];
+            let mut arg2 = [0u8; 4096];
+            name2[..n].copy_from_slice(&name[..n]);
+            arg2[..m].copy_from_slice(&arg[..m]);
+            match proc::exec(idx, &name2[..n], &arg2[..m]) {
+                Some((entry, rsp, cr3)) => {
+                    sched::exec_reset(frame, entry, rsp, cr3, &name2[..n]);
+                    SysResult::Switched(TrapResult { frame, xsave })
+                }
+                None => val(abi::ERR_NOENT),
+            }
+        }
+        abi::SYS_WAIT => {
+            let child = a1 as i32;
+            if let Some(code) = proc::collect_child(pid, child) {
+                return val(code as i64);
+            }
+            if !proc::child_exists(pid, child) {
+                return val(abi::ERR_NOENT);
+            }
+            SysResult::Switched(sched::block_child(frame, xsave, child))
+        }
+        abi::SYS_GETPID => val(pid as i64),
+        abi::SYS_THREAD_CREATE => {
+            let (stack_va, stack_len, stack_top) = match proc::alloc_thread_stack(idx) {
+                Some(v) => v,
+                None => return val(abi::ERR_NOMEM),
+            };
+            // return address = exit trampoline at stack top - 8
+            let rsp = stack_top - 8;
+            unsafe { prim::mmio_write64(rsp, a3) };
+            let name = proc::proc_name(idx);
+            match sched::task_create_user(
+                a1,
+                rsp,
+                a2,
+                idx,
+                pid,
+                proc::proc_cr3(idx),
+                &name,
+                stack_va,
+                stack_len,
+                false,
+            ) {
+                Some(tid) => val(tid as i64),
+                None => {
+                    proc::free_mapping(idx, stack_va, stack_len);
+                    val(abi::ERR_AGAIN)
+                }
+            }
+        }
+        abi::SYS_THREAD_JOIN => {
+            let tid = a1 as i32;
+            if let Some(code) = sched::collect_thread(tid) {
+                return val(code as i64);
+            }
+            if !sched::thread_exists(tid) {
+                return val(abi::ERR_NOENT);
+            }
+            SysResult::Switched(sched::block_join(frame, xsave, tid))
+        }
+        abi::SYS_YIELD => SysResult::Switched(sched::yield_syscall(frame, xsave)),
+        abi::SYS_SLEEP_MS => sleep_block(frame, xsave, a1),
+        abi::SYS_TIME_MS => val(sched::uptime_ms() as i64),
+        abi::SYS_DATE => {
+            if !user_ok(a1, 48) {
+                return val(abi::ERR_INVAL);
+            }
+            let d = irq::rtc_read();
+            for i in 0..6 {
+                write_user_u64(a1 + (i as u64) * 8, d[i] as u64);
+            }
+            val(0)
+        }
+        abi::SYS_MEM_INFO => {
+            if !user_ok(a1, 40) {
+                return val(abi::ERR_INVAL);
+            }
+            let (regions, slots, largest) = mem::region_stats();
+            write_user_u64(a1, mem::total_bytes());
+            write_user_u64(a1 + 8, mem::used_bytes());
+            write_user_u64(a1 + 16, regions as u64);
+            write_user_u64(a1 + 24, slots as u64);
+            write_user_u64(a1 + 32, largest);
+            val(0)
+        }
+        abi::SYS_PS => {
+            if !user_ok(a2, 64) {
+                return val(abi::ERR_INVAL);
+            }
+            let mut infos: [sched::TaskInfo; 64] = [const {
+                sched::TaskInfo {
+                    tid: 0,
+                    pid: 0,
+                    ring: 0,
+                    cpu_ms: 0,
+                    state: "",
+                    name: [0; 24],
+                }
+            }; 64];
+            let n = sched::task_list(&mut infos);
+            if a1 as usize >= n {
+                return val(abi::ERR);
+            }
+            let info = &infos[a1 as usize];
+            let mut entry = abi::PsEntry {
+                tid: info.tid as i64,
+                pid: info.pid as i64,
+                ring: info.ring,
+                cpu_ms: info.cpu_ms,
+                state: [0; 8],
+                name: info.name,
+            };
+            let st = info.state.as_bytes();
+            entry.state[..st.len()].copy_from_slice(st);
+            let bytes = unsafe {
+                core::slice::from_raw_parts(&entry as *const abi::PsEntry as *const u8, 64)
+            };
+            if write_user(a2, bytes) {
+                val(0)
+            } else {
+                val(abi::ERR_INVAL)
+            }
+        }
+        abi::SYS_SYSINFO => {
+            if !user_ok(a1, 96) {
+                return val(abi::ERR_INVAL);
+            }
+            write_user_u64(a1, mem::total_bytes());
+            write_user_u64(a1 + 8, sched::uptime_ms());
+            write_user_u64(a1 + 16, sched::task_count() as u64);
+            write_user_u64(a1 + 24, prim::kernel_end());
+            // CPU brand string via cpuid, NUL-filtered by the caller
+            let mut brand = [0u8; 64];
+            let mut pos = 0usize;
+            for leaf in [0x8000_0002u32, 0x8000_0003, 0x8000_0004] {
+                for v in prim::cpuid(leaf, 0) {
+                    brand[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                    pos += 4;
+                }
+            }
+            write_user(a1 + 32, &brand);
+            val(0)
+        }
+        abi::SYS_POWER => {
+            if a1 == 1 {
+                power::reboot();
+            } else {
+                power::shutdown();
+            }
+        }
+        abi::SYS_FB_ACQUIRE => {
+            if !user_ok(a1, 32) {
+                return val(abi::ERR_INVAL);
+            }
+            console::suspend();
+            match gfx::vbe_init(800, 600) {
+                Some(fb) => {
+                    let len = (fb.pitch * fb.height) as u64;
+                    if proc::map_device(idx, proc::FB_VA, fb.addr, len).is_none() {
+                        gfx::vbe_disable();
+                        console::restore();
+                        return val(abi::ERR_NOMEM);
+                    }
+                    write_user_u64(a1, proc::FB_VA);
+                    write_user_u64(a1 + 8, fb.width as u64);
+                    write_user_u64(a1 + 16, fb.height as u64);
+                    write_user_u64(a1 + 24, fb.pitch as u64);
+                    val(0)
+                }
+                None => {
+                    console::restore();
+                    val(abi::ERR_NOENT)
+                }
+            }
+        }
+        abi::SYS_FB_RELEASE => {
+            gfx::vbe_disable();
+            console::restore();
+            proc::free_mapping(idx, proc::FB_VA, 800 * 600 * 4);
+            val(0)
+        }
+        abi::SYS_GETSPECIFIC => val(sched::getspecific(a1 as u32) as i64),
+        abi::SYS_SETSPECIFIC => {
+            sched::setspecific(a1 as u32, a2 as usize);
+            val(0)
+        }
+        abi::SYS_KEY_CREATE => match proc::key_create(idx) {
+            Some(k) => val(k as i64),
+            None => val(abi::ERR_AGAIN),
+        },
+        abi::SYS_THREAD_SELF => val(sched::current_tid() as i64),
+        abi::SYS_THREAD_DETACH => {
+            sched::set_detached(a1 as i32);
+            val(0)
+        }
+        abi::SYS_MEM_ALLOC => match proc::mem_alloc(idx, a1) {
+            Some(va) => val(va as i64),
+            None => val(abi::ERR_NOMEM),
+        },
+        abi::SYS_MEM_FREE => {
+            proc::free_mapping(idx, a1, a2);
+            val(0)
+        }
+        abi::SYS_POLL_KEY => {
+            if !user_ok(a1, 1) {
+                return val(abi::ERR_INVAL);
+            }
+            match console::input_try_pop() {
+                Some(ch) => {
+                    unsafe { prim::mmio_write8(a1, ch) };
+                    val(1)
+                }
+                None => val(0),
+            }
+        }
+        abi::SYS_RAW_MODE => {
+            console::set_raw(a1 != 0);
+            val(0)
+        }
+        abi::SYS_NET_INFO => {
+            if !user_ok(a1, 56) {
+                return val(abi::ERR_INVAL);
+            }
+            let info = net::info();
+            let mut mac = 0u64;
+            for i in 0..6 {
+                mac |= (info.mac[i] as u64) << (8 * i);
+            }
+            write_user_u64(a1, info.present as u64);
+            write_user_u64(a1 + 8, mac);
+            write_user_u64(a1 + 16, info.ip as u64);
+            write_user_u64(a1 + 24, info.mask as u64);
+            write_user_u64(a1 + 32, info.gw as u64);
+            write_user_u64(a1 + 40, info.dns as u64);
+            write_user_u64(a1 + 48, info.dhcp as u64);
+            if info.present { val(0) } else { val(abi::ERR_NOENT) }
+        }
+        abi::SYS_NET_PING => val(net::ping(a1 as u32, a2.min(10000))),
+        abi::SYS_NET_RESOLVE => {
+            let mut name = [0u8; 200];
+            let n = match read_user_str(a1, a2, &mut name) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            if !user_ok(a3, 8) {
+                return val(abi::ERR_INVAL);
+            }
+            let ip = net::resolve(&name[..n]);
+            if ip < 0 {
+                val(abi::ERR_NOENT)
+            } else {
+                write_user_u64(a3, ip as u64);
+                val(0)
+            }
+        }
+        abi::SYS_TCP_CONNECT => val(net::tcp_connect(a1 as u32, a2 as u16, pid)),
+        abi::SYS_TCP_SEND => {
+            if a3 > 16384 || !user_ok(a2, a3) {
+                return val(abi::ERR_INVAL);
+            }
+            let bytes =
+                unsafe { core::slice::from_raw_parts(a2 as *const u8, a3 as usize) };
+            let mut buf = [0u8; 4096];
+            let mut sent = 0i64;
+            let mut off = 0usize;
+            while off < bytes.len() {
+                let chunk = (bytes.len() - off).min(buf.len());
+                buf[..chunk].copy_from_slice(&bytes[off..off + chunk]);
+                let r = net::tcp_send(a1 as i64, &buf[..chunk]);
+                if r < 0 {
+                    return val(if sent > 0 { sent } else { r });
+                }
+                sent += r;
+                off += chunk;
+                if (r as usize) < chunk {
+                    break;
+                }
+            }
+            val(sent)
+        }
+        abi::SYS_TCP_RECV => {
+            if a3 > 16384 || !user_ok(a2, a3) {
+                return val(abi::ERR_INVAL);
+            }
+            let mut buf = [0u8; 4096];
+            let want = (a3 as usize).min(buf.len());
+            let r = net::tcp_recv(a1 as i64, &mut buf[..want], a4.min(30000));
+            if r > 0 && !write_user(a2, &buf[..r as usize]) {
+                return val(abi::ERR_INVAL);
+            }
+            val(r)
+        }
+        abi::SYS_TCP_CLOSE => val(net::tcp_close(a1 as i64)),
+        abi::SYS_NET_RESOLVE_AT => {
+            let mut name = [0u8; 200];
+            let n = match read_user_str(a1, a2, &mut name) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            if !user_ok(a3, 8) {
+                return val(abi::ERR_INVAL);
+            }
+            let ip = net::resolve_at_port(&name[..n], a4 as u32, if a5 == 0 { 53 } else { a5 as u16 });
+            if ip < 0 {
+                val(abi::ERR_NOENT)
+            } else {
+                write_user_u64(a3, ip as u64);
+                val(0)
+            }
+        }
+        abi::SYS_NET_DHCP => {
+            if net::dhcp() { val(0) } else { val(abi::ERR) }
+        }
+        abi::SYS_RANDOM => {
+            // CSPRNG for TLS: rdrand words into the user buffer.
+            if a2 > 4096 || !user_ok(a1, a2) {
+                return val(abi::ERR_INVAL);
+            }
+            let mut buf = [0u8; 4096];
+            let mut off = 0usize;
+            while off < a2 as usize {
+                let w = prim::rdrand().to_le_bytes();
+                let n = (a2 as usize - off).min(8);
+                buf[off..off + n].copy_from_slice(&w[..n]);
+                off += n;
+            }
+            if !write_user(a1, &buf[..a2 as usize]) {
+                return val(abi::ERR_INVAL);
+            }
+            val(a2 as i64)
+        }
+        abi::SYS_SPAWN_CAPTURE => {
+            let mut name = [0u8; 64];
+            let mut arg = [0u8; 4096];
+            let n = match read_user_str(a1, a2, &mut name) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            let m = match read_user_str(a3, a4, &mut arg) {
+                Some(m) => m,
+                None => return val(abi::ERR_INVAL),
+            };
+            match proc::spawn_capture(&name[..n], &arg[..m], pid) {
+                Some(child) => val(child as i64),
+                None => val(abi::ERR_AGAIN),
+            }
+        }
+        abi::SYS_CAPTURE_READ => {
+            if a3 > 65536 || !user_ok(a2, a3) {
+                return val(abi::ERR_INVAL);
+            }
+            let out =
+                unsafe { core::slice::from_raw_parts_mut(a2 as *mut u8, a3 as usize) };
+            match proc::capture_take(pid, a1 as i32, out) {
+                Some((n, _total)) => val(n as i64),
+                None => val(abi::ERR_NOENT),
+            }
+        }
+        abi::SYS_CHDIR => {
+            let mut raw = [0u8; 160];
+            let rn = match read_user_str(a1, a2, &mut raw) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            let (name, n) = match resolve_path(idx, &raw[..rn]) {
+                Some(v) => v,
+                None => return val(abi::ERR_INVAL),
+            };
+            if fs::is_dir(&name[..n]) {
+                proc::set_cwd(idx, &name[..n]);
+                val(0)
+            } else {
+                val(abi::ERR_NOENT)
+            }
+        }
+        abi::SYS_GETCWD => {
+            let (cwd, cwd_len) = proc::proc_cwd(idx);
+            let n = cwd_len.min(a2 as usize);
+            if !user_ok(a1, n as u64) {
+                return val(abi::ERR_INVAL);
+            }
+            if write_user(a1, &cwd[..n]) {
+                val(cwd_len as i64)
+            } else {
+                val(abi::ERR_INVAL)
+            }
+        }
+        abi::SYS_KILL => {
+            let target = a1 as i32;
+            if !proc::child_exists(pid, target) {
+                return val(abi::ERR_NOENT);
+            }
+            proc::kill_tree(target, a2 as i32, pid);
+            val(0)
+        }
+        abi::SYS_MKDIR => {
+            let mut raw = [0u8; 160];
+            let rn = match read_user_str(a1, a2, &mut raw) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            let (name, n) = match resolve_path(idx, &raw[..rn]) {
+                Some(v) => v,
+                None => return val(abi::ERR_INVAL),
+            };
+            if fs::mkdir(&name[..n]) {
+                val(0)
+            } else {
+                val(abi::ERR)
+            }
+        }
+        abi::SYS_STAT => {
+            let mut raw = [0u8; 160];
+            let rn = match read_user_str(a1, a2, &mut raw) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            let (name, n) = match resolve_path(idx, &raw[..rn]) {
+                Some(v) => v,
+                None => return val(abi::ERR_INVAL),
+            };
+            if !user_ok(a3, 16) {
+                return val(abi::ERR_INVAL);
+            }
+            if n == 0 {
+                write_user_u64(a3, 1);
+                write_user_u64(a3 + 8, 0);
+                return val(0);
+            }
+            match fs::find(&name[..n]) {
+                Some(fi) => {
+                    let f = fs::file_mut(fi).unwrap();
+                    write_user_u64(a3, f.kind as u64);
+                    write_user_u64(a3 + 8, f.data.len() as u64);
+                    val(0)
+                }
+                None => val(abi::ERR_NOENT),
+            }
+        }
+        abi::SYS_LIST2 => {
+            if !user_ok(a2, 144) {
+                return val(abi::ERR_INVAL);
+            }
+            let index = a1 as usize;
+            let nfiles = fs::count();
+            let mut entry =
+                abi::ListEntry2 { size: 0, kind: 0, name: [0; 128] };
+            if index < nfiles {
+                let fi = match fs::nth(index) {
+                    Some(i) => i,
+                    None => return val(abi::ERR),
+                };
+                let file = match fs::file_mut(fi) {
+                    Some(f) => f,
+                    None => return val(abi::ERR),
+                };
+                entry.size = file.data.len() as u64;
+                entry.kind = if file.kind == fs::KIND_DIR { 2 } else { 0 };
+                let nm = fs::name_of(file);
+                entry.name[..nm.len()].copy_from_slice(nm);
+            } else {
+                return val(abi::ERR);
+            }
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    &entry as *const abi::ListEntry2 as *const u8,
+                    144,
+                )
+            };
+            if write_user(a2, bytes) {
+                val(0)
+            } else {
+                val(abi::ERR_INVAL)
+            }
+        }
+        abi::SYS_WAIT_TIMEOUT => {
+            let child = a1 as i32;
+            if let Some(code) = proc::collect_child(pid, child) {
+                sched::clear_wait_deadline();
+                return val(code as i64);
+            }
+            if !proc::child_exists(pid, child) {
+                sched::clear_wait_deadline();
+                return val(abi::ERR_NOENT);
+            }
+            let now = sched::ticks();
+            let mut deadline = sched::wait_deadline();
+            if deadline == 0 {
+                deadline = now + (a2 + 9) / 10;
+            }
+            if now >= deadline {
+                sched::clear_wait_deadline();
+                return val(abi::ERR_AGAIN);
+            }
+            SysResult::Switched(sched::block_child_timeout(
+                frame, xsave, child, deadline,
+            ))
+        }
+        abi::SYS_RENAME => {
+            let mut raw_from = [0u8; 160];
+            let mut raw_to = [0u8; 160];
+            let fn_ = match read_user_str(a1, a2, &mut raw_from) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            let tn = match read_user_str(a3, a4, &mut raw_to) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            let (from, flen) = match resolve_path(idx, &raw_from[..fn_]) {
+                Some(v) => v,
+                None => return val(abi::ERR_INVAL),
+            };
+            let (to, tlen) = match resolve_path(idx, &raw_to[..tn]) {
+                Some(v) => v,
+                None => return val(abi::ERR_INVAL),
+            };
+            if fs::rename(&from[..flen], &to[..tlen]) {
+                val(0)
+            } else {
+                val(abi::ERR)
+            }
+        }
+        abi::SYS_ISATTY => {
+            // fd 0/1/2 are the console unless stdout/stderr are
+            // redirected into a capture pipe (pi tool results).
+            let captured = proc::proc_capture(idx) >= 0;
+            if a1 <= 2 && !captured {
+                val(1)
+            } else {
+                val(0)
+            }
+        }
+        _ => val(abi::ERR_NOSYS),
+    }
+}
+
+// ---------------- compatibility slots ----------------
+fn compat(
+    frame: *mut Frame,
+    xsave: *mut u8,
+    ring3: bool,
+    num: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> SysResult {
+    match num {
+        9 => {
+            // mmap (map_pages intrinsic): anonymous only
+            if a5 != u64::MAX {
+                return val(abi::ERR_NOMEM);
+            }
+            if ring3 {
+                let idx = sched::current_proc_idx() as usize;
+                if a4 & 0x10 != 0 {
+                    // MAP_FIXED inside the user window
+                    if a1 < proc::USER_BASE || a1 + a2 > proc::USER_END {
+                        return val(abi::ERR_NOMEM);
+                    }
+                    match proc::map_fixed(idx, a1, a2) {
+                        Some(_) => val(a1 as i64),
+                        None => val(abi::ERR_NOMEM),
+                    }
+                } else {
+                    match proc::mem_alloc(idx, a2) {
+                        Some(va) => val(va as i64),
+                        None => val(abi::ERR_NOMEM),
+                    }
+                }
+            } else {
+                match mem::mmap(a1, a2, a4) {
+                    Some(addr) => val(addr as i64),
+                    None => val(abi::ERR_NOMEM),
+                }
+            }
+        }
+        11 => {
+            // munmap (unmap_pages intrinsic)
+            if ring3 {
+                let idx = sched::current_proc_idx() as usize;
+                proc::free_mapping(idx, a1, a2);
+            } else {
+                mem::munmap(a1, a2);
+            }
+            val(0)
+        }
+        25 => {
+            // mremap (remap_pages intrinsic): alloc-copy-free
+            let new_len = a3;
+            if ring3 {
+                let idx = sched::current_proc_idx() as usize;
+                if !user_ok(a1, a2) {
+                    return val(abi::ERR_NOMEM);
+                }
+                match proc::mem_alloc(idx, new_len) {
+                    Some(va) => {
+                        let n = a2.min(new_len);
+                        for i in 0..n {
+                            unsafe {
+                                prim::mmio_write8(va + i, prim::mmio_read8(a1 + i))
+                            };
+                        }
+                        proc::free_mapping(idx, a1, a2);
+                        val(va as i64)
+                    }
+                    None => val(abi::ERR_NOMEM),
+                }
+            } else {
+                match mem::mmap(0, new_len, 0x22) {
+                    Some(addr) => {
+                        let n = a2.min(new_len);
+                        for i in 0..n {
+                            unsafe {
+                                prim::mmio_write8(addr + i, prim::mmio_read8(a1 + i))
+                            };
+                        }
+                        mem::munmap(a1, a2);
+                        val(addr as i64)
+                    }
+                    None => val(abi::ERR_NOMEM),
+                }
+            }
+        }
+        13 => val(0), // rt_sigaction (runtime startup)
+        14 => {
+            // rt_sigprocmask: runtime probes how<=2, sigsetsize=8
+            if a1 > 2 || a4 != 8 {
+                val(abi::ERR_INVAL)
+            } else {
+                val(0)
+            }
+        }
+        97 => {
+            // getrlimit: RLIMIT_STACK = 8 MiB, others unlimited
+            let buf = a2;
+            if ring3 && !user_ok(buf, 16) {
+                return val(abi::ERR_INVAL);
+            }
+            let cur = if a1 == 3 { 8 * 1024 * 1024 } else { u64::MAX };
+            write_user_u64(buf, cur);
+            write_user_u64(buf + 8, u64::MAX);
+            val(0)
+        }
+        99 => {
+            // sysinfo: uptime/totalram/freeram/mem_unit fields the
+            // runtime reads; rest zero.
+            let buf = a1;
+            if ring3 && !user_ok(buf, 112) {
+                return val(abi::ERR_INVAL);
+            }
+            for i in 0..112u64 {
+                unsafe { prim::mmio_write8(buf + i, 0) };
+            }
+            write_user_u64(buf, sched::ticks() / 100);
+            write_user_u64(buf + 32, mem::total_bytes());
+            write_user_u64(
+                buf + 40,
+                mem::total_bytes().saturating_sub(mem::used_bytes()),
+            );
+            unsafe { prim::mmio_write32(buf + 104, 1) };
+            val(0)
+        }
+        202 => sys_futex(frame, xsave, ring3, a1, a2 as i64, a3 as u32, a4),
+        _ => val(abi::ERR_NOSYS),
+    }
+}
+
+fn syscall(
+    frame: *mut Frame,
+    xsave: *mut u8,
+    ring3: bool,
+    num: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> SysResult {
+    if num >= 4096 {
+        if ring3 {
+            native(frame, xsave, num, a1, a2, a3, a4, a5)
+        } else {
+            val(abi::ERR_NOSYS)
+        }
+    } else {
+        compat(frame, xsave, ring3, num, a1, a2, a3, a4, a5)
+    }
+}

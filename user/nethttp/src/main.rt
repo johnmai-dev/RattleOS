@@ -1,0 +1,120 @@
+// nethttp: DNS-resolve a host, TCP-connect, HTTP/1.0 GET, print
+// the response. Usage: run nethttp [host[:port][/path]]
+// Default: example.com:80/ . Plain HTTP only; RattleOS has no TLS.
+#![dialect(Rust)]
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+fn main() {
+    let mut arg = [0u8; 200];
+    let mut arglen = 0usize;
+    if rt::argc() > 1 {
+        arglen = rt::arg_copy(1, &mut arg);
+    }
+    let spec: &[u8] = if arglen > 0 { &arg[..arglen] } else { b"example.com" };
+
+    // Split host[:port][/path]
+    let mut host_end = spec.len();
+    let mut port: u16 = 80;
+    let mut path: &[u8] = b"/";
+    let mut i = 0;
+    while i < spec.len() {
+        if spec[i] == b':' {
+            host_end = i;
+            let mut p: u32 = 0;
+            let mut j = i + 1;
+            while j < spec.len() && spec[j].is_ascii_digit() {
+                p = p * 10 + (spec[j] - b'0') as u32;
+                j += 1;
+            }
+            if p > 0 && p < 65536 {
+                port = p as u16;
+            }
+            if j < spec.len() && spec[j] == b'/' {
+                path = &spec[j..];
+            }
+            break;
+        }
+        if spec[i] == b'/' {
+            host_end = i;
+            path = &spec[i..];
+            break;
+        }
+        i += 1;
+    }
+    let host = &spec[..host_end];
+    let host_str = core::str::from_utf8(host).unwrap_or("");
+
+    rt::print("resolving ");
+    rt::write_bytes(host);
+    rt::println(" ...");
+    let ip = match rt::net_resolve(host_str) {
+        Some(ip) => ip,
+        None => {
+            rt::println("nethttp: DNS failed");
+            rt::exit(1);
+        }
+    };
+    rt::print("dns: ");
+    rt::write_bytes(host);
+    rt::print(" = ");
+    rt::print_ip(ip);
+    rt::print("\nconnecting ");
+    rt::print_ip(ip);
+    rt::print(":");
+    rt::print_u64(port as u64);
+    rt::println(" ...");
+    let sock = rt::tcp_connect(ip, port);
+    if sock < 0 {
+        rt::print("nethttp: connect failed err=");
+        rt::print_i64(sock);
+        rt::print("\n");
+        rt::exit(1);
+    }
+    rt::println("connected");
+
+    // Build request: GET <path> HTTP/1.0\r\nHost: <host>\r\n\r\n
+    let mut req = [0u8; 512];
+    let mut o = 0usize;
+    let mut push = |req: &mut [u8; 512], o: &mut usize, bytes: &[u8]| {
+        req[*o..*o + bytes.len()].copy_from_slice(bytes);
+        *o += bytes.len();
+    };
+    push(&mut req, &mut o, b"GET ");
+    push(&mut req, &mut o, path);
+    push(&mut req, &mut o, b" HTTP/1.0\r\nHost: ");
+    push(&mut req, &mut o, host);
+    push(&mut req, &mut o, b"\r\nConnection: close\r\n\r\n");
+    let sent = rt::tcp_send(sock, &req[..o]);
+    if sent < 0 {
+        rt::println("nethttp: send failed");
+        rt::tcp_close(sock);
+        rt::exit(1);
+    }
+
+    let mut total = 0usize;
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = rt::tcp_recv(sock, &mut buf, 5000);
+        if n > 0 {
+            rt::write_bytes(&buf[..n as usize]);
+            total += n as usize;
+        } else if n == 0 {
+            break;
+        } else if n == -11 {
+            rt::println("\nnethttp: recv timeout");
+            break;
+        } else {
+            rt::print("\nnethttp: recv err=");
+            rt::print_i64(n);
+            rt::print("\n");
+            break;
+        }
+    }
+    rt::tcp_close(sock);
+    rt::print("\nnethttp: ");
+    rt::print_u64(total as u64);
+    rt::println(" bytes received");
+    rt::exit(if total > 0 { 0 } else { 1 });
+}

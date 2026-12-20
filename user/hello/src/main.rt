@@ -1,0 +1,19 @@
+// hello: smallest RattleOS user program. Ring 3, native syscalls via
+// rattleos-rt, no std.
+#![dialect(Rust)]
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+fn main() {
+    rt::print("hello from ring3 pid=");
+    rt::print_i64(rt::getpid());
+    if rt::argc() > 1 {
+        rt::print(" arg=");
+        let mut buf = [0u8; 128];
+        let n = rt::arg_copy(1, &mut buf);
+        rt::write_bytes(&buf[..n]);
+    }
+    rt::print("\n");
+    rt::exit(0);
+}

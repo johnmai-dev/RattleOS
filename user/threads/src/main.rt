@@ -1,0 +1,37 @@
+// threads: native thread_create/join demo in ring3.
+#![dialect(Rust)]
+
+use core::cell::UnsafeCell;
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+struct Results(UnsafeCell<[u64; 4]>);
+unsafe impl Sync for Results {}
+static RESULTS: Results = Results(UnsafeCell::new([0; 4]));
+
+extern "C" fn worker(arg: u64) {
+    let i = arg as usize;
+    let mut sum: u64 = 0;
+    for n in 0..200_000u64 {
+        sum = sum.wrapping_add(n ^ (i as u64));
+    }
+    unsafe { (*RESULTS.0.get())[i] = sum };
+}
+
+fn main() {
+    let entry = unsafe { core::mem::transmute::<extern "C" fn(u64), u64>(worker) };
+    let mut tids = [0i64; 4];
+    for i in 0..4 {
+        tids[i] = rt::thread_create(entry, i as u64);
+    }
+    for i in 0..4 {
+        rt::thread_join(tids[i]);
+        rt::print("thread ");
+        rt::print_u64(i as u64);
+        rt::print(" sum=");
+        rt::print_u64(unsafe { (*RESULTS.0.get())[i] });
+        rt::print("\n");
+    }
+    rt::exit(0);
+}

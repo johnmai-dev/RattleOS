@@ -1,0 +1,367 @@
+// Physical memory: multiboot info, page bitmap allocator (bottom-up
+// from the arena) and mmap regions (top-down, so the two allocators
+// only meet if memory is truly exhausted). Identity mapped throughout.
+#![dialect(Rust)]
+
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::prim;
+
+pub const STACK_BASE: u64 = 0x1800000; // 24 MiB
+pub const STACK_TOP: u64 = 0x2000000; // 32 MiB, main task stack
+pub const ARENA_BASE: u64 = 0x2000000; // 32 MiB
+const PAGE: u64 = 4096;
+const MAX_PAGES: usize = 512 * 1024; // bitmap covers 2 GiB of arena
+
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+struct Mem {
+    ram_end: u64,
+    arena_pages: usize,
+    used_pages: usize,
+    bitmap: [u8; MAX_PAGES / 8],
+    regions: [Region; 1024],
+}
+
+#[derive(Clone, Copy)]
+struct Region {
+    addr: u64,
+    size: u64,
+    used: bool,
+}
+
+struct MemCell(UnsafeCell<Mem>);
+unsafe impl Sync for MemCell {}
+static MEM: MemCell = MemCell(UnsafeCell::new(Mem {
+    ram_end: 0,
+    arena_pages: 0,
+    used_pages: 0,
+    bitmap: [0; MAX_PAGES / 8],
+    regions: [Region { addr: 0, size: 0, used: false }; 1024],
+}));
+
+fn mem() -> &'static mut Mem {
+    unsafe { &mut *MEM.0.get() }
+}
+
+/// RAM end from multiboot mem_upper (KiB above 1 MiB), capped at 4 GiB.
+pub fn ram_end() -> u64 {
+    let info = prim::mb_info();
+    if info == 0 || prim::mb_magic() != 0x2badb002 {
+        return 512 << 20;
+    }
+    unsafe {
+        let flags = prim::mmio_read32(info);
+        if flags & 1 == 0 {
+            return 512 << 20;
+        }
+        let mem_upper = prim::mmio_read32(info + 8) as u64; // KiB
+        let end = (1 << 20) + mem_upper * 1024;
+        end.min(0xf0000000)
+    }
+}
+
+pub fn init() {
+    if INITIALIZED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let m = mem();
+    m.ram_end = ram_end().max(ARENA_BASE + (16 << 20));
+    let arena_end = m.ram_end.min(ARENA_BASE + (MAX_PAGES as u64) * PAGE);
+    m.arena_pages = ((arena_end - ARENA_BASE) / PAGE) as usize;
+    // early-boot mmap allocations live at the very top of RAM
+    let early_top = prim::early_mmap_top();
+    let region_top = if early_top > ARENA_BASE && early_top <= m.ram_end {
+        early_top
+    } else {
+        m.ram_end
+    };
+    m.regions[0] = Region {
+        addr: ARENA_BASE,
+        size: region_top - ARENA_BASE,
+        used: false,
+    };
+}
+
+fn zero_mem(addr: u64, len: u64) {
+    let mut i = 0u64;
+    while i + 8 <= len {
+        unsafe { prim::mmio_write64(addr + i, 0) };
+        i += 8;
+    }
+    while i < len {
+        unsafe { prim::mmio_write8(addr + i, 0) };
+        i += 1;
+    }
+}
+
+fn ensure_init() {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        init();
+    }
+}
+
+pub fn total_bytes() -> u64 {
+    ensure_init();
+    mem().ram_end
+}
+
+pub fn region_stats() -> (usize, usize, u64) {
+    ensure_init();
+    let m = mem();
+    let mut used = 0usize;
+    let mut free_slots = 0usize;
+    let mut largest = 0u64;
+    for r in m.regions.iter() {
+        if r.size == 0 {
+            free_slots += 1;
+        } else if r.used {
+            used += 1;
+        } else if r.size > largest {
+            largest = r.size;
+        }
+    }
+    (used, free_slots, largest)
+}
+
+pub fn used_bytes() -> u64 {
+    ensure_init();
+    let m = mem();
+    let kernel = prim::kernel_end().saturating_sub(0x100000);
+    let mut mmap_used = 0u64;
+    for r in m.regions.iter() {
+        if r.used {
+            mmap_used += r.size;
+        }
+    }
+    kernel + (STACK_TOP - STACK_BASE) + (m.used_pages as u64) * PAGE + mmap_used
+}
+
+fn page_used(m: &Mem, i: usize) -> bool {
+    m.bitmap[i / 8] & (1 << (i % 8)) != 0
+}
+fn page_mark(m: &mut Mem, i: usize, used: bool) {
+    if used {
+        m.bitmap[i / 8] |= 1 << (i % 8);
+    } else {
+        m.bitmap[i / 8] &= !(1 << (i % 8));
+    }
+}
+
+/// Allocate `pages` contiguous zeroed pages. Returns physical address.
+pub fn page_alloc(pages: usize) -> Option<u64> {
+    ensure_init();
+    if pages == 0 {
+        return None;
+    }
+    let flags = prim::irq_save();
+    let m = mem();
+    let mut run = 0usize;
+    let mut start = 0usize;
+    let mut result = None;
+    for i in 0..m.arena_pages {
+        if !page_used(m, i) {
+            if run == 0 {
+                start = i;
+            }
+            run += 1;
+            if run == pages {
+                for j in start..start + pages {
+                    page_mark(m, j, true);
+                }
+                m.used_pages += pages;
+                result = Some(ARENA_BASE + (start as u64) * PAGE);
+                break;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    prim::irq_restore(flags);
+    if let Some(addr) = result {
+        zero_mem(addr, pages as u64 * PAGE);
+    }
+    result
+}
+
+pub fn page_free(addr: u64, pages: usize) {
+    if addr < ARENA_BASE {
+        return;
+    }
+    let flags = prim::irq_save();
+    let m = mem();
+    let start = ((addr - ARENA_BASE) / PAGE) as usize;
+    for j in start..(start + pages).min(m.arena_pages) {
+        if page_used(m, j) {
+            page_mark(m, j, false);
+            m.used_pages -= 1;
+        }
+    }
+    prim::irq_restore(flags);
+}
+
+// ---------------- mmap regions ----------------
+fn region_slot(m: &mut Mem) -> Option<usize> {
+    m.regions.iter().position(|r| r.size == 0)
+}
+
+fn coalesce(m: &mut Mem) {
+    // Merge adjacent free regions until stable.
+    loop {
+        let mut merged = false;
+        for i in 0..m.regions.len() {
+            let a = m.regions[i];
+            if a.size == 0 || a.used {
+                continue;
+            }
+            for j in 0..m.regions.len() {
+                if i == j {
+                    continue;
+                }
+                let b = m.regions[j];
+                if b.size == 0 || b.used {
+                    continue;
+                }
+                if a.addr + a.size == b.addr {
+                    m.regions[i].size += b.size;
+                    m.regions[j] = Region { addr: 0, size: 0, used: false };
+                    merged = true;
+                    break;
+                }
+            }
+            if merged {
+                break;
+            }
+        }
+        if !merged {
+            break;
+        }
+    }
+}
+
+/// mmap for the Rattle runtime/std heap. Anonymous only; MAP_FIXED
+/// honoured inside the arena. Returns address or None (ENOMEM).
+pub fn mmap(addr: u64, len: u64, flags: u64) -> Option<u64> {
+    ensure_init();
+    let len = (len + PAGE - 1) & !(PAGE - 1);
+    if len == 0 {
+        return None;
+    }
+    let irq = prim::irq_save();
+    let m = mem();
+    let mut result = None;
+    if flags & 0x10 != 0 {
+        // MAP_FIXED
+        if addr >= ARENA_BASE && addr + len <= m.ram_end {
+            for i in 0..m.regions.len() {
+                let r = m.regions[i];
+                if r.size == 0 || r.used {
+                    continue;
+                }
+                let (r0, r1) = (r.addr, r.addr + r.size);
+                if addr >= r0 && addr + len <= r1 {
+                    if addr == r0 && len == r.size {
+                        m.regions[i].used = true;
+                        result = Some(addr);
+                    } else if let Some(j) = region_slot(m) {
+                        m.regions[i] = Region {
+                            addr: addr + len,
+                            size: r1 - addr - len,
+                            used: false,
+                        };
+                        m.regions[j] = Region { addr, size: len, used: true };
+                        if addr > r0 {
+                            if let Some(k) = region_slot(m) {
+                                m.regions[k] = Region {
+                                    addr: r0,
+                                    size: addr - r0,
+                                    used: false,
+                                };
+                            }
+                        }
+                        result = Some(addr);
+                    }
+                    break;
+                }
+            }
+        }
+    } else {
+        // highest free region, carved from its top
+        let mut best: Option<usize> = None;
+        for i in 0..m.regions.len() {
+            let r = m.regions[i];
+            if !r.used && r.size >= len {
+                if best.map_or(true, |b| r.addr > m.regions[b].addr) {
+                    best = Some(i);
+                }
+            }
+        }
+        if let Some(i) = best {
+            if m.regions[i].size == len {
+                m.regions[i].used = true;
+                result = Some(m.regions[i].addr);
+            } else if let Some(j) = region_slot(m) {
+                let top = m.regions[i].addr + m.regions[i].size;
+                let result_addr = top - len;
+                m.regions[i].size -= len;
+                m.regions[j] = Region { addr: result_addr, size: len, used: true };
+                result = Some(result_addr);
+            }
+        }
+    }
+    prim::irq_restore(irq);
+    if let Some(a) = result {
+        zero_mem(a, len);
+    }
+    result
+}
+
+pub fn munmap(addr: u64, len: u64) {
+    ensure_init();
+    let len = (len + PAGE - 1) & !(PAGE - 1);
+    if len == 0 {
+        return;
+    }
+    let irq = prim::irq_save();
+    let m = mem();
+    let end = addr + len;
+    for i in 0..m.regions.len() {
+        let r = m.regions[i];
+        if r.size == 0 || !r.used {
+            continue;
+        }
+        let (r0, r1) = (r.addr, r.addr + r.size);
+        if end <= r0 || addr >= r1 {
+            continue;
+        }
+        let left = if addr > r0 { addr - r0 } else { 0 };
+        let right = if end < r1 { r1 - end } else { 0 };
+        if left == 0 && right == 0 {
+            m.regions[i] = Region { addr: 0, size: 0, used: false };
+        } else if right == 0 {
+            m.regions[i].size = left;
+        } else if left == 0 {
+            m.regions[i].addr = end;
+            m.regions[i].size = right;
+        } else if let Some(j) = region_slot(m) {
+            m.regions[i].size = left;
+            m.regions[j] = Region { addr: end, size: right, used: true };
+        }
+        // The freed span becomes a free region; coalesce merges it
+        // with neighbouring free space. Represent it explicitly only
+        // when it is not already covered by the split above: the
+        // span [max(addr,r0), min(end,r1)) is now unrecorded, so add
+        // it back as free unless a slot is unavailable (then it is
+        // leaked rather than double-allocated).
+        let f0 = addr.max(r0);
+        let f1 = end.min(r1);
+        if f1 > f0 {
+            if let Some(j) = region_slot(m) {
+                m.regions[j] = Region { addr: f0, size: f1 - f0, used: false };
+            }
+        }
+    }
+    coalesce(m);
+    prim::irq_restore(irq);
+}

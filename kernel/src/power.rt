@@ -1,0 +1,31 @@
+// Reboot / shutdown via port IO.
+#![dialect(Rust)]
+
+use crate::prim;
+
+pub fn reboot() -> ! {
+    crate::console::kprint("rebooting...\n");
+    prim::cli();
+    // 8042 keyboard controller reset pulse
+    let mut spins = 0;
+    while prim::inb(0x64) & 0x02 != 0 && spins < 100000 {
+        prim::pause();
+        spins += 1;
+    }
+    prim::outb(0x64, 0xfe);
+    loop {
+        prim::hlt();
+    }
+}
+
+pub fn shutdown() -> ! {
+    prim::cli();
+    // QEMU isa-debug-exit (run-qemu.sh adds the device), then ACPI
+    // poweroff ports for QEMU/Bochs, then halt.
+    prim::outw(0x501, 0x31);
+    prim::outw(0x604, 0x2000);
+    prim::outw(0xb004, 0x2000);
+    loop {
+        prim::hlt();
+    }
+}

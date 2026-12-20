@@ -1,0 +1,417 @@
+// Ramfs: hierarchical in-memory filesystem, seeded at boot.
+// Paths are stored normalized without a leading slash ("" is the
+// root directory, "work/calc.txt" is a file in directory "work").
+// Resolution of relative paths against a process cwd happens in
+// syscall.rt; this table only sees normalized absolute paths.
+// Exposed to user processes through the native file syscalls.
+// Rattle, core+alloc.
+#![dialect(Rust)]
+
+use core::cell::UnsafeCell;
+
+use crate::prim;
+
+pub const MAX_FILES: usize = 64;
+pub const MAX_NAME: usize = 127;
+pub const MAX_FILE_LEN: usize = 2 * 1024 * 1024;
+
+pub const KIND_FILE: u8 = 0;
+pub const KIND_DIR: u8 = 1;
+
+pub struct File {
+    pub used: bool,
+    pub kind: u8,
+    pub name: [u8; 128],
+    pub data: alloc::vec::Vec<u8>,
+}
+
+struct FsCell(UnsafeCell<[Option<File>; MAX_FILES]>);
+unsafe impl Sync for FsCell {}
+static FILES: FsCell = FsCell(UnsafeCell::new([const { None }; MAX_FILES]));
+static SEEDED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn files() -> &'static mut [Option<File>; MAX_FILES] {
+    unsafe { &mut *FILES.0.get() }
+}
+
+pub fn name_of(file: &File) -> &[u8] {
+    let len = file.name.iter().position(|&b| b == 0).unwrap_or(128);
+    &file.name[..len]
+}
+
+fn init_entry(slot: &mut Option<File>, kind: u8, name: &[u8], data: &[u8]) {
+    // Initialize in place.
+    // would overflow the kernel trap stack.
+    *slot = Some(File {
+        used: true,
+        kind,
+        name: [0; 128],
+        data: alloc::vec::Vec::new(),
+    });
+    if let Some(f) = slot.as_mut() {
+        let n = name.len().min(MAX_NAME);
+        f.name[..n].copy_from_slice(&name[..n]);
+        let m = data.len().min(MAX_FILE_LEN);
+        f.data.extend_from_slice(&data[..m]);
+    }
+}
+
+pub fn seed() -> usize {
+    if SEEDED.swap(true, core::sync::atomic::Ordering::SeqCst) {
+        return 0;
+    }
+    let all = files();
+    init_entry(
+        &mut all[0],
+        KIND_FILE,
+        b"README",
+        b"Welcome to RattleOS.\nThe shell runs as a ring3 user process on the\n\
+          native RattleOS syscall ABI; kernel, shell, ramfs and programs\n\
+          are all Rattle code.\nTry: ls, cat README, write hello.txt hi there, ps, mem,\n\
+          threads, bench, cube, hello, pi mock, sh ls -la work\n",
+    );
+    init_entry(&mut all[1], KIND_FILE, b"hello.txt", b"hello from the ramfs\n");
+    // pi working directory: the calc
+    // self-check fixture starts red (sub != 5).
+    init_entry(&mut all[2], KIND_DIR, b"work", b"");
+    init_entry(&mut all[3], KIND_FILE, b"work/calc.txt", b"op=sub a=2 b=3 expect=5\n");
+    init_entry(
+        &mut all[4],
+        KIND_FILE,
+        b"work/task.txt",
+        b"Fix calc.txt so that the calc self-check passes: 2+3 must equal 5.\n\
+          Run the self-check with the bash command: calc\n",
+    );
+    init_entry(&mut all[5], KIND_DIR, b"tmp", b"");
+    init_entry(&mut all[6], KIND_DIR, b"etc", b"");
+    init_entry(
+        &mut all[7],
+        KIND_FILE,
+        b"etc/pi.cfg",
+        b"# pi provider config (runtime only; edit in the running OS,\n\
+          # keys put here are not in the kernel/initramfs image).\n\
+          provider=pollinations\n\
+          # For DeepSeek, switch to:\n\
+          # provider=deepseek\n\
+          # base_url=https://api.deepseek.com\n\
+          # model=deepseek-chat\n\
+          # api_key=<your DeepSeek API key>\n",
+    );
+    unpack_initramfs()
+}
+
+
+fn add_entry(kind: u8, name: &[u8], data: &[u8]) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME {
+        return false;
+    }
+    if let Some(i) = find(name) {
+        if let Some(f) = files()[i].as_mut() {
+            f.kind = kind;
+            f.data.clear();
+            f.data.extend_from_slice(&data[..data.len().min(MAX_FILE_LEN)]);
+            return true;
+        }
+        return false;
+    }
+    // create parent directories
+    let mut i = 0usize;
+    while i < name.len() {
+        if name[i] == b'/' && i > 0 && find(&name[..i]).is_none() {
+            let all = files();
+            match all.iter().position(|f| f.is_none()) {
+                Some(slot) => init_entry(&mut all[slot], KIND_DIR, &name[..i], b""),
+                None => return false,
+            }
+        }
+        i += 1;
+    }
+    let all = files();
+    match all.iter().position(|f| f.is_none()) {
+        Some(slot) => {
+            init_entry(&mut all[slot], kind, name, data);
+            true
+        }
+        None => false,
+    }
+}
+
+fn tar_octal(field: &[u8]) -> usize {
+    let mut v = 0usize;
+    for &ch in field {
+        if (b'0'..=b'7').contains(&ch) {
+            v = v * 8 + (ch - b'0') as usize;
+        } else if v > 0 {
+            break;
+        }
+    }
+    v
+}
+
+/// Unpack the multiboot module (QEMU -initrd) as a ustar archive
+/// into the ramfs: bin/hello, bin/pi, ... become real files.
+/// Returns the number of entries unpacked (0 = no module).
+fn unpack_initramfs() -> usize {
+    let info = prim::mb_info();
+    if info == 0 || prim::mb_magic() != 0x2badb002 {
+        return 0;
+    }
+    let (mods_count, mods_addr) = unsafe {
+        let flags = prim::mmio_read32(info);
+        if flags & 8 == 0 {
+            return 0;
+        }
+        (prim::mmio_read32(info + 20), prim::mmio_read32(info + 24) as u64)
+    };
+    if mods_count == 0 || mods_addr == 0 {
+        return 0;
+    }
+    let (start, end) = unsafe {
+        (
+            prim::mmio_read32(mods_addr) as u64,
+            prim::mmio_read32(mods_addr + 4) as u64,
+        )
+    };
+    if end <= start || end - start > 64 * 1024 * 1024 {
+        return 0;
+    }
+    let archive =
+        unsafe { core::slice::from_raw_parts(start as *const u8, (end - start) as usize) };
+    let mut count = 0usize;
+    let mut off = 0usize;
+    while off + 512 <= archive.len() {
+        let header = &archive[off..off + 512];
+        if header[0] == 0 {
+            break;
+        }
+        let name_len = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let mut name = [0u8; 128];
+        let mut nlen = 0usize;
+        // ustar prefix field
+        let prefix_len = header[345..500].iter().position(|&b| b == 0).unwrap_or(0);
+        if prefix_len > 0 && prefix_len + 1 + name_len <= 127 {
+            name[..prefix_len].copy_from_slice(&header[345..345 + prefix_len]);
+            name[prefix_len] = b'/';
+            nlen = prefix_len + 1;
+        }
+        let take = name_len.min(127 - nlen);
+        name[nlen..nlen + take].copy_from_slice(&header[..take]);
+        nlen += take;
+        while nlen > 0 && name[nlen - 1] == b'/' {
+            nlen -= 1;
+        }
+        let size = tar_octal(&header[124..136]);
+        let typeflag = header[156];
+        let data_start = off + 512;
+        if data_start + size > archive.len() {
+            break;
+        }
+        if nlen > 0 && &name[..nlen] != b"." {
+            let kind = if typeflag == b'5' { KIND_DIR } else { KIND_FILE };
+            let data = if kind == KIND_DIR {
+                &[][..]
+            } else {
+                &archive[data_start..data_start + size]
+            };
+            if add_entry(kind, &name[..nlen], data) {
+                count += 1;
+            }
+        }
+        off = data_start + ((size + 511) / 512) * 512;
+    }
+    count
+}
+
+pub fn file_data(index: usize) -> &'static [u8] {
+    match files().get(index).and_then(|f| f.as_ref()) {
+        Some(f) => unsafe {
+            core::slice::from_raw_parts(f.data.as_ptr(), f.data.len())
+        },
+        None => &[],
+    }
+}
+
+pub fn find(name: &[u8]) -> Option<usize> {
+    seed();
+    if name.is_empty() {
+        return None; // root is a pseudo-directory, no table entry
+    }
+    files().iter().position(|f| match f {
+        Some(file) => file.used && name_of(file) == name,
+        None => false,
+    })
+}
+
+/// Parent directory of a normalized path ("" for top-level entries).
+pub fn parent_of(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|&b| b == b'/') {
+        Some(i) => &name[..i],
+        None => b"",
+    }
+}
+
+pub fn is_dir(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    match find(name) {
+        Some(i) => files()[i].as_ref().map(|f| f.kind == KIND_DIR).unwrap_or(false),
+        None => false,
+    }
+}
+
+fn parent_ok(name: &[u8]) -> bool {
+    is_dir(parent_of(name))
+}
+
+pub fn create(name: &[u8]) -> Option<usize> {
+    seed();
+    if name.is_empty() || name.len() > MAX_NAME {
+        return None;
+    }
+    if let Some(i) = find(name) {
+        return Some(i);
+    }
+    if !parent_ok(name) {
+        return None;
+    }
+    let all = files();
+    let i = all.iter().position(|f| f.is_none())?;
+    init_entry(&mut all[i], KIND_FILE, name, b"");
+    Some(i)
+}
+
+pub fn mkdir(name: &[u8]) -> bool {
+    seed();
+    if name.is_empty() || name.len() > MAX_NAME || find(name).is_some() {
+        return false;
+    }
+    if !parent_ok(name) {
+        return false;
+    }
+    let all = files();
+    match all.iter().position(|f| f.is_none()) {
+        Some(i) => {
+            init_entry(&mut all[i], KIND_DIR, name, b"");
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn has_children(name: &[u8]) -> bool {
+    seed();
+    files().iter().any(|f| match f {
+        Some(file) => {
+            let n = name_of(file);
+            n.len() > name.len()
+                && &n[..name.len()] == name
+                && n[name.len()] == b'/'
+        }
+        None => false,
+    })
+}
+
+pub fn remove(name: &[u8]) -> bool {
+    seed();
+    if let Some(i) = find(name) {
+        let isdir = files()[i].as_ref().map(|f| f.kind == KIND_DIR).unwrap_or(false);
+        if isdir && has_children(name) {
+            return false; // non-empty directory
+        }
+        files()[i] = None;
+        true
+    } else {
+        false
+    }
+}
+
+pub fn rename(from: &[u8], to: &[u8]) -> bool {
+    seed();
+    if from.is_empty() || to.is_empty() || to.len() > MAX_NAME {
+        return false;
+    }
+    if find(to).is_some() || !parent_ok(to) {
+        return false;
+    }
+    let i = match find(from) {
+        Some(i) => i,
+        None => return false,
+    };
+    // Moving a directory rewrites the prefix of every descendant.
+    let isdir = files()[i].as_ref().map(|f| f.kind == KIND_DIR).unwrap_or(false);
+    if isdir {
+        // destination must not be inside the source
+        if to.len() > from.len()
+            && &to[..from.len()] == from
+            && to[from.len()] == b'/'
+        {
+            return false;
+        }
+        for f in files().iter_mut() {
+            if let Some(file) = f {
+                let n = name_of(file);
+                if n.len() > from.len()
+                    && &n[..from.len()] == from
+                    && n[from.len()] == b'/'
+                {
+                    let suffix_len = n.len() - from.len();
+                    if to.len() + suffix_len > MAX_NAME {
+                        return false;
+                    }
+                }
+            }
+        }
+        for f in files().iter_mut() {
+            if let Some(file) = f {
+                let mut old = [0u8; 128];
+                let n = name_of(file);
+                old[..n.len()].copy_from_slice(n);
+                let old = &old[..n.len()];
+                if old.len() > from.len()
+                    && &old[..from.len()] == from
+                    && old[from.len()] == b'/'
+                {
+                    let mut new_name = [0u8; 128];
+                    new_name[..to.len()].copy_from_slice(to);
+                    new_name[to.len()..to.len() + (old.len() - from.len())]
+                        .copy_from_slice(&old[from.len()..]);
+                    file.name = new_name;
+                }
+            }
+        }
+    }
+    if let Some(file) = files()[i].as_mut() {
+        file.name = [0; 128];
+        file.name[..to.len()].copy_from_slice(to);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn file_mut(index: usize) -> Option<&'static mut File> {
+    seed();
+    files().get_mut(index).and_then(|f| f.as_mut())
+}
+
+pub fn count() -> usize {
+    seed();
+    files().iter().filter(|f| f.is_some()).count()
+}
+
+/// The n-th existing entry (for SYS_LIST enumeration).
+pub fn nth(n: usize) -> Option<usize> {
+    seed();
+    let mut seen = 0usize;
+    for (i, f) in files().iter().enumerate() {
+        if f.is_some() {
+            if seen == n {
+                return Some(i);
+            }
+            seen += 1;
+        }
+    }
+    None
+}

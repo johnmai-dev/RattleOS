@@ -1,0 +1,14 @@
+// execer: replace this process image with hello via SYS_EXEC.
+#![dialect(Rust)]
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+fn main() {
+    rt::print("execer: exec hello\n");
+    let r = rt::exec("hello", "via-exec");
+    rt::print("execer: exec failed ");
+    rt::print_i64(r);
+    rt::print("\n");
+    rt::exit(0);
+}

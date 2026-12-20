@@ -1,0 +1,3327 @@
+// sh: a bash-subset shell written from scratch in Rattle for
+// RattleOS (ring3, core+alloc via rattleos-rt, no std, no C).
+// It is the execution environment for the pi bash tool: each
+// tool call spawns `sh -c <command>`-equivalent (the command is
+// argv[1]) in pi's working directory; stdout+stderr are merged
+// by the kernel capture pipe and the exit code is reported.
+//
+// Supported: ; && || | pipelines, > >> < 2> 2>> 2>&1 redirections,
+// heredocs (<<EOF / <<'EOF'), single/double quotes, backslash
+// escapes, $VAR ${VAR} $? $PWD, $(command) substitution, VAR=value
+// assignments and export, * ? globbing, ~ for the root directory.
+// Builtins / coreutils equivalents (all Rattle, in this file):
+// echo printf cat ls grep sed head tail wc pwd cd mkdir rm cp mv
+// touch test [ true false exit export env sleep seq sort uniq cut
+// tr basename dirname which date. Embedded programs (calc, hello,
+// ...) run as external commands by name, like a PATH lookup in bin/.
+// Unsupported syntax (if/for/while/case/functions/subshells/&
+// background/[[ ]]) is an explicit error with exit code 2, never
+// silently mis-executed.
+#![dialect(Rust)]
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+const MAX_WORDS: usize = 64;
+const WORD_CAP: usize = 1024;
+const BUF_CAP: usize = 32768;
+
+// ---------- byte buffer ----------
+struct Buf {
+    data: [u8; BUF_CAP],
+    len: usize,
+}
+impl Buf {
+    fn new() -> Buf {
+        Buf { data: [0; BUF_CAP], len: 0 }
+    }
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+    fn push(&mut self, bytes: &[u8]) {
+        let n = bytes.len().min(BUF_CAP - self.len);
+        self.data[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+    }
+    fn push_str(&mut self, s: &str) {
+        self.push(s.as_bytes());
+    }
+    fn push_u64(&mut self, mut v: u64) {
+        let mut tmp = [0u8; 20];
+        let mut i = tmp.len();
+        if v == 0 {
+            self.push(b"0");
+            return;
+        }
+        while v > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        self.push(&tmp[i..]);
+    }
+    fn push_i64(&mut self, v: i64) {
+        if v < 0 {
+            self.push(b"-");
+            self.push_u64(v.unsigned_abs());
+        } else {
+            self.push_u64(v as u64);
+        }
+    }
+    fn slice(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+    fn set(&mut self, bytes: &[u8]) {
+        self.clear();
+        self.push(bytes);
+    }
+}
+
+fn trim(s: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = s.len();
+    while start < end && (s[start] == b' ' || s[start] == b'\t') {
+        start += 1;
+    }
+    while end > start
+        && (s[end - 1] == b' '
+            || s[end - 1] == b'\t'
+            || s[end - 1] == b'\n'
+            || s[end - 1] == b'\r')
+    {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    find(hay, needle).is_some()
+}
+
+fn as_str(b: &[u8]) -> &str {
+    core::str::from_utf8(b).unwrap_or("")
+}
+
+fn parse_i64(s: &[u8]) -> Option<i64> {
+    let s = trim(s);
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, digits) = if s[0] == b'-' {
+        (true, &s[1..])
+    } else if s[0] == b'+' {
+        (false, &s[1..])
+    } else {
+        (false, s)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut v: i64 = 0;
+    for &ch in digits {
+        if !ch.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (ch - b'0') as i64;
+    }
+    Some(if neg { -v } else { v })
+}
+
+// ---------- shell state ----------
+struct Var {
+    name: [u8; 32],
+    name_len: usize,
+    val: [u8; 512],
+    val_len: usize,
+}
+struct Shell {
+    vars: [Var; 32],
+    nvars: usize,
+    last_status: i64,
+    exited: bool,
+    exit_code: i64,
+    depth: usize,
+    heredoc: Buf,
+    heredoc_set: bool,
+    stage_tty: bool, // current pipeline stage writes to the console tty
+}
+impl Shell {
+    fn new() -> Shell {
+        Shell {
+            vars: [const {
+                Var { name: [0; 32], name_len: 0, val: [0; 512], val_len: 0 }
+            }; 32],
+            nvars: 0,
+            last_status: 0,
+            exited: false,
+            exit_code: 0,
+            depth: 0,
+            heredoc: Buf::new(),
+            heredoc_set: false,
+            stage_tty: false,
+        }
+    }
+    fn get_var(&self, name: &[u8]) -> &[u8] {
+        if name == b"PWD" {
+            // handled by caller via cwd; placeholder overwritten there
+        }
+        for v in self.vars[..self.nvars].iter() {
+            if &v.name[..v.name_len] == name {
+                return &v.val[..v.val_len];
+            }
+        }
+        b""
+    }
+    fn has_var(&self, name: &[u8]) -> bool {
+        self.vars[..self.nvars]
+            .iter()
+            .any(|v| &v.name[..v.name_len] == name)
+    }
+    fn set_var(&mut self, name: &[u8], val: &[u8]) {
+        for i in 0..self.nvars {
+            if &self.vars[i].name[..self.vars[i].name_len] == name {
+                let n = val.len().min(512);
+                self.vars[i].val[..n].copy_from_slice(&val[..n]);
+                self.vars[i].val_len = n;
+                return;
+            }
+        }
+        if self.nvars < 32 && name.len() <= 32 {
+            let i = self.nvars;
+            self.vars[i].name[..name.len()].copy_from_slice(name);
+            self.vars[i].name_len = name.len();
+            let n = val.len().min(512);
+            self.vars[i].val[..n].copy_from_slice(&val[..n]);
+            self.vars[i].val_len = n;
+            self.nvars += 1;
+        }
+    }
+}
+
+fn cwd_bytes(out: &mut [u8; 128]) -> usize {
+    let n = rt::getcwd(out);
+    if n < 0 {
+        0
+    } else {
+        (n as usize).min(128)
+    }
+}
+
+// ---------- terminal color (bash/GNU --color semantics) ----------
+// mode: 0 auto (tty only), 1 always, 2 never. NO_COLOR (any value,
+// including empty) and TERM=dumb disable auto; explicit
+// --color=always wins, as in GNU tools. Agent observations go
+// through the capture pipe (not a tty), so auto stays plain there.
+fn color_enabled(sh: &Shell, mode: u8) -> bool {
+    match mode {
+        1 => true,
+        2 => false,
+        _ => {
+            sh.stage_tty
+                && !sh.has_var(b"NO_COLOR")
+                && sh.get_var(b"TERM") != b"dumb"
+        }
+    }
+}
+
+/// Parse --color / --color=auto|always|never / --colour=... .
+/// Returns Some(mode) if `w` is a color option.
+fn parse_color_opt(w: &[u8]) -> Option<u8> {
+    for prefix in [&b"--color"[..], &b"--colour"[..]] {
+        if w == prefix {
+            return Some(1);
+        }
+        if w.len() > prefix.len() + 1
+            && &w[..prefix.len()] == prefix
+            && w[prefix.len()] == b'='
+        {
+            return Some(match &w[prefix.len() + 1..] {
+                b"always" | b"yes" | b"force" => 1,
+                b"never" | b"no" | b"none" => 2,
+                _ => 0, // auto / tty / if-tty
+            });
+        }
+    }
+    None
+}
+
+fn push_sgr(out: &mut Buf, code: &[u8]) {
+    out.push(b"\x1b[");
+    out.push(code);
+    out.push(b"m");
+}
+
+/// LS_COLORS lookup for a key (di/ex/ln/fi/...), value into out.
+fn ls_colors_value(sh: &Shell, key: &[u8], out: &mut [u8; 32]) -> usize {
+    let spec = sh.get_var(b"LS_COLORS");
+    let mut i = 0;
+    while i < spec.len() {
+        let start = i;
+        while i < spec.len() && spec[i] != b':' {
+            i += 1;
+        }
+        let part = &spec[start..i];
+        i += 1;
+        if let Some(eq) = part.iter().position(|&c| c == b'=') {
+            if &part[..eq] == key {
+                let v = &part[eq + 1..];
+                let n = v.len().min(32);
+                out[..n].copy_from_slice(&v[..n]);
+                return n;
+            }
+        }
+    }
+    0
+}
+
+/// Colorize one ls entry name by kind/extension (GNU ls defaults,
+/// LS_COLORS di/ex/ln/fi and *.ext keys honored).
+fn push_ls_name(sh: &Shell, out: &mut Buf, name: &[u8], kind: u64, color: bool) {
+    // kind: 0 file, 1 program (executable), 2 directory
+    if !color {
+        out.push(name);
+        return;
+    }
+    let mut code = [0u8; 32];
+    let mut clen = 0usize;
+    if kind == 2 {
+        clen = ls_colors_value(sh, b"di", &mut code);
+        if clen == 0 {
+            code[..5].copy_from_slice(b"01;34");
+            clen = 5;
+        }
+    } else if kind == 1 {
+        clen = ls_colors_value(sh, b"ex", &mut code);
+        if clen == 0 {
+            code[..5].copy_from_slice(b"01;32");
+            clen = 5;
+        }
+    } else {
+        // extension classes like GNU dircolors defaults
+        if let Some(dot) = name.iter().rposition(|&c| c == b'.') {
+            let mut key = [0u8; 16];
+            key[0] = b'*';
+            let ext = &name[dot..];
+            let kn = (1 + ext.len()).min(16);
+            key[1..kn].copy_from_slice(&ext[..kn - 1]);
+            clen = ls_colors_value(sh, &key[..kn], &mut code);
+            if clen == 0 {
+                let e = &name[dot + 1..];
+                let dflt: &[u8] = match e {
+                    b"tar" | b"gz" | b"tgz" | b"bz2" | b"xz" | b"zip" | b"zst"
+                    | b"7z" | b"rar" => b"01;31",
+                    b"png" | b"jpg" | b"jpeg" | b"gif" | b"bmp" | b"ppm"
+                    | b"svg" | b"mp3" | b"mp4" | b"wav" | b"ogg" => b"01;35",
+                    b"sh" | b"rt" | b"py" | b"rs" | b"c" | b"h" | b"md" => b"00;36",
+                    _ => b"",
+                };
+                code[..dflt.len()].copy_from_slice(dflt);
+                clen = dflt.len();
+            }
+        }
+        if clen == 0 {
+            clen = ls_colors_value(sh, b"fi", &mut code);
+        }
+    }
+    if clen > 0 && &code[..clen] != b"0" && &code[..clen] != b"00" {
+        push_sgr(out, &code[..clen]);
+        out.push(name);
+        push_sgr(out, b"0");
+    } else {
+        out.push(name);
+    }
+}
+
+/// Normalize `path` against cwd into an absolute ramfs path without
+/// leading slash ("" = root). Mirrors the kernel resolver.
+fn normalize(path: &[u8], out: &mut [u8; 128]) -> usize {
+    let mut joined = [0u8; 256];
+    let mut jlen = 0usize;
+    if path.first() != Some(&b'/') {
+        let mut cwd = [0u8; 128];
+        let clen = cwd_bytes(&mut cwd);
+        if clen > 0 {
+            joined[..clen].copy_from_slice(&cwd[..clen]);
+            jlen = clen;
+            joined[jlen] = b'/';
+            jlen += 1;
+        }
+    }
+    let take = path.len().min(256 - jlen);
+    joined[jlen..jlen + take].copy_from_slice(&path[..take]);
+    jlen += take;
+    let mut olen = 0usize;
+    let mut i = 0usize;
+    while i < jlen {
+        while i < jlen && joined[i] == b'/' {
+            i += 1;
+        }
+        if i >= jlen {
+            break;
+        }
+        let start = i;
+        while i < jlen && joined[i] != b'/' {
+            i += 1;
+        }
+        let comp = &joined[start..i];
+        if comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            if olen > 0 {
+                let mut j = olen;
+                while j > 0 && out[j - 1] != b'/' {
+                    j -= 1;
+                }
+                olen = if j > 0 { j - 1 } else { 0 };
+            }
+            continue;
+        }
+        let need = if olen > 0 { olen + 1 + comp.len() } else { comp.len() };
+        if need > 127 {
+            break;
+        }
+        if olen > 0 {
+            out[olen] = b'/';
+            olen += 1;
+        }
+        out[olen..olen + comp.len()].copy_from_slice(comp);
+        olen += comp.len();
+    }
+    olen
+}
+
+fn read_file(path: &[u8], out: &mut Buf) -> bool {
+    out.clear();
+    let fd = rt::open(as_str(path), rt::OPEN_READ);
+    if fd < 0 {
+        return false;
+    }
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = rt::read(fd, &mut chunk);
+        if n <= 0 {
+            break;
+        }
+        out.push(&chunk[..n as usize]);
+        if out.len >= BUF_CAP {
+            break;
+        }
+    }
+    rt::close(fd);
+    true
+}
+
+fn write_file(path: &[u8], data: &[u8], append: bool) -> bool {
+    let flags = if append { rt::OPEN_APPEND } else { rt::OPEN_WRITE };
+    let fd = rt::open(as_str(path), flags);
+    if fd < 0 {
+        return false;
+    }
+    let mut off = 0usize;
+    while off < data.len() {
+        let n = rt::write(fd, &data[off..]);
+        if n <= 0 {
+            rt::close(fd);
+            return false;
+        }
+        off += n as usize;
+    }
+    rt::close(fd);
+    true
+}
+
+fn err_line(stderr: &mut Buf, parts: &[&[u8]]) {
+    for p in parts {
+        stderr.push(p);
+    }
+    stderr.push(b"\n");
+}
+
+// ---------- words ----------
+struct Words {
+    data: [[u8; WORD_CAP]; MAX_WORDS],
+    lens: [usize; MAX_WORDS],
+    n: usize,
+}
+impl Words {
+    fn new() -> Words {
+        Words { data: [[0; WORD_CAP]; MAX_WORDS], lens: [0; MAX_WORDS], n: 0 }
+    }
+    fn push(&mut self, w: &[u8]) {
+        if self.n < MAX_WORDS {
+            let take = w.len().min(WORD_CAP);
+            self.data[self.n][..take].copy_from_slice(&w[..take]);
+            self.lens[self.n] = take;
+            self.n += 1;
+        }
+    }
+    fn get(&self, i: usize) -> &[u8] {
+        &self.data[i][..self.lens[i]]
+    }
+}
+
+/// Split a command line into top-level segments separated by
+/// `;`, newline, `&&`, `||`. Returns (segment, operator_before)
+/// pairs via callback-free fixed arrays. Operators: 0 first/;,
+/// 1 &&, 2 ||.
+struct Segments {
+    starts: [usize; 32],
+    lens: [usize; 32],
+    ops: [u8; 32],
+    n: usize,
+}
+fn split_list(cmd: &[u8]) -> Segments {
+    let mut seg = Segments { starts: [0; 32], lens: [0; 32], ops: [0; 32], n: 0 };
+    let mut start = 0usize;
+    let mut op = 0u8;
+    let mut i = 0usize;
+    let mut quote = 0u8;
+    let mut subst_depth = 0usize;
+    while i < cmd.len() {
+        let ch = cmd[i];
+        if quote == b'\'' {
+            if ch == b'\'' {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if quote == b'"' {
+            if ch == b'\\' {
+                i += 2;
+                continue;
+            }
+            if ch == b'"' {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'\'' | b'"' => quote = ch,
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'$' if i + 1 < cmd.len() && cmd[i + 1] == b'(' => {
+                subst_depth += 1;
+                i += 2;
+                continue;
+            }
+            b')' if subst_depth > 0 => subst_depth -= 1,
+            b';' | b'\n' if subst_depth == 0 => {
+                if seg.n < 32 {
+                    seg.starts[seg.n] = start;
+                    seg.lens[seg.n] = i - start;
+                    seg.ops[seg.n] = op;
+                    seg.n += 1;
+                }
+                op = 0;
+                start = i + 1;
+            }
+            b'&' if subst_depth == 0 && i + 1 < cmd.len() && cmd[i + 1] == b'&' => {
+                if seg.n < 32 {
+                    seg.starts[seg.n] = start;
+                    seg.lens[seg.n] = i - start;
+                    seg.ops[seg.n] = op;
+                    seg.n += 1;
+                }
+                op = 1;
+                i += 1;
+                start = i + 1;
+            }
+            b'|' if subst_depth == 0 && i + 1 < cmd.len() && cmd[i + 1] == b'|' => {
+                if seg.n < 32 {
+                    seg.starts[seg.n] = start;
+                    seg.lens[seg.n] = i - start;
+                    seg.ops[seg.n] = op;
+                    seg.n += 1;
+                }
+                op = 2;
+                i += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if seg.n < 32 {
+        seg.starts[seg.n] = start;
+        seg.lens[seg.n] = cmd.len() - start;
+        seg.ops[seg.n] = op;
+        seg.n += 1;
+    }
+    seg
+}
+
+/// Split a pipeline into stages on unquoted single `|`.
+fn split_pipeline(cmd: &[u8], starts: &mut [usize; 16], lens: &mut [usize; 16]) -> usize {
+    let mut n = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote = 0u8;
+    let mut subst_depth = 0usize;
+    while i < cmd.len() {
+        let ch = cmd[i];
+        if quote == b'\'' {
+            if ch == b'\'' {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if quote == b'"' {
+            if ch == b'\\' {
+                i += 2;
+                continue;
+            }
+            if ch == b'"' {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'\'' | b'"' => quote = ch,
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'$' if i + 1 < cmd.len() && cmd[i + 1] == b'(' => {
+                subst_depth += 1;
+                i += 2;
+                continue;
+            }
+            b')' if subst_depth > 0 => subst_depth -= 1,
+            b'|' if subst_depth == 0 => {
+                if n < 16 {
+                    starts[n] = start;
+                    lens[n] = i - start;
+                    n += 1;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if n < 16 {
+        starts[n] = start;
+        lens[n] = cmd.len() - start;
+        n += 1;
+    }
+    n
+}
+
+/// Tokenize one stage into raw words (quotes preserved for the
+/// expansion pass). Redirection operators become their own words.
+fn tokenize(cmd: &[u8], words: &mut Words) {
+    let mut i = 0usize;
+    while i < cmd.len() {
+        while i < cmd.len() && (cmd[i] == b' ' || cmd[i] == b'\t') {
+            i += 1;
+        }
+        if i >= cmd.len() {
+            break;
+        }
+        if cmd[i] == b'#' {
+            break; // comment to end of stage
+        }
+        // redirection operators, possibly fd-prefixed: > >> < 2> 2>> 2>&1 1>
+        let rest = &cmd[i..];
+        let redirs: [&[u8]; 8] =
+            [b"2>&1", b"1>&2", b">>", b"2>>", b"2>", b"1>", b">", b"<"];
+        let mut matched = false;
+        for r in redirs {
+            if rest.starts_with(r) {
+                words.push(r);
+                i += r.len();
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        // one raw word
+        let mut word = [0u8; WORD_CAP];
+        let mut wlen = 0usize;
+        let mut quote = 0u8;
+        let mut subst_depth = 0usize;
+        while i < cmd.len() {
+            let ch = cmd[i];
+            if quote == b'\'' {
+                if wlen < WORD_CAP {
+                    word[wlen] = ch;
+                    wlen += 1;
+                }
+                i += 1;
+                if ch == b'\'' {
+                    quote = 0;
+                }
+                continue;
+            }
+            if quote == b'"' {
+                if wlen < WORD_CAP {
+                    word[wlen] = ch;
+                    wlen += 1;
+                }
+                i += 1;
+                if ch == b'\\' && i < cmd.len() {
+                    if wlen < WORD_CAP {
+                        word[wlen] = cmd[i];
+                        wlen += 1;
+                    }
+                    i += 1;
+                } else if ch == b'"' {
+                    quote = 0;
+                }
+                continue;
+            }
+            if ch == b' ' || ch == b'\t' {
+                break;
+            }
+            if (ch == b'>' || ch == b'<') && subst_depth == 0 {
+                break;
+            }
+            if ch == b'\'' || ch == b'"' {
+                quote = ch;
+            }
+            if ch == b'\\' && i + 1 < cmd.len() {
+                if wlen + 1 < WORD_CAP {
+                    word[wlen] = ch;
+                    word[wlen + 1] = cmd[i + 1];
+                    wlen += 2;
+                }
+                i += 2;
+                continue;
+            }
+            if ch == b'$' && i + 1 < cmd.len() && cmd[i + 1] == b'(' {
+                subst_depth += 1;
+                if wlen + 1 < WORD_CAP {
+                    word[wlen] = ch;
+                    word[wlen + 1] = b'(';
+                    wlen += 2;
+                }
+                i += 2;
+                continue;
+            }
+            if ch == b')' && subst_depth > 0 {
+                subst_depth -= 1;
+            }
+            if wlen < WORD_CAP {
+                word[wlen] = ch;
+                wlen += 1;
+            }
+            i += 1;
+        }
+        words.push(&word[..wlen]);
+    }
+}
+
+/// Glob match: `*` any run (not crossing /), `?` one char.
+fn glob_match(pat: &[u8], name: &[u8]) -> bool {
+    if pat.is_empty() {
+        return name.is_empty();
+    }
+    match pat[0] {
+        b'*' => {
+            let mut i = 0usize;
+            loop {
+                if glob_match(&pat[1..], &name[i..]) {
+                    return true;
+                }
+                if i >= name.len() || name[i] == b'/' {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        b'?' => {
+            !name.is_empty() && name[0] != b'/' && glob_match(&pat[1..], &name[1..])
+        }
+        c => !name.is_empty() && name[0] == c && glob_match(&pat[1..], &name[1..]),
+    }
+}
+
+/// Expand one raw word (quotes, $, $(...), ~) and glob it,
+/// appending resulting word(s) to `out`.
+fn expand_word(sh: &mut Shell, raw: &[u8], out: &mut Words) {
+    let mut buf = Buf::new();
+    let mut has_glob = false;
+    let mut i = 0usize;
+    if raw.first() == Some(&b'~') && (raw.len() == 1 || raw[1] == b'/') {
+        buf.push(b"/");
+        i = 1;
+        if raw.len() > 1 {
+            i = 2; // skip ~/
+        }
+    }
+    let mut quote = 0u8;
+    while i < raw.len() {
+        let ch = raw[i];
+        if quote == b'\'' {
+            if ch == b'\'' {
+                quote = 0;
+            } else {
+                buf.push(&[ch]);
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'\'' && quote == 0 {
+            quote = b'\'';
+            i += 1;
+            continue;
+        }
+        if ch == b'"' {
+            quote = if quote == b'"' { 0 } else { b'"' };
+            i += 1;
+            continue;
+        }
+        if ch == b'\\' && i + 1 < raw.len() {
+            let next = raw[i + 1];
+            if quote == b'"' && next != b'"' && next != b'\\' && next != b'$' {
+                buf.push(&[ch]);
+            } else {
+                buf.push(&[next]);
+            }
+            i += 2;
+            continue;
+        }
+        if ch == b'$' && i + 1 < raw.len() {
+            let next = raw[i + 1];
+            if next == b'(' {
+                // command substitution: find matching )
+                let mut depth = 1usize;
+                let mut j = i + 2;
+                let mut q = 0u8;
+                while j < raw.len() && depth > 0 {
+                    let c = raw[j];
+                    if q == b'\'' {
+                        if c == b'\'' {
+                            q = 0;
+                        }
+                    } else if q == b'"' {
+                        if c == b'"' {
+                            q = 0;
+                        }
+                    } else if c == b'\'' || c == b'"' {
+                        q = c;
+                    } else if c == b'(' {
+                        depth += 1;
+                    } else if c == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                let inner = &raw[i + 2..j.min(raw.len())];
+                let mut inner_copy = [0u8; 2048];
+                let take = inner.len().min(2048);
+                inner_copy[..take].copy_from_slice(&inner[..take]);
+                let mut sub_out = Buf::new();
+                let mut sub_err = Buf::new();
+                let empty = Buf::new();
+                if sh.depth < 8 {
+                    sh.depth += 1;
+                    let code = exec_list(
+                        sh,
+                        &inner_copy[..take],
+                        &empty,
+                        &mut sub_out,
+                        &mut sub_err,
+                    );
+                    sh.depth -= 1;
+                    sh.last_status = code;
+                }
+                // strip trailing newlines like bash
+                let mut end = sub_out.len;
+                while end > 0 && sub_out.data[end - 1] == b'\n' {
+                    end -= 1;
+                }
+                buf.push(&sub_out.data[..end]);
+                i = if j < raw.len() { j + 1 } else { j };
+                continue;
+            }
+            if next == b'?' {
+                buf.push_i64(sh.last_status);
+                i += 2;
+                continue;
+            }
+            if next == b'{' {
+                let mut j = i + 2;
+                while j < raw.len() && raw[j] != b'}' {
+                    j += 1;
+                }
+                let name = &raw[i + 2..j];
+                push_var(sh, name, &mut buf);
+                i = if j < raw.len() { j + 1 } else { j };
+                continue;
+            }
+            if next.is_ascii_alphabetic() || next == b'_' {
+                let mut j = i + 1;
+                while j < raw.len()
+                    && (raw[j].is_ascii_alphanumeric() || raw[j] == b'_')
+                {
+                    j += 1;
+                }
+                push_var(sh, &raw[i + 1..j], &mut buf);
+                i = j;
+                continue;
+            }
+            buf.push(&[ch]);
+            i += 1;
+            continue;
+        }
+        if quote == 0 && (ch == b'*' || ch == b'?') {
+            has_glob = true;
+        }
+        buf.push(&[ch]);
+        i += 1;
+    }
+    if has_glob {
+        let pat = buf.slice();
+        // split pattern into dir part + basename pattern
+        let (dir_part, base_pat) = match pat.iter().rposition(|&b| b == b'/') {
+            Some(idx) => (&pat[..idx], &pat[idx + 1..]),
+            None => (b"".as_slice(), pat),
+        };
+        let mut dir_abs = [0u8; 128];
+        let dir_len = if dir_part.is_empty() && !pat.contains(&b'/') {
+            cwd_bytes(&mut dir_abs)
+        } else {
+            normalize(dir_part, &mut dir_abs)
+        };
+        let dir = &dir_abs[..dir_len];
+        let mut matched = 0usize;
+        let mut idx = 0u64;
+        loop {
+            let mut entry = rt::ListEntry2::new();
+            if rt::list2(idx, &mut entry) < 0 {
+                break;
+            }
+            idx += 1;
+            let name = entry.name_str().as_bytes();
+            // child of dir?
+            let child: Option<&[u8]> = if dir.is_empty() {
+                if name.contains(&b'/') {
+                    None
+                } else {
+                    Some(name)
+                }
+            } else if name.len() > dir.len()
+                && &name[..dir.len()] == dir
+                && name[dir.len()] == b'/'
+                && !name[dir.len() + 1..].contains(&b'/')
+            {
+                Some(&name[dir.len() + 1..])
+            } else {
+                None
+            };
+            if let Some(child) = child {
+                if glob_match(base_pat, child) {
+                    let mut word = Buf::new();
+                    if !dir_part.is_empty() {
+                        word.push(dir_part);
+                        word.push(b"/");
+                    }
+                    word.push(child);
+                    out.push(word.slice());
+                    matched += 1;
+                }
+            }
+        }
+        if matched == 0 {
+            out.push(buf.slice());
+        }
+    } else {
+        out.push(buf.slice());
+    }
+}
+
+fn push_var(sh: &Shell, name: &[u8], buf: &mut Buf) {
+    if name == b"PWD" {
+        let mut cwd = [0u8; 128];
+        let n = cwd_bytes(&mut cwd);
+        buf.push(b"/");
+        buf.push(&cwd[..n]);
+        return;
+    }
+    if name == b"HOME" {
+        buf.push(b"/");
+        return;
+    }
+    if name == b"PATH" {
+        buf.push(b"/bin");
+        return;
+    }
+    let v = sh.get_var(name);
+    let mut tmp = [0u8; 512];
+    tmp[..v.len()].copy_from_slice(v);
+    buf.push(&tmp[..v.len()]);
+}
+
+// ---------- builtins / coreutils equivalents ----------
+const PROGRAMS: [&str; 11] = [
+    "shell", "hello", "threads", "bench", "crash", "execer", "agent", "calc",
+    "netping", "nethttp", "sh",
+];
+
+fn is_program(name: &[u8]) -> bool {
+    let n = if name.starts_with(b"bin/") { &name[4..] } else { name };
+    PROGRAMS.iter().any(|p| p.as_bytes() == n)
+}
+
+fn lines_of<'a>(data: &'a [u8], starts: &mut [usize; 1024], lens: &mut [usize; 1024]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < data.len() && n < 1024 {
+        let start = i;
+        while i < data.len() && data[i] != b'\n' {
+            i += 1;
+        }
+        starts[n] = start;
+        lens[n] = i - start;
+        n += 1;
+        i += 1; // skip newline
+    }
+    n
+}
+
+fn builtin_echo(words: &Words, stdout: &mut Buf) -> i64 {
+    let mut i = 1usize;
+    let mut newline = true;
+    let mut escapes = false;
+    while i < words.n {
+        let w = words.get(i);
+        if w == b"-n" {
+            newline = false;
+            i += 1;
+        } else if w == b"-e" {
+            escapes = true;
+            i += 1;
+        } else if w == b"-ne" || w == b"-en" {
+            newline = false;
+            escapes = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let mut first = true;
+    while i < words.n {
+        if !first {
+            stdout.push(b" ");
+        }
+        first = false;
+        let w = words.get(i);
+        if escapes {
+            let mut j = 0usize;
+            while j < w.len() {
+                if w[j] == b'\\' && j + 1 < w.len() {
+                    match w[j + 1] {
+                        b'n' => stdout.push(b"\n"),
+                        b't' => stdout.push(b"\t"),
+                        b'r' => stdout.push(b"\r"),
+                        b'\\' => stdout.push(b"\\"),
+                        other => {
+                            stdout.push(b"\\");
+                            stdout.push(&[other]);
+                        }
+                    }
+                    j += 2;
+                } else {
+                    stdout.push(&[w[j]]);
+                    j += 1;
+                }
+            }
+        } else {
+            stdout.push(w);
+        }
+        i += 1;
+    }
+    if newline {
+        stdout.push(b"\n");
+    }
+    0
+}
+
+fn builtin_printf(words: &Words, stdout: &mut Buf, stderr: &mut Buf) -> i64 {
+    if words.n < 2 {
+        err_line(stderr, &[b"printf: usage: printf format [args]"]);
+        return 1;
+    }
+    let fmt = words.get(1);
+    let mut argi = 2usize;
+    // format repeats while args remain (POSIX printf)
+    loop {
+        let mut i = 0usize;
+        while i < fmt.len() {
+            if fmt[i] == b'\\' && i + 1 < fmt.len() {
+                match fmt[i + 1] {
+                    b'n' => stdout.push(b"\n"),
+                    b't' => stdout.push(b"\t"),
+                    b'r' => stdout.push(b"\r"),
+                    b'\\' => stdout.push(b"\\"),
+                    other => {
+                        stdout.push(b"\\");
+                        stdout.push(&[other]);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if fmt[i] == b'%' && i + 1 < fmt.len() {
+                let spec = fmt[i + 1];
+                if spec == b'%' {
+                    stdout.push(b"%");
+                    i += 2;
+                    continue;
+                }
+                let arg: &[u8] = if argi < words.n {
+                    let a = words.get(argi);
+                    argi += 1;
+                    a
+                } else {
+                    b""
+                };
+                match spec {
+                    b's' => stdout.push(arg),
+                    b'd' | b'i' => {
+                        stdout.push_i64(parse_i64(arg).unwrap_or(0));
+                    }
+                    b'c' => {
+                        if !arg.is_empty() {
+                            stdout.push(&arg[..1]);
+                        }
+                    }
+                    _ => {
+                        stdout.push(b"%");
+                        stdout.push(&[spec]);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            stdout.push(&[fmt[i]]);
+            i += 1;
+        }
+        if argi >= words.n {
+            break;
+        }
+    }
+    0
+}
+
+fn builtin_cat(words: &Words, stdin: &Buf, stdout: &mut Buf, stderr: &mut Buf) -> i64 {
+    if words.n < 2 {
+        stdout.push(stdin.slice());
+        return 0;
+    }
+    let mut code = 0i64;
+    for i in 1..words.n {
+        let path = words.get(i);
+        if path == b"-" {
+            stdout.push(stdin.slice());
+            continue;
+        }
+        let mut data = Buf::new();
+        if read_file(path, &mut data) {
+            stdout.push(data.slice());
+        } else {
+            err_line(stderr, &[b"cat: ", path, b": No such file or directory"]);
+            code = 1;
+        }
+    }
+    code
+}
+
+fn ls_children(sh: &Shell, dir: &[u8], long: bool, recursive: bool, color: bool, stdout: &mut Buf, depth: usize) {
+    // collect child names (fixed table)
+    let mut names = [[0u8; 128]; 64];
+    let mut kinds = [0u64; 64];
+    let mut sizes = [0u64; 64];
+    let mut count = 0usize;
+    let mut idx = 0u64;
+    loop {
+        let mut entry = rt::ListEntry2::new();
+        if rt::list2(idx, &mut entry) < 0 {
+            break;
+        }
+        idx += 1;
+        let name = entry.name_str().as_bytes();
+        if entry.kind == 1 {
+            continue; // programs handled via bin/
+        }
+        let child: Option<&[u8]> = if dir.is_empty() {
+            if name.contains(&b'/') {
+                None
+            } else {
+                Some(name)
+            }
+        } else if name.len() > dir.len()
+            && &name[..dir.len()] == dir
+            && name[dir.len()] == b'/'
+            && !name[dir.len() + 1..].contains(&b'/')
+        {
+            Some(&name[dir.len() + 1..])
+        } else {
+            None
+        };
+        if let Some(child) = child {
+            if count < 64 {
+                names[count][..child.len()].copy_from_slice(child);
+                kinds[count] = entry.kind;
+                sizes[count] = entry.size;
+                count += 1;
+            }
+        }
+    }
+    if dir.is_empty() && count < 64 {
+        names[count][..3].copy_from_slice(b"bin");
+        kinds[count] = 2;
+        sizes[count] = 0;
+        count += 1;
+    }
+    // simple sort by name
+    for a in 0..count {
+        for b in a + 1..count {
+            let na = &names[a];
+            let nb = &names[b];
+            let la = na.iter().position(|&c| c == 0).unwrap_or(128);
+            let lb = nb.iter().position(|&c| c == 0).unwrap_or(128);
+            if &nb[..lb] < &na[..la] {
+                names.swap(a, b);
+                kinds.swap(a, b);
+                sizes.swap(a, b);
+            }
+        }
+    }
+    for i in 0..count {
+        let la = names[i].iter().position(|&c| c == 0).unwrap_or(128);
+        let name = &names[i][..la];
+        if long {
+            stdout.push(if kinds[i] == 2 { b"d" } else { b"-" });
+            stdout.push(b"rw-r--r-- ");
+            let mut sz = Buf::new();
+            sz.push_u64(sizes[i]);
+            for _ in sz.len..8 {
+                stdout.push(b" ");
+            }
+            stdout.push(sz.slice());
+            stdout.push(b" ");
+        }
+        push_ls_name(sh, stdout, name, kinds[i], color);
+        if kinds[i] == 2 {
+            stdout.push(b"/");
+        }
+        stdout.push(b"\n");
+        if recursive && kinds[i] == 2 && depth < 8 {
+            let mut sub = [0u8; 128];
+            let mut slen = 0usize;
+            if !dir.is_empty() {
+                sub[..dir.len()].copy_from_slice(dir);
+                slen = dir.len();
+                sub[slen] = b'/';
+                slen += 1;
+            }
+            sub[slen..slen + la].copy_from_slice(name);
+            slen += la;
+            if &sub[..slen] != b"bin" {
+                ls_children(sh, &sub[..slen], long, recursive, color, stdout, depth + 1);
+            }
+        }
+    }
+}
+
+fn builtin_ls(sh: &Shell, words: &Words, stdout: &mut Buf, stderr: &mut Buf) -> i64 {
+    let mut long = false;
+    let mut recursive = false;
+    let mut color_mode = 0u8;
+    let mut targets = Words::new();
+    for i in 1..words.n {
+        let w = words.get(i);
+        if let Some(m) = parse_color_opt(w) {
+            color_mode = m;
+        } else if w.len() > 1 && w[0] == b'-' {
+            for &c in &w[1..] {
+                match c {
+                    b'l' => long = true,
+                    b'R' => recursive = true,
+                    b'a' => {}
+                    _ => {}
+                }
+            }
+        } else {
+            targets.push(w);
+        }
+    }
+    if targets.n == 0 {
+        targets.push(b".");
+    }
+    let color = color_enabled(sh, color_mode);
+    let mut code = 0i64;
+    for t in 0..targets.n {
+        let target = targets.get(t);
+        let mut abs = [0u8; 128];
+        let alen = normalize(target, &mut abs);
+        let dir = &abs[..alen];
+        if dir == b"bin" {
+            for p in PROGRAMS {
+                if long {
+                    stdout.push(b"-rwxr-xr-x        0 ");
+                }
+                push_ls_name(sh, stdout, p.as_bytes(), 1, color);
+                stdout.push(b"\n");
+            }
+            continue;
+        }
+        match rt::stat(as_str(target)) {
+            Some((1, _)) => {
+                if targets.n > 1 {
+                    stdout.push(target);
+                    stdout.push(b":\n");
+                }
+                ls_children(sh, dir, long, recursive, color, stdout, 0);
+            }
+            Some((0, size)) => {
+                if long {
+                    stdout.push(b"-rw-r--r-- ");
+                    stdout.push_u64(size);
+                    stdout.push(b" ");
+                }
+                push_ls_name(sh, stdout, target, 0, color);
+                stdout.push(b"\n");
+            }
+            _ => {
+                err_line(
+                    stderr,
+                    &[b"ls: cannot access '", target, b"': No such file or directory"],
+                );
+                code = 2;
+            }
+        }
+    }
+    code
+}
+
+fn find_sub(hay: &[u8], needle: &[u8], ignore_case: bool) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    for i in 0..=hay.len() - needle.len() {
+        let mut ok = true;
+        for j in 0..needle.len() {
+            let (a, b) = (hay[i + j], needle[j]);
+            let eq = if ignore_case {
+                a.to_ascii_lowercase() == b.to_ascii_lowercase()
+            } else {
+                a == b
+            };
+            if !eq {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn grep_data(
+    data: &[u8],
+    pat: &[u8],
+    label: Option<&[u8]>,
+    number: bool,
+    invert: bool,
+    ignore_case: bool,
+    count_only: bool,
+    color: bool,
+    stdout: &mut Buf,
+) -> usize {
+    let mut starts = [0usize; 1024];
+    let mut lens = [0usize; 1024];
+    let n = lines_of(data, &mut starts, &mut lens);
+    let mut matched = 0usize;
+    for i in 0..n {
+        let line = &data[starts[i]..starts[i] + lens[i]];
+        let hit = if ignore_case {
+            let mut lower = [0u8; 2048];
+            let take = line.len().min(2048);
+            for j in 0..take {
+                lower[j] = line[j].to_ascii_lowercase();
+            }
+            let mut plower = [0u8; 512];
+            let ptake = pat.len().min(512);
+            for j in 0..ptake {
+                plower[j] = pat[j].to_ascii_lowercase();
+            }
+            contains(&lower[..take], &plower[..ptake])
+        } else {
+            contains(line, pat)
+        };
+        if hit != invert {
+            matched += 1;
+            if !count_only {
+                if let Some(l) = label {
+                    if color {
+                        push_sgr(stdout, b"35");
+                    }
+                    stdout.push(l);
+                    if color {
+                        push_sgr(stdout, b"0");
+                    }
+                    stdout.push(b":");
+                }
+                if number {
+                    if color {
+                        push_sgr(stdout, b"32");
+                    }
+                    stdout.push_u64((i + 1) as u64);
+                    if color {
+                        push_sgr(stdout, b"0");
+                    }
+                    stdout.push(b":");
+                }
+                if color && !invert && !pat.is_empty() {
+                    // highlight every match, GNU grep style (bold red)
+                    let mut pos = 0usize;
+                    while pos < line.len() {
+                        match find_sub(&line[pos..], pat, ignore_case) {
+                            Some(off) => {
+                                stdout.push(&line[pos..pos + off]);
+                                push_sgr(stdout, b"01;31");
+                                stdout.push(&line[pos + off..pos + off + pat.len()]);
+                                push_sgr(stdout, b"0");
+                                pos += off + pat.len();
+                            }
+                            None => {
+                                stdout.push(&line[pos..]);
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    stdout.push(line);
+                }
+                stdout.push(b"\n");
+            }
+        }
+    }
+    if count_only {
+        if let Some(l) = label {
+            stdout.push(l);
+            stdout.push(b":");
+        }
+        stdout.push_u64(matched as u64);
+        stdout.push(b"\n");
+    }
+    matched
+}
+
+fn builtin_grep(
+    sh: &Shell,
+    words: &Words,
+    stdin: &Buf,
+    stdout: &mut Buf,
+    stderr: &mut Buf,
+) -> i64 {
+    let mut number = false;
+    let mut invert = false;
+    let mut ignore_case = false;
+    let mut recursive = false;
+    let mut count_only = false;
+    let mut color_mode = 0u8;
+    let mut i = 1usize;
+    while i < words.n {
+        let w = words.get(i);
+        if let Some(m) = parse_color_opt(w) {
+            color_mode = m;
+            i += 1;
+        } else if w.len() > 1 && w[0] == b'-' && w != b"-" {
+            for &c in &w[1..] {
+                match c {
+                    b'n' => number = true,
+                    b'v' => invert = true,
+                    b'i' => ignore_case = true,
+                    b'r' | b'R' => recursive = true,
+                    b'c' => count_only = true,
+                    _ => {}
+                }
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i >= words.n {
+        err_line(stderr, &[b"grep: usage: grep [-nvicr] pattern [file...]"]);
+        return 2;
+    }
+    let mut pat_buf = [0u8; WORD_CAP];
+    pat_buf[..words.lens[i]].copy_from_slice(words.get(i));
+    let pat_len = words.lens[i];
+    let pat = &pat_buf[..pat_len];
+    i += 1;
+    let color = color_enabled(sh, color_mode);
+    let mut total_matched = 0usize;
+    let mut code = 1i64;
+    if i >= words.n {
+        total_matched += grep_data(
+            stdin.slice(),
+            pat,
+            None,
+            number,
+            invert,
+            ignore_case,
+            count_only,
+            color,
+            stdout,
+        );
+    }
+    let multi = words.n - i > 1 || recursive;
+    while i < words.n {
+        let path = words.get(i);
+        i += 1;
+        match rt::stat(as_str(path)) {
+            Some((1, _)) if recursive => {
+                // walk every file under the directory
+                let mut abs = [0u8; 128];
+                let alen = normalize(path, &mut abs);
+                let dir = &abs[..alen];
+                let mut idx = 0u64;
+                loop {
+                    let mut entry = rt::ListEntry2::new();
+                    if rt::list2(idx, &mut entry) < 0 {
+                        break;
+                    }
+                    idx += 1;
+                    if entry.kind != 0 {
+                        continue;
+                    }
+                    let name = entry.name_str().as_bytes();
+                    let under = dir.is_empty()
+                        || (name.len() > dir.len()
+                            && &name[..dir.len()] == dir
+                            && name[dir.len()] == b'/');
+                    if under {
+                        let mut data = Buf::new();
+                        let mut disp = [0u8; 160];
+                        disp[0] = b'/';
+                        disp[1..1 + name.len()].copy_from_slice(name);
+                        if read_file(&disp[..1 + name.len()], &mut data) {
+                            total_matched += grep_data(
+                                data.slice(),
+                                pat,
+                                Some(&disp[..1 + name.len()]),
+                                number,
+                                invert,
+                                ignore_case,
+                                count_only,
+                                color,
+                                stdout,
+                            );
+                        }
+                    }
+                }
+            }
+            Some((0, _)) => {
+                let mut data = Buf::new();
+                if read_file(path, &mut data) {
+                    total_matched += grep_data(
+                        data.slice(),
+                        pat,
+                        if multi { Some(path) } else { None },
+                        number,
+                        invert,
+                        ignore_case,
+                        count_only,
+                        color,
+                        stdout,
+                    );
+                }
+            }
+            _ => {
+                err_line(stderr, &[b"grep: ", path, b": No such file or directory"]);
+                code = 2;
+            }
+        }
+    }
+    if total_matched > 0 {
+        0
+    } else {
+        code
+    }
+}
+
+/// diff subset: unified-style line diff (LCS), exit 0 same / 1
+/// differ / 2 error. --color highlights - red, + green, headers
+/// bold, like GNU diff --color.
+fn builtin_diff(sh: &Shell, words: &Words, stdout: &mut Buf, stderr: &mut Buf) -> i64 {
+    let mut color_mode = 0u8;
+    let mut files = Words::new();
+    for i in 1..words.n {
+        let w = words.get(i);
+        if let Some(m) = parse_color_opt(w) {
+            color_mode = m;
+        } else if w == b"-u" || w == b"--unified" {
+            // unified is the only format
+        } else {
+            files.push(w);
+        }
+    }
+    if files.n != 2 {
+        err_line(stderr, &[b"diff: usage: diff [--color] file1 file2"]);
+        return 2;
+    }
+    let mut a = Buf::new();
+    let mut b = Buf::new();
+    if !read_file(files.get(0), &mut a) {
+        err_line(stderr, &[b"diff: ", files.get(0), b": No such file or directory"]);
+        return 2;
+    }
+    if !read_file(files.get(1), &mut b) {
+        err_line(stderr, &[b"diff: ", files.get(1), b": No such file or directory"]);
+        return 2;
+    }
+    if a.slice() == b.slice() {
+        return 0;
+    }
+    let color = color_enabled(sh, color_mode);
+    let mut as_ = [0usize; 1024];
+    let mut al = [0usize; 1024];
+    let mut bs = [0usize; 1024];
+    let mut bl = [0usize; 1024];
+    let na = lines_of(a.slice(), &mut as_, &mut al).min(256);
+    let nb = lines_of(b.slice(), &mut bs, &mut bl).min(256);
+    // LCS lengths, (na+1) x (nb+1) capped table
+    let mut dp = [[0u16; 257]; 257];
+    for i in (0..na).rev() {
+        for j in (0..nb).rev() {
+            dp[i][j] = if &a.slice()[as_[i]..as_[i] + al[i]]
+                == &b.slice()[bs[j]..bs[j] + bl[j]]
+            {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    if color {
+        push_sgr(stdout, b"1");
+    }
+    stdout.push(b"--- ");
+    stdout.push(files.get(0));
+    stdout.push(b"\n+++ ");
+    stdout.push(files.get(1));
+    stdout.push(b"\n");
+    if color {
+        push_sgr(stdout, b"0");
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < na || j < nb {
+        if i < na
+            && j < nb
+            && &a.slice()[as_[i]..as_[i] + al[i]] == &b.slice()[bs[j]..bs[j] + bl[j]]
+        {
+            stdout.push(b" ");
+            stdout.push(&a.slice()[as_[i]..as_[i] + al[i]]);
+            stdout.push(b"\n");
+            i += 1;
+            j += 1;
+        } else if j < nb && (i >= na || dp[i][j + 1] >= dp[i + 1][j]) {
+            if color {
+                push_sgr(stdout, b"32");
+            }
+            stdout.push(b"+");
+            stdout.push(&b.slice()[bs[j]..bs[j] + bl[j]]);
+            if color {
+                push_sgr(stdout, b"0");
+            }
+            stdout.push(b"\n");
+            j += 1;
+        } else {
+            if color {
+                push_sgr(stdout, b"31");
+            }
+            stdout.push(b"-");
+            stdout.push(&a.slice()[as_[i]..as_[i] + al[i]]);
+            if color {
+                push_sgr(stdout, b"0");
+            }
+            stdout.push(b"\n");
+            i += 1;
+        }
+    }
+    1
+}
+
+/// sed subset: s<delim>pat<delim>repl<delim>[g] (literal pattern,
+/// & = whole match, \n in replacement), Np, Nd, /pat/p, /pat/d,
+/// with -n and -i. This covers the usual edit pattern
+/// (sed -i 's/old/new/' file).
+fn builtin_sed(
+    words: &Words,
+    stdin: &Buf,
+    stdout: &mut Buf,
+    stderr: &mut Buf,
+) -> i64 {
+    let mut in_place = false;
+    let mut quiet = false;
+    let mut i = 1usize;
+    while i < words.n {
+        let w = words.get(i);
+        if w == b"-i" {
+            in_place = true;
+            i += 1;
+        } else if w == b"-n" {
+            quiet = true;
+            i += 1;
+        } else if w.starts_with(b"-i") && w.len() > 2 {
+            in_place = true; // sed -i'' style collapsed
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i >= words.n {
+        err_line(stderr, &[b"sed: usage: sed [-n] [-i] script [file...]"]);
+        return 2;
+    }
+    let mut script_buf = [0u8; WORD_CAP];
+    script_buf[..words.lens[i]].copy_from_slice(words.get(i));
+    let script_len = words.lens[i];
+    let script = &script_buf[..script_len];
+    i += 1;
+
+    // parse script
+    enum SedCmd {
+        Subst { pat: [u8; 512], pat_len: usize, repl: [u8; 512], repl_len: usize, global: bool },
+        PrintLine(usize),
+        DeleteLine(usize),
+        PrintMatch { pat: [u8; 512], pat_len: usize },
+        DeleteMatch { pat: [u8; 512], pat_len: usize },
+    }
+    let cmd = if script.first() == Some(&b's') && script.len() > 2 {
+        let delim = script[1];
+        let rest = &script[2..];
+        let p1 = match rest.iter().position(|&b| b == delim) {
+            Some(v) => v,
+            None => {
+                err_line(stderr, &[b"sed: unterminated s command"]);
+                return 2;
+            }
+        };
+        let rest2 = &rest[p1 + 1..];
+        let p2 = match rest2.iter().position(|&b| b == delim) {
+            Some(v) => v,
+            None => {
+                err_line(stderr, &[b"sed: unterminated s command"]);
+                return 2;
+            }
+        };
+        let flags = &rest2[p2 + 1..];
+        let mut pat = [0u8; 512];
+        let mut repl = [0u8; 512];
+        pat[..p1.min(512)].copy_from_slice(&rest[..p1.min(512)]);
+        repl[..p2.min(512)].copy_from_slice(&rest2[..p2.min(512)]);
+        SedCmd::Subst {
+            pat,
+            pat_len: p1.min(512),
+            repl,
+            repl_len: p2.min(512),
+            global: flags.contains(&b'g'),
+        }
+    } else if script.first() == Some(&b'/') && script.len() > 2 {
+        let end = script[1..].iter().position(|&b| b == b'/').map(|v| v + 1);
+        match end {
+            Some(e) if e + 1 < script.len() => {
+                let mut pat = [0u8; 512];
+                let plen = (e - 1).min(512);
+                pat[..plen].copy_from_slice(&script[1..1 + plen]);
+                match script[e + 1] {
+                    b'p' => SedCmd::PrintMatch { pat, pat_len: plen },
+                    b'd' => SedCmd::DeleteMatch { pat, pat_len: plen },
+                    _ => {
+                        err_line(stderr, &[b"sed: unsupported script"]);
+                        return 2;
+                    }
+                }
+            }
+            _ => {
+                err_line(stderr, &[b"sed: unsupported script"]);
+                return 2;
+            }
+        }
+    } else {
+        // Np / Nd
+        let mut j = 0usize;
+        while j < script.len() && script[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == 0 || j >= script.len() {
+            err_line(stderr, &[b"sed: unsupported script: ", script]);
+            return 2;
+        }
+        let n = parse_i64(&script[..j]).unwrap_or(0) as usize;
+        match script[j] {
+            b'p' => SedCmd::PrintLine(n),
+            b'd' => SedCmd::DeleteLine(n),
+            _ => {
+                err_line(stderr, &[b"sed: unsupported script"]);
+                return 2;
+            }
+        }
+    };
+
+    let apply = |data: &[u8], out: &mut Buf| {
+        let mut starts = [0usize; 1024];
+        let mut lens = [0usize; 1024];
+        let n = lines_of(data, &mut starts, &mut lens);
+        for li in 0..n {
+            let line = &data[starts[li]..starts[li] + lens[li]];
+            match &cmd {
+                SedCmd::Subst { pat, pat_len, repl, repl_len, global } => {
+                    let pat = &pat[..*pat_len];
+                    let repl = &repl[..*repl_len];
+                    let mut result = Buf::new();
+                    if pat.is_empty() {
+                        result.push(line);
+                    } else {
+                        let mut pos = 0usize;
+                        loop {
+                            match find(&line[pos..], pat) {
+                                Some(off) => {
+                                    result.push(&line[pos..pos + off]);
+                                    // replacement with & and \n
+                                    let mut r = 0usize;
+                                    while r < repl.len() {
+                                        if repl[r] == b'&' {
+                                            result.push(pat);
+                                            r += 1;
+                                        } else if repl[r] == b'\\'
+                                            && r + 1 < repl.len()
+                                            && repl[r + 1] == b'n'
+                                        {
+                                            result.push(b"\n");
+                                            r += 2;
+                                        } else if repl[r] == b'\\'
+                                            && r + 1 < repl.len()
+                                        {
+                                            result.push(&[repl[r + 1]]);
+                                            r += 2;
+                                        } else {
+                                            result.push(&[repl[r]]);
+                                            r += 1;
+                                        }
+                                    }
+                                    pos += off + pat.len();
+                                    if !global {
+                                        result.push(&line[pos..]);
+                                        break;
+                                    }
+                                    if pos >= line.len() {
+                                        break;
+                                    }
+                                }
+                                None => {
+                                    result.push(&line[pos..]);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !quiet {
+                        out.push(result.slice());
+                        out.push(b"\n");
+                    }
+                }
+                SedCmd::PrintLine(want) => {
+                    if li + 1 == *want {
+                        out.push(line);
+                        out.push(b"\n");
+                    }
+                }
+                SedCmd::DeleteLine(want) => {
+                    if li + 1 != *want && !quiet {
+                        out.push(line);
+                        out.push(b"\n");
+                    }
+                }
+                SedCmd::PrintMatch { pat, pat_len } => {
+                    if contains(line, &pat[..*pat_len]) {
+                        out.push(line);
+                        out.push(b"\n");
+                    }
+                }
+                SedCmd::DeleteMatch { pat, pat_len } => {
+                    if !contains(line, &pat[..*pat_len]) && !quiet {
+                        out.push(line);
+                        out.push(b"\n");
+                    }
+                }
+            }
+        }
+    };
+
+    if i >= words.n {
+        if in_place {
+            err_line(stderr, &[b"sed: -i needs a file"]);
+            return 2;
+        }
+        apply(stdin.slice(), stdout);
+        return 0;
+    }
+    let mut code = 0i64;
+    while i < words.n {
+        let path = words.get(i);
+        i += 1;
+        let mut data = Buf::new();
+        if !read_file(path, &mut data) {
+            err_line(stderr, &[b"sed: can't read ", path, b": No such file or directory"]);
+            code = 2;
+            continue;
+        }
+        let mut out = Buf::new();
+        apply(data.slice(), &mut out);
+        if in_place {
+            if !write_file(path, out.slice(), false) {
+                err_line(stderr, &[b"sed: can't write ", path]);
+                code = 2;
+            }
+        } else {
+            stdout.push(out.slice());
+        }
+    }
+    code
+}
+
+fn parse_count(words: &Words, start: usize) -> (usize, usize) {
+    // returns (count, next_index); default 10
+    let mut count = 10usize;
+    let mut i = start;
+    while i < words.n {
+        let w = words.get(i);
+        if w == b"-n" && i + 1 < words.n {
+            count = parse_i64(words.get(i + 1)).unwrap_or(10).max(0) as usize;
+            i += 2;
+        } else if w.len() > 2 && w.starts_with(b"-n") {
+            count = parse_i64(&w[2..]).unwrap_or(10).max(0) as usize;
+            i += 1;
+        } else if w.len() > 1 && w[0] == b'-' && w[1].is_ascii_digit() {
+            count = parse_i64(&w[1..]).unwrap_or(10).max(0) as usize;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    (count, i)
+}
+
+fn builtin_head_tail(
+    words: &Words,
+    stdin: &Buf,
+    stdout: &mut Buf,
+    stderr: &mut Buf,
+    tail: bool,
+) -> i64 {
+    let (count, mut i) = parse_count(words, 1);
+    let mut code = 0i64;
+    let mut any = false;
+    loop {
+        let mut data = Buf::new();
+        if i < words.n {
+            let path = words.get(i);
+            i += 1;
+            if !read_file(path, &mut data) {
+                err_line(stderr, &[b"head/tail: ", path, b": No such file or directory"]);
+                code = 1;
+                if i >= words.n {
+                    break;
+                }
+                continue;
+            }
+        } else if !any {
+            data.set(stdin.slice());
+        } else {
+            break;
+        }
+        any = true;
+        let mut starts = [0usize; 1024];
+        let mut lens = [0usize; 1024];
+        let n = lines_of(data.slice(), &mut starts, &mut lens);
+        let (from, to) = if tail {
+            (n.saturating_sub(count), n)
+        } else {
+            (0, count.min(n))
+        };
+        for li in from..to {
+            stdout.push(&data.data[starts[li]..starts[li] + lens[li]]);
+            stdout.push(b"\n");
+        }
+        if i >= words.n {
+            break;
+        }
+    }
+    code
+}
+
+fn builtin_wc(words: &Words, stdin: &Buf, stdout: &mut Buf, stderr: &mut Buf) -> i64 {
+    let mut want_l = false;
+    let mut want_w = false;
+    let mut want_c = false;
+    let mut i = 1usize;
+    while i < words.n {
+        let w = words.get(i);
+        if w.len() > 1 && w[0] == b'-' {
+            for &c in &w[1..] {
+                match c {
+                    b'l' => want_l = true,
+                    b'w' => want_w = true,
+                    b'c' => want_c = true,
+                    _ => {}
+                }
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !want_l && !want_w && !want_c {
+        want_l = true;
+        want_w = true;
+        want_c = true;
+    }
+    let mut code = 0i64;
+    let mut any = false;
+    loop {
+        let mut data = Buf::new();
+        let mut label: &[u8] = b"";
+        if i < words.n {
+            label = words.get(i);
+            i += 1;
+            if !read_file(label, &mut data) {
+                err_line(stderr, &[b"wc: ", label, b": No such file or directory"]);
+                code = 1;
+                if i >= words.n {
+                    break;
+                }
+                continue;
+            }
+        } else if !any {
+            data.set(stdin.slice());
+        } else {
+            break;
+        }
+        any = true;
+        let bytes = data.slice();
+        let lines = bytes.iter().filter(|&&b| b == b'\n').count();
+        let mut words_count = 0usize;
+        let mut in_word = false;
+        for &b in bytes {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                in_word = false;
+            } else if !in_word {
+                in_word = true;
+                words_count += 1;
+            }
+        }
+        let mut first = true;
+        for (want, val) in [(want_l, lines), (want_w, words_count), (want_c, bytes.len())] {
+            if want {
+                if !first {
+                    stdout.push(b" ");
+                }
+                first = false;
+                stdout.push_u64(val as u64);
+            }
+        }
+        if !label.is_empty() {
+            stdout.push(b" ");
+            stdout.push(label);
+        }
+        stdout.push(b"\n");
+        if i >= words.n {
+            break;
+        }
+    }
+    code
+}
+
+fn builtin_test(words: &Words, start: usize) -> i64 {
+    // test expr / [ expr ]
+    let mut args = Words::new();
+    for i in start..words.n {
+        args.push(words.get(i));
+    }
+    if args.n > 0 && args.get(args.n - 1) == b"]" {
+        args.n -= 1;
+    }
+    let ok = eval_test(&args, 0, args.n);
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn eval_test(args: &Words, lo: usize, hi: usize) -> bool {
+    if lo >= hi {
+        return false;
+    }
+    if args.get(lo) == b"!" {
+        return !eval_test(args, lo + 1, hi);
+    }
+    if hi - lo == 1 {
+        return !args.get(lo).is_empty();
+    }
+    if hi - lo == 2 {
+        let op = args.get(lo);
+        let v = args.get(lo + 1);
+        return match op {
+            b"-e" => rt::stat(as_str(v)).is_some(),
+            b"-f" => matches!(rt::stat(as_str(v)), Some((0, _))),
+            b"-d" => matches!(rt::stat(as_str(v)), Some((1, _))),
+            b"-s" => matches!(rt::stat(as_str(v)), Some((_, s)) if s > 0),
+            b"-z" => v.is_empty(),
+            b"-n" => !v.is_empty(),
+            _ => false,
+        };
+    }
+    if hi - lo == 3 {
+        let a = args.get(lo);
+        let op = args.get(lo + 1);
+        let b = args.get(lo + 2);
+        return match op {
+            b"=" | b"==" => a == b,
+            b"!=" => a != b,
+            b"-eq" => parse_i64(a) == parse_i64(b),
+            b"-ne" => parse_i64(a) != parse_i64(b),
+            b"-lt" => parse_i64(a).unwrap_or(0) < parse_i64(b).unwrap_or(0),
+            b"-le" => parse_i64(a).unwrap_or(0) <= parse_i64(b).unwrap_or(0),
+            b"-gt" => parse_i64(a).unwrap_or(0) > parse_i64(b).unwrap_or(0),
+            b"-ge" => parse_i64(a).unwrap_or(0) >= parse_i64(b).unwrap_or(0),
+            _ => false,
+        };
+    }
+    // a -a b / a -o b (left associative, no precedence)
+    for i in lo + 1..hi {
+        if args.get(i) == b"-a" {
+            return eval_test(args, lo, i) && eval_test(args, i + 1, hi);
+        }
+        if args.get(i) == b"-o" {
+            return eval_test(args, lo, i) || eval_test(args, i + 1, hi);
+        }
+    }
+    false
+}
+
+fn remove_recursive(path: &[u8]) -> bool {
+    match rt::stat(as_str(path)) {
+        Some((0, _)) => rt::remove(as_str(path)) == 0,
+        Some((1, _)) => {
+            let mut abs = [0u8; 128];
+            let alen = normalize(path, &mut abs);
+            let dir = &abs[..alen];
+            // collect children first (table mutates as we delete)
+            let mut children = [[0u8; 160]; 64];
+            let mut child_lens = [0usize; 64];
+            let mut count = 0usize;
+            let mut idx = 0u64;
+            loop {
+                let mut entry = rt::ListEntry2::new();
+                if rt::list2(idx, &mut entry) < 0 {
+                    break;
+                }
+                idx += 1;
+                if entry.kind == 1 {
+                    continue;
+                }
+                let name = entry.name_str().as_bytes();
+                let under = dir.is_empty()
+                    || (name.len() > dir.len()
+                        && &name[..dir.len()] == dir
+                        && name[dir.len()] == b'/');
+                if under && name != dir && count < 64 {
+                    children[count][0] = b'/';
+                    children[count][1..1 + name.len()].copy_from_slice(name);
+                    child_lens[count] = 1 + name.len();
+                    count += 1;
+                }
+            }
+            // deepest first
+            for a in 0..count {
+                for b in a + 1..count {
+                    if child_lens[b] > child_lens[a] {
+                        children.swap(a, b);
+                        child_lens.swap(a, b);
+                    }
+                }
+            }
+            let mut ok = true;
+            for i in 0..count {
+                if rt::remove(as_str(&children[i][..child_lens[i]])) != 0 {
+                    ok = false;
+                }
+            }
+            if !dir.is_empty() && rt::remove(as_str(path)) != 0 {
+                ok = false;
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+fn copy_recursive(src: &[u8], dst: &[u8]) -> bool {
+    match rt::stat(as_str(src)) {
+        Some((0, _)) => {
+            let mut data = Buf::new();
+            read_file(src, &mut data) && write_file(dst, data.slice(), false)
+        }
+        Some((1, _)) => {
+            if rt::mkdir(as_str(dst)) != 0 && rt::stat(as_str(dst)).is_none() {
+                return false;
+            }
+            let mut abs = [0u8; 128];
+            let alen = normalize(src, &mut abs);
+            let dir = &abs[..alen];
+            let mut ok = true;
+            let mut idx = 0u64;
+            loop {
+                let mut entry = rt::ListEntry2::new();
+                if rt::list2(idx, &mut entry) < 0 {
+                    break;
+                }
+                idx += 1;
+                if entry.kind == 1 {
+                    continue;
+                }
+                let name = entry.name_str().as_bytes();
+                let child: Option<&[u8]> = if dir.is_empty() {
+                    if name.contains(&b'/') {
+                        None
+                    } else {
+                        Some(name)
+                    }
+                } else if name.len() > dir.len()
+                    && &name[..dir.len()] == dir
+                    && name[dir.len()] == b'/'
+                    && !name[dir.len() + 1..].contains(&b'/')
+                {
+                    Some(&name[dir.len() + 1..])
+                } else {
+                    None
+                };
+                if let Some(child) = child {
+                    let mut s = Buf::new();
+                    s.push(src);
+                    s.push(b"/");
+                    s.push(child);
+                    let mut d = Buf::new();
+                    d.push(dst);
+                    d.push(b"/");
+                    d.push(child);
+                    let mut sbuf = [0u8; 256];
+                    let mut dbuf = [0u8; 256];
+                    sbuf[..s.len].copy_from_slice(s.slice());
+                    dbuf[..d.len].copy_from_slice(d.slice());
+                    if !copy_recursive(&sbuf[..s.len], &dbuf[..d.len]) {
+                        ok = false;
+                    }
+                }
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+/// Run a builtin; None means "not a builtin, try external program".
+fn builtin(
+    sh: &mut Shell,
+    words: &Words,
+    stdin: &Buf,
+    stdout: &mut Buf,
+    stderr: &mut Buf,
+) -> Option<i64> {
+    let cmd = words.get(0);
+    let code = match cmd {
+        b"echo" => builtin_echo(words, stdout),
+        b"printf" => builtin_printf(words, stdout, stderr),
+        b"cat" => builtin_cat(words, stdin, stdout, stderr),
+        b"ls" => builtin_ls(sh, words, stdout, stderr),
+        b"grep" => builtin_grep(sh, words, stdin, stdout, stderr),
+        b"diff" => builtin_diff(sh, words, stdout, stderr),
+        b"sed" => builtin_sed(words, stdin, stdout, stderr),
+        b"head" => builtin_head_tail(words, stdin, stdout, stderr, false),
+        b"tail" => builtin_head_tail(words, stdin, stdout, stderr, true),
+        b"wc" => builtin_wc(words, stdin, stdout, stderr),
+        b"pwd" => {
+            let mut cwd = [0u8; 128];
+            let n = cwd_bytes(&mut cwd);
+            stdout.push(b"/");
+            stdout.push(&cwd[..n]);
+            stdout.push(b"\n");
+            0
+        }
+        b"cd" => {
+            let target: &[u8] = if words.n > 1 { words.get(1) } else { b"/" };
+            if rt::chdir(as_str(target)) == 0 {
+                0
+            } else {
+                err_line(stderr, &[b"cd: ", target, b": No such file or directory"]);
+                1
+            }
+        }
+        b"mkdir" => {
+            let mut parents = false;
+            let mut code = 0i64;
+            for i in 1..words.n {
+                let w = words.get(i);
+                if w == b"-p" {
+                    parents = true;
+                    continue;
+                }
+                if parents {
+                    // create each prefix
+                    let mut abs = [0u8; 128];
+                    let alen = normalize(w, &mut abs);
+                    let mut j = 0usize;
+                    let mut ok = true;
+                    while j < alen {
+                        while j < alen && abs[j] != b'/' {
+                            j += 1;
+                        }
+                        let prefix = &abs[..j];
+                        if rt::stat(as_str(prefix)).is_none()
+                            && rt::mkdir(as_str(prefix)) != 0
+                        {
+                            ok = false;
+                        }
+                        j += 1;
+                    }
+                    if !ok {
+                        err_line(stderr, &[b"mkdir: cannot create directory '", w, b"'"]);
+                        code = 1;
+                    }
+                } else if rt::mkdir(as_str(w)) != 0 {
+                    err_line(stderr, &[b"mkdir: cannot create directory '", w, b"'"]);
+                    code = 1;
+                }
+            }
+            code
+        }
+        b"rm" => {
+            let mut recursive = false;
+            let mut force = false;
+            let mut code = 0i64;
+            for i in 1..words.n {
+                let w = words.get(i);
+                if w.len() > 1 && w[0] == b'-' {
+                    for &c in &w[1..] {
+                        match c {
+                            b'r' | b'R' => recursive = true,
+                            b'f' => force = true,
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                let ok = if recursive {
+                    remove_recursive(w)
+                } else {
+                    match rt::stat(as_str(w)) {
+                        Some((1, _)) => {
+                            err_line(stderr, &[b"rm: cannot remove '", w, b"': Is a directory"]);
+                            false
+                        }
+                        Some(_) => rt::remove(as_str(w)) == 0,
+                        None => false,
+                    }
+                };
+                if !ok && !force {
+                    if rt::stat(as_str(w)).is_none() {
+                        err_line(stderr, &[b"rm: cannot remove '", w, b"': No such file or directory"]);
+                    }
+                    code = 1;
+                }
+            }
+            code
+        }
+        b"cp" | b"mv" => {
+            let mut recursive = false;
+            let mut args = Words::new();
+            for i in 1..words.n {
+                let w = words.get(i);
+                if w.len() > 1 && w[0] == b'-' {
+                    for &c in &w[1..] {
+                        if c == b'r' || c == b'R' {
+                            recursive = true;
+                        }
+                    }
+                } else {
+                    args.push(w);
+                }
+            }
+            if args.n < 2 {
+                err_line(stderr, &[cmd, b": missing operand"]);
+                1
+            } else {
+                let src = args.get(0);
+                let mut dst_buf = [0u8; 256];
+                let mut dst_len = args.lens[1];
+                dst_buf[..dst_len].copy_from_slice(args.get(1));
+                // dst is a directory: place inside it
+                if matches!(rt::stat(as_str(&dst_buf[..dst_len])), Some((1, _))) {
+                    let base = match src.iter().rposition(|&b| b == b'/') {
+                        Some(idx) => &src[idx + 1..],
+                        None => src,
+                    };
+                    dst_buf[dst_len] = b'/';
+                    dst_len += 1;
+                    dst_buf[dst_len..dst_len + base.len()].copy_from_slice(base);
+                    dst_len += base.len();
+                }
+                let dst = &dst_buf[..dst_len];
+                if cmd == b"mv" {
+                    if rt::rename(as_str(src), as_str(dst)) == 0 {
+                        0
+                    } else if copy_recursive(src, dst) && remove_recursive(src) {
+                        0
+                    } else {
+                        err_line(stderr, &[b"mv: cannot move '", src, b"' to '", dst, b"'"]);
+                        1
+                    }
+                } else if matches!(rt::stat(as_str(src)), Some((1, _))) && !recursive {
+                    err_line(stderr, &[b"cp: -r not specified; omitting directory '", src, b"'"]);
+                    1
+                } else if copy_recursive(src, dst) {
+                    0
+                } else {
+                    err_line(stderr, &[b"cp: cannot copy '", src, b"' to '", dst, b"'"]);
+                    1
+                }
+            }
+        }
+        b"touch" => {
+            let mut code = 0i64;
+            for i in 1..words.n {
+                let w = words.get(i);
+                if rt::stat(as_str(w)).is_none() {
+                    let fd = rt::open(as_str(w), rt::OPEN_APPEND);
+                    if fd < 0 {
+                        err_line(stderr, &[b"touch: cannot touch '", w, b"'"]);
+                        code = 1;
+                    } else {
+                        rt::close(fd);
+                    }
+                }
+            }
+            code
+        }
+        b"test" => builtin_test(words, 1),
+        b"[" => builtin_test(words, 1),
+        b"true" => 0,
+        b"false" => 1,
+        b"exit" => {
+            let code = if words.n > 1 {
+                parse_i64(words.get(1)).unwrap_or(0)
+            } else {
+                sh.last_status
+            };
+            sh.exited = true;
+            sh.exit_code = code;
+            code
+        }
+        b"export" => {
+            for i in 1..words.n {
+                let w = words.get(i);
+                if let Some(eq) = w.iter().position(|&b| b == b'=') {
+                    let mut name = [0u8; 32];
+                    let mut val = [0u8; 512];
+                    name[..eq.min(32)].copy_from_slice(&w[..eq.min(32)]);
+                    let vlen = (w.len() - eq - 1).min(512);
+                    val[..vlen].copy_from_slice(&w[eq + 1..eq + 1 + vlen]);
+                    sh.set_var(&name[..eq.min(32)], &val[..vlen]);
+                }
+            }
+            0
+        }
+        b"env" => {
+            stdout.push(b"PATH=/bin\nPWD=/");
+            let mut cwd = [0u8; 128];
+            let n = cwd_bytes(&mut cwd);
+            stdout.push(&cwd[..n]);
+            stdout.push(b"\n");
+            for v in sh.vars[..sh.nvars].iter() {
+                stdout.push(&v.name[..v.name_len]);
+                stdout.push(b"=");
+                stdout.push(&v.val[..v.val_len]);
+                stdout.push(b"\n");
+            }
+            0
+        }
+        b"sleep" => {
+            let secs = if words.n > 1 {
+                parse_i64(words.get(1)).unwrap_or(0)
+            } else {
+                0
+            };
+            if secs > 0 {
+                rt::sleep_ms((secs as u64) * 1000);
+            }
+            0
+        }
+        b"seq" => {
+            let (mut a, mut step, mut b) = (1i64, 1i64, 0i64);
+            match words.n {
+                2 => b = parse_i64(words.get(1)).unwrap_or(0),
+                3 => {
+                    a = parse_i64(words.get(1)).unwrap_or(1);
+                    b = parse_i64(words.get(2)).unwrap_or(0);
+                }
+                4 => {
+                    a = parse_i64(words.get(1)).unwrap_or(1);
+                    step = parse_i64(words.get(2)).unwrap_or(1);
+                    b = parse_i64(words.get(3)).unwrap_or(0);
+                }
+                _ => {}
+            }
+            if step == 0 {
+                step = 1;
+            }
+            let mut v = a;
+            let mut guard = 0;
+            while (step > 0 && v <= b) || (step < 0 && v >= b) {
+                stdout.push_i64(v);
+                stdout.push(b"\n");
+                v += step;
+                guard += 1;
+                if guard > 100000 {
+                    break;
+                }
+            }
+            0
+        }
+        b"sort" => {
+            let mut reverse = false;
+            let mut numeric = false;
+            let mut i = 1usize;
+            while i < words.n && words.get(i).starts_with(b"-") && words.lens[i] > 1 {
+                for &c in &words.get(i)[1..] {
+                    match c {
+                        b'r' => reverse = true,
+                        b'n' => numeric = true,
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            let mut data = Buf::new();
+            if i < words.n {
+                if !read_file(words.get(i), &mut data) {
+                    err_line(stderr, &[b"sort: ", words.get(i), b": No such file or directory"]);
+                    return Some(2);
+                }
+            } else {
+                data.set(stdin.slice());
+            }
+            let mut starts = [0usize; 1024];
+            let mut lens = [0usize; 1024];
+            let n = lines_of(data.slice(), &mut starts, &mut lens);
+            let mut order = [0usize; 1024];
+            for k in 0..n {
+                order[k] = k;
+            }
+            for a in 0..n {
+                for b in a + 1..n {
+                    let la = &data.data[starts[order[a]]..starts[order[a]] + lens[order[a]]];
+                    let lb = &data.data[starts[order[b]]..starts[order[b]] + lens[order[b]]];
+                    let less = if numeric {
+                        parse_i64(lb).unwrap_or(0) < parse_i64(la).unwrap_or(0)
+                    } else {
+                        lb < la
+                    };
+                    if less != reverse {
+                        order.swap(a, b);
+                    }
+                }
+            }
+            for k in 0..n {
+                stdout.push(&data.data[starts[order[k]]..starts[order[k]] + lens[order[k]]]);
+                stdout.push(b"\n");
+            }
+            0
+        }
+        b"uniq" => {
+            let mut data = Buf::new();
+            if words.n > 1 {
+                if !read_file(words.get(1), &mut data) {
+                    err_line(stderr, &[b"uniq: ", words.get(1), b": No such file or directory"]);
+                    return Some(1);
+                }
+            } else {
+                data.set(stdin.slice());
+            }
+            let mut starts = [0usize; 1024];
+            let mut lens = [0usize; 1024];
+            let n = lines_of(data.slice(), &mut starts, &mut lens);
+            let mut prev: &[u8] = b"\0";
+            for li in 0..n {
+                let line = &data.data[starts[li]..starts[li] + lens[li]];
+                if line != prev {
+                    stdout.push(line);
+                    stdout.push(b"\n");
+                }
+                prev = line;
+            }
+            0
+        }
+        b"cut" => {
+            let mut delim = b'\t';
+            let mut field = 1usize;
+            let mut i = 1usize;
+            while i < words.n {
+                let w = words.get(i);
+                if w == b"-d" && i + 1 < words.n {
+                    delim = words.get(i + 1).first().copied().unwrap_or(b'\t');
+                    i += 2;
+                } else if w.starts_with(b"-d") && w.len() > 2 {
+                    delim = w[2];
+                    i += 1;
+                } else if w == b"-f" && i + 1 < words.n {
+                    field = parse_i64(words.get(i + 1)).unwrap_or(1).max(1) as usize;
+                    i += 2;
+                } else if w.starts_with(b"-f") && w.len() > 2 {
+                    field = parse_i64(&w[2..]).unwrap_or(1).max(1) as usize;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut data = Buf::new();
+            if i < words.n {
+                if !read_file(words.get(i), &mut data) {
+                    err_line(stderr, &[b"cut: ", words.get(i), b": No such file or directory"]);
+                    return Some(1);
+                }
+            } else {
+                data.set(stdin.slice());
+            }
+            let mut starts = [0usize; 1024];
+            let mut lens = [0usize; 1024];
+            let n = lines_of(data.slice(), &mut starts, &mut lens);
+            for li in 0..n {
+                let line = &data.data[starts[li]..starts[li] + lens[li]];
+                let mut f = 1usize;
+                let mut pos = 0usize;
+                let mut emitted = false;
+                loop {
+                    let end = line[pos..]
+                        .iter()
+                        .position(|&b| b == delim)
+                        .map(|v| pos + v)
+                        .unwrap_or(line.len());
+                    if f == field {
+                        stdout.push(&line[pos..end]);
+                        emitted = true;
+                        break;
+                    }
+                    if end >= line.len() {
+                        break;
+                    }
+                    pos = end + 1;
+                    f += 1;
+                }
+                if !emitted && !line.contains(&delim) {
+                    stdout.push(line);
+                }
+                stdout.push(b"\n");
+            }
+            0
+        }
+        b"tr" => {
+            if words.n < 3 {
+                err_line(stderr, &[b"tr: usage: tr set1 set2"]);
+                return Some(1);
+            }
+            // expand ranges like a-z in both sets
+            let expand = |set: &[u8], out: &mut [u8; 256]| -> usize {
+                let mut n = 0usize;
+                let mut i = 0usize;
+                while i < set.len() {
+                    if i + 2 < set.len() && set[i + 1] == b'-' {
+                        let mut c = set[i];
+                        while c <= set[i + 2] && n < 256 {
+                            out[n] = c;
+                            n += 1;
+                            if c == 255 {
+                                break;
+                            }
+                            c += 1;
+                        }
+                        i += 3;
+                    } else {
+                        if n < 256 {
+                            out[n] = set[i];
+                            n += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                n
+            };
+            let mut set1_buf = [0u8; 256];
+            let mut set2_buf = [0u8; 256];
+            let set1_len = expand(words.get(1), &mut set1_buf);
+            let set2_len = expand(words.get(2), &mut set2_buf);
+            let set1 = &set1_buf[..set1_len];
+            let set2 = &set2_buf[..set2_len];
+            for &b in stdin.slice() {
+                match set1.iter().position(|&c| c == b) {
+                    Some(idx) => {
+                        let r = if idx < set2.len() {
+                            set2[idx]
+                        } else {
+                            *set2.last().unwrap_or(&b)
+                        };
+                        stdout.push(&[r]);
+                    }
+                    None => stdout.push(&[b]),
+                }
+            }
+            0
+        }
+        b"basename" => {
+            if words.n > 1 {
+                let p = words.get(1);
+                let base = match p.iter().rposition(|&b| b == b'/') {
+                    Some(idx) => &p[idx + 1..],
+                    None => p,
+                };
+                stdout.push(base);
+                stdout.push(b"\n");
+            }
+            0
+        }
+        b"dirname" => {
+            if words.n > 1 {
+                let p = words.get(1);
+                match p.iter().rposition(|&b| b == b'/') {
+                    Some(0) => stdout.push(b"/\n"),
+                    Some(idx) => {
+                        stdout.push(&p[..idx]);
+                        stdout.push(b"\n");
+                    }
+                    None => stdout.push(b".\n"),
+                }
+            }
+            0
+        }
+        b"which" => {
+            let mut code = 0i64;
+            for i in 1..words.n {
+                let w = words.get(i);
+                if is_program(w) {
+                    stdout.push(b"/bin/");
+                    stdout.push(if w.starts_with(b"bin/") { &w[4..] } else { w });
+                    stdout.push(b"\n");
+                } else {
+                    code = 1;
+                }
+            }
+            code
+        }
+        b"date" => {
+            let d = rt::date();
+            stdout.push_i64(d[0]);
+            stdout.push(b"-");
+            stdout.push_u64(d[1] as u64);
+            stdout.push(b"-");
+            stdout.push_u64(d[2] as u64);
+            stdout.push(b" ");
+            stdout.push_u64(d[3] as u64);
+            stdout.push(b":");
+            stdout.push_u64(d[4] as u64);
+            stdout.push(b":");
+            stdout.push_u64(d[5] as u64);
+            stdout.push(b"\n");
+            0
+        }
+        _ => return None,
+    };
+    Some(code)
+}
+
+// ---------- execution ----------
+fn run_external(
+    words: &Words,
+    stdout: &mut Buf,
+    stderr: &mut Buf,
+) -> i64 {
+    let name = words.get(0);
+    let prog = if name.starts_with(b"bin/") { &name[4..] } else { name };
+    // join remaining words as the single argument string
+    let mut arg = Buf::new();
+    for i in 1..words.n {
+        if i > 1 {
+            arg.push(b" ");
+        }
+        arg.push(words.get(i));
+    }
+    let pid = rt::spawn_capture(as_str(prog), as_str(arg.slice()));
+    if pid < 0 {
+        err_line(stderr, &[b"sh: ", name, b": command not found"]);
+        return 127;
+    }
+    let mut code = rt::wait_timeout(pid, 120000);
+    if code == -11 {
+        rt::kill(pid, 124);
+        code = rt::wait(pid);
+    }
+    let mut captured = Buf::new();
+    let n = rt::capture_read(pid, &mut captured.data);
+    if n > 0 {
+        captured.len = n as usize;
+        stdout.push(captured.slice());
+    }
+    code
+}
+
+fn exec_stage(
+    sh: &mut Shell,
+    stage: &[u8],
+    stdin: &Buf,
+    stdout: &mut Buf,
+    stderr: &mut Buf,
+) -> i64 {
+    let mut raw_words = Words::new();
+    tokenize(stage, &mut raw_words);
+    if raw_words.n == 0 {
+        return 0;
+    }
+    // unsupported constructs: explicit error, never mis-execute
+    let first = raw_words.get(0);
+    for kw in [
+        b"if".as_slice(),
+        b"for",
+        b"while",
+        b"until",
+        b"case",
+        b"function",
+        b"[[",
+        b"((",
+        b"{",
+        b"(",
+    ] {
+        if first == kw {
+            err_line(
+                stderr,
+                &[b"sh: unsupported syntax: ", kw, b" (bash subset, see README)"],
+            );
+            return 2;
+        }
+    }
+    // separate redirections from words, expanding as we go
+    let mut words = Words::new();
+    let mut stage_stdin = Buf::new();
+    stage_stdin.set(stdin.slice());
+    let mut out_file: Option<([u8; 256], usize, bool)> = None;
+    let mut err_file: Option<([u8; 256], usize, bool)> = None;
+    let mut err_to_out = false;
+    let mut i = 0usize;
+    while i < raw_words.n {
+        let w = raw_words.get(i);
+        let is_redir = matches!(w, b">" | b">>" | b"<" | b"2>" | b"2>>" | b"1>");
+        if w == b"2>&1" {
+            err_to_out = true;
+            i += 1;
+            continue;
+        }
+        if w == b"1>&2" {
+            // stdout to stderr: handled by swapping at the end
+            err_file = Some(([0; 256], 0, false));
+            i += 1;
+            continue;
+        }
+        if is_redir {
+            if i + 1 >= raw_words.n {
+                err_line(stderr, &[b"sh: syntax error near unexpected token `newline'"]);
+                return 2;
+            }
+            let mut expanded = Words::new();
+            expand_word(sh, raw_words.get(i + 1), &mut expanded);
+            let target = if expanded.n > 0 { expanded.get(0) } else { b"" };
+            let mut tbuf = [0u8; 256];
+            let tlen = target.len().min(256);
+            tbuf[..tlen].copy_from_slice(&target[..tlen]);
+            match w {
+                b"<" => {
+                    if target == b"__heredoc__" && sh.heredoc_set {
+                        stage_stdin.set(sh.heredoc.slice());
+                    } else if !read_file(target, &mut stage_stdin) {
+                        err_line(
+                            stderr,
+                            &[b"sh: ", target, b": No such file or directory"],
+                        );
+                        return 1;
+                    }
+                }
+                b">" | b"1>" => out_file = Some((tbuf, tlen, false)),
+                b">>" => out_file = Some((tbuf, tlen, true)),
+                b"2>" => err_file = Some((tbuf, tlen, false)),
+                b"2>>" => err_file = Some((tbuf, tlen, true)),
+                _ => {}
+            }
+            i += 2;
+            continue;
+        }
+        expand_word(sh, w, &mut words);
+        i += 1;
+    }
+    if words.n == 0 {
+        // pure redirections / assignments handled below
+        if let Some((path, plen, append)) = out_file {
+            write_file(&path[..plen], b"", append);
+        }
+        return 0;
+    }
+    // leading VAR=value assignments
+    let mut assign_end = 0usize;
+    while assign_end < words.n {
+        let w = words.get(assign_end);
+        let eq = w.iter().position(|&b| b == b'=');
+        let is_assign = match eq {
+            Some(e) => {
+                e > 0
+                    && w[..e]
+                        .iter()
+                        .all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+                    && (w[0].is_ascii_alphabetic() || w[0] == b'_')
+            }
+            None => false,
+        };
+        if !is_assign {
+            break;
+        }
+        assign_end += 1;
+    }
+    if assign_end == words.n {
+        for k in 0..assign_end {
+            let w = words.get(k);
+            let eq = w.iter().position(|&b| b == b'=').unwrap();
+            let mut name = [0u8; 32];
+            let mut val = [0u8; 512];
+            name[..eq.min(32)].copy_from_slice(&w[..eq.min(32)]);
+            let vlen = (w.len() - eq - 1).min(512);
+            val[..vlen].copy_from_slice(&w[eq + 1..eq + 1 + vlen]);
+            sh.set_var(&name[..eq.min(32)], &val[..vlen]);
+        }
+        return 0;
+    }
+    if assign_end > 0 {
+        // VAR=value cmd: set for this command (kept afterwards;
+        // documented simplification, upstream uses a fresh subshell
+        // per action so persistence is invisible across actions)
+        for k in 0..assign_end {
+            let w = words.get(k);
+            let eq = w.iter().position(|&b| b == b'=').unwrap();
+            let mut name = [0u8; 32];
+            let mut val = [0u8; 512];
+            name[..eq.min(32)].copy_from_slice(&w[..eq.min(32)]);
+            let vlen = (w.len() - eq - 1).min(512);
+            val[..vlen].copy_from_slice(&w[eq + 1..eq + 1 + vlen]);
+            sh.set_var(&name[..eq.min(32)], &val[..vlen]);
+        }
+        let mut shifted = Words::new();
+        for k in assign_end..words.n {
+            shifted.push(words.get(k));
+        }
+        words = shifted;
+    }
+
+    if out_file.is_some() {
+        sh.stage_tty = false; // redirected to a file: not a tty
+    }
+    let mut stage_out = Buf::new();
+    let mut stage_err = Buf::new();
+    let code = match builtin(sh, &words, &stage_stdin, &mut stage_out, &mut stage_err) {
+        Some(c) => c,
+        None => {
+            if is_program(words.get(0)) {
+                run_external(&words, &mut stage_out, &mut stage_err)
+            } else {
+                err_line(stderr, &[b"sh: ", words.get(0), b": command not found"]);
+                return 127;
+            }
+        }
+    };
+    // apply redirections
+    if err_to_out {
+        stage_out.push(stage_err.slice());
+        stage_err.clear();
+    }
+    match out_file {
+        Some((path, plen, append)) => {
+            if !write_file(&path[..plen], stage_out.slice(), append) {
+                err_line(stderr, &[b"sh: ", &path[..plen], b": cannot create file"]);
+                return 1;
+            }
+        }
+        None => stdout.push(stage_out.slice()),
+    }
+    match err_file {
+        Some((path, plen, append)) => {
+            if plen == 0 {
+                stderr.push(stage_out.slice());
+            } else if !write_file(&path[..plen], stage_err.slice(), append) {
+                err_line(stderr, &[b"sh: ", &path[..plen], b": cannot create file"]);
+                return 1;
+            }
+        }
+        None => stderr.push(stage_err.slice()),
+    }
+    code
+}
+
+fn exec_pipeline(
+    sh: &mut Shell,
+    cmd: &[u8],
+    stdin: &Buf,
+    stdout: &mut Buf,
+    stderr: &mut Buf,
+) -> i64 {
+    let mut starts = [0usize; 16];
+    let mut lens = [0usize; 16];
+    let n = split_pipeline(cmd, &mut starts, &mut lens);
+    let mut current_in = Buf::new();
+    current_in.set(stdin.slice());
+    let mut code = 0i64;
+    for s in 0..n {
+        let stage = &cmd[starts[s]..starts[s] + lens[s]];
+        if trim(stage).is_empty() {
+            continue;
+        }
+        let mut stage_out = Buf::new();
+        // --color=auto: only the last pipeline stage can be the tty
+        sh.stage_tty = s + 1 == n && rt::isatty(1);
+        code = exec_stage(sh, stage, &current_in, &mut stage_out, stderr);
+        sh.last_status = code;
+        if s + 1 == n {
+            stdout.push(stage_out.slice());
+        } else {
+            current_in.set(stage_out.slice());
+        }
+        if sh.exited {
+            break;
+        }
+    }
+    code
+}
+
+/// Extract a heredoc (<<EOF / <<'EOF' / <<-"EOF") from the command:
+/// stores the body in sh.heredoc and rewrites the operator to
+/// `< __heredoc__`. One heredoc per command (documented).
+fn extract_heredoc(sh: &mut Shell, cmd: &[u8], out: &mut Buf) {
+    sh.heredoc_set = false;
+    // find << outside quotes on the first line
+    let first_line_end = cmd.iter().position(|&b| b == b'\n').unwrap_or(cmd.len());
+    let first = &cmd[..first_line_end];
+    let mut i = 0usize;
+    let mut quote = 0u8;
+    let mut at: Option<usize> = None;
+    while i + 1 < first.len() {
+        let ch = first[i];
+        if quote == b'\'' {
+            if ch == b'\'' {
+                quote = 0;
+            }
+        } else if quote == b'"' {
+            if ch == b'"' {
+                quote = 0;
+            }
+        } else if ch == b'\'' || ch == b'"' {
+            quote = ch;
+        } else if ch == b'<' && first[i + 1] == b'<' {
+            at = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let at = match at {
+        Some(v) => v,
+        None => {
+            out.set(cmd);
+            return;
+        }
+    };
+    // delimiter word after <<
+    let mut j = at + 2;
+    if j < first.len() && first[j] == b'-' {
+        j += 1;
+    }
+    while j < first.len() && (first[j] == b' ' || first[j] == b'\t') {
+        j += 1;
+    }
+    let mut delim = [0u8; 64];
+    let mut dlen = 0usize;
+    let mut quoted = false;
+    while j < first.len() {
+        let ch = first[j];
+        if ch == b'\'' || ch == b'"' {
+            quoted = true;
+            j += 1;
+            continue;
+        }
+        if ch == b' ' || ch == b'\t' || ch == b';' || ch == b'|' || ch == b'&'
+            || ch == b'>' || ch == b'<'
+        {
+            break;
+        }
+        if dlen < 64 {
+            delim[dlen] = ch;
+            dlen += 1;
+        }
+        j += 1;
+    }
+    let _ = quoted;
+    if dlen == 0 || first_line_end >= cmd.len() {
+        out.set(cmd);
+        return;
+    }
+    // body: lines after the first until a line == delimiter
+    let body_start = first_line_end + 1;
+    let mut pos = body_start;
+    let mut body_end = cmd.len();
+    let mut after = cmd.len();
+    while pos < cmd.len() {
+        let line_end = cmd[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|v| pos + v)
+            .unwrap_or(cmd.len());
+        if trim(&cmd[pos..line_end]) == &delim[..dlen] {
+            body_end = pos;
+            after = if line_end < cmd.len() { line_end + 1 } else { line_end };
+            break;
+        }
+        pos = if line_end < cmd.len() { line_end + 1 } else { line_end };
+    }
+    sh.heredoc.set(&cmd[body_start..body_end]);
+    sh.heredoc_set = true;
+    out.clear();
+    out.push(&cmd[..at]);
+    out.push(b"< __heredoc__ ");
+    out.push(&cmd[j..first_line_end]);
+    if after < cmd.len() {
+        out.push(b"\n");
+        out.push(&cmd[after..]);
+    }
+}
+
+fn exec_list(
+    sh: &mut Shell,
+    cmd: &[u8],
+    stdin: &Buf,
+    stdout: &mut Buf,
+    stderr: &mut Buf,
+) -> i64 {
+    let mut rewritten = Buf::new();
+    extract_heredoc(sh, cmd, &mut rewritten);
+    let cmd_copy = {
+        let mut b = Buf::new();
+        b.set(rewritten.slice());
+        b
+    };
+    let cmd = cmd_copy.slice();
+    let seg = split_list(cmd);
+    let mut code = sh.last_status;
+    for s in 0..seg.n {
+        let part = &cmd[seg.starts[s]..seg.starts[s] + seg.lens[s]];
+        if trim(part).is_empty() {
+            continue;
+        }
+        let run = match seg.ops[s] {
+            1 => code == 0,
+            2 => code != 0,
+            _ => true,
+        };
+        if !run {
+            continue;
+        }
+        // background & is unsupported (single & not part of &&/2>&1)
+        code = exec_pipeline(sh, part, stdin, stdout, stderr);
+        sh.last_status = code;
+        if sh.exited {
+            break;
+        }
+    }
+    code
+}
+
+/// Expand and print PS1 like bash: \\u \\h \\w \\W \\$
+/// \\\\ and \\[ \\] (ignored), \\e escape. NO_COLOR strips
+/// ANSI sequences from the prompt.
+fn print_prompt(sh: &Shell) {
+    let mut ps1 = [0u8; 512];
+    let raw = sh.get_var(b"PS1");
+    ps1[..raw.len()].copy_from_slice(raw);
+    let ps1 = &ps1[..raw.len()];
+    let mut cwd = [0u8; 128];
+    let clen = cwd_bytes(&mut cwd);
+    let mut out = Buf::new();
+    let mut i = 0;
+    while i < ps1.len() {
+        if ps1[i] == b'\\' && i + 1 < ps1.len() {
+            let c = ps1[i + 1];
+            i += 2;
+            match c {
+                b'u' => out.push(sh.get_var(b"USER")),
+                b'h' => out.push(sh.get_var(b"HOSTNAME")),
+                b'w' => {
+                    if clen == 0 {
+                        out.push(b"~");
+                    } else {
+                        out.push(b"/");
+                        out.push(&cwd[..clen]);
+                    }
+                }
+                b'W' => {
+                    if clen == 0 {
+                        out.push(b"~");
+                    } else {
+                        let base = cwd[..clen]
+                            .iter()
+                            .rposition(|&x| x == b'/')
+                            .map(|k| k + 1)
+                            .unwrap_or(0);
+                        out.push(&cwd[base..clen]);
+                    }
+                }
+                b'$' => out.push(b"$"),
+                b'e' => out.push(b"\x1b"),
+                b'[' | b']' => {}
+                b'\\' => out.push(b"\\"),
+                _ => {
+                    out.push(b"\\");
+                    out.push(&[c]);
+                }
+            }
+        } else {
+            out.push(&ps1[i..i + 1]);
+            i += 1;
+        }
+    }
+    if sh.has_var(b"NO_COLOR") {
+        // strip ANSI escapes
+        let mut plain = Buf::new();
+        let data = out.slice();
+        let mut j = 0;
+        while j < data.len() {
+            if data[j] == 0x1b {
+                j += 1;
+                if j < data.len() && data[j] == b'[' {
+                    j += 1;
+                    while j < data.len() && !(0x40..=0x7e).contains(&data[j]) {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+            } else {
+                plain.push(&data[j..j + 1]);
+                j += 1;
+            }
+        }
+        rt::write_bytes(plain.slice());
+    } else {
+        rt::write_bytes(out.slice());
+    }
+}
+
+fn main() {
+    // argv[1] is the command (bash -c equivalent); no arg = read
+    // commands from stdin lines (interactive-ish, used by tests).
+    let mut arg = [0u8; 4096];
+    let arg_len = if rt::argc() > 1 {
+        rt::arg_copy(1, &mut arg)
+    } else {
+        0
+    };
+    let mut sh = Shell::new();
+    sh.set_var(b"PAGER", b"cat");
+    sh.set_var(b"MANPAGER", b"cat");
+    sh.set_var(b"LESS", b"-R");
+    sh.set_var(b"TERM", b"xterm-256color");
+    sh.set_var(b"USER", b"john");
+    sh.set_var(b"HOSTNAME", b"rattleos");
+    sh.set_var(b"HOME", b"/");
+    sh.set_var(
+        b"PS1",
+        b"\\[\\e[01;32m\\]\\h\\[\\e[0m\\]:\\[\\e[01;34m\\]\\w\\[\\e[0m\\]\\$ ",
+    );
+    sh.set_var(
+        b"LS_COLORS",
+        b"di=01;34:ln=01;36:ex=01;32:fi=0:*.tar=01;31:*.gz=01;31:*.zip=01;31:*.png=01;35:*.jpg=01;35",
+    );
+    if arg_len > 0 {
+        let mut cmd = Buf::new();
+        cmd.push(&arg[..arg_len]);
+        let stdin = Buf::new();
+        let mut stdout = Buf::new();
+        let mut stderr = Buf::new();
+        let code = exec_list(&mut sh, cmd.slice(), &stdin, &mut stdout, &mut stderr);
+        rt::write_bytes(stdout.slice());
+        rt::write_bytes(stderr.slice());
+        rt::exit(code as i32);
+    }
+    // stdin mode: one command per line; interactive (tty) gets a
+    // bash-style PS1 prompt, piped/captured stdin gets none.
+    let interactive = rt::isatty(0);
+    let mut line = [0u8; 2048];
+    loop {
+        if interactive {
+            print_prompt(&sh);
+        }
+        let n = rt::read_line(&mut line);
+        if n <= 0 {
+            break;
+        }
+        let stdin = Buf::new();
+        let mut stdout = Buf::new();
+        let mut stderr = Buf::new();
+        let code = exec_list(
+            &mut sh,
+            &line[..n as usize],
+            &stdin,
+            &mut stdout,
+            &mut stderr,
+        );
+        rt::write_bytes(stdout.slice());
+        rt::write_bytes(stderr.slice());
+        if sh.exited {
+            rt::exit(code as i32);
+        }
+    }
+    rt::exit(sh.last_status as i32);
+}

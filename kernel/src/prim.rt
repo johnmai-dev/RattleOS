@@ -1,0 +1,192 @@
+// Bindings to the asm machine boundary (stub/stub.S): the instructions
+// Rattle cannot express. Everything else in the OS is Rattle.
+#![dialect(Rust)]
+
+unsafe extern "C" {
+    #[unconfined]
+    safe fn asm_inb(port: u16) -> u8;
+    #[unconfined]
+    safe fn asm_outb(port: u16, value: u8);
+    #[unconfined]
+    safe fn asm_inw(port: u16) -> u16;
+    #[unconfined]
+    safe fn asm_outw(port: u16, value: u16);
+    #[unconfined]
+    safe fn asm_inl(port: u16) -> u32;
+    #[unconfined]
+    safe fn asm_outl(port: u16, value: u32);
+    #[unconfined]
+    safe fn asm_mb_info() -> u64;
+    #[unconfined]
+    safe fn asm_mb_magic() -> u32;
+    #[unconfined]
+    safe fn asm_kernel_end() -> u64;
+    #[unconfined]
+    safe fn asm_trap_stub(vector: u64) -> u64;
+    #[unconfined]
+    safe fn asm_lidt(ptr: *const u8);
+    #[unconfined]
+    safe fn asm_cli();
+    #[unconfined]
+    safe fn asm_sti();
+    #[unconfined]
+    safe fn asm_hlt();
+    #[unconfined]
+    safe fn asm_pause();
+    #[unconfined]
+    safe fn asm_int81();
+    #[unconfined]
+    safe fn asm_irq_save() -> u64;
+    #[unconfined]
+    safe fn asm_irq_restore(flags: u64);
+    #[unconfined]
+    safe fn asm_rdtsc() -> u64;
+    #[unconfined]
+    safe fn asm_rdmsr(msr: u32) -> u64;
+    #[unconfined]
+    safe fn asm_wrmsr(msr: u32, value: u64);
+    #[unconfined]
+    safe fn asm_read_cr2() -> u64;
+    #[unconfined]
+    safe fn asm_rdrand() -> u64;
+    #[unconfined]
+    safe fn asm_cpuid(leaf: u32, subleaf: u32, out: *mut u32);
+    #[unconfined]
+    safe fn asm_set_ready();
+    #[unconfined]
+    safe fn asm_early_mmap_top() -> u64;
+    #[unconfined]
+    safe fn asm_early_key_count() -> u64;
+    #[unconfined]
+    safe fn asm_early_key_value(key: u64) -> u64;
+    #[unconfined]
+    safe fn asm_register_foreign(
+        exit: u64, mprotect: u64, create: u64, detach: u64,
+        self_: u64, key_create: u64,
+    );
+    #[unconfined]
+    safe fn asm_register_key_storage(
+        tasks_base: u64, stride: u64, keys_offset: u64, current_ptr: u64,
+    );
+    #[unconfined]
+    safe fn asm_read_r13() -> u64;
+    #[unconfined]
+    safe fn asm_foreign_slot(i: u64) -> u64;
+    #[unconfined]
+    safe fn asm_register_kernel_state(value: u64);
+    #[unconfined]
+    safe fn asm_get_in_trap() -> u64;
+    #[unconfined]
+    safe fn asm_set_in_trap(value: u64);
+    #[unconfined]
+    safe fn asm_xsave(ptr: *mut u8);
+    #[unconfined]
+    safe fn asm_xrstor(ptr: *const u8);
+    #[unconfined]
+    safe fn asm_read_r14() -> u64;
+    #[unconfined]
+    safe fn asm_read_cr3() -> u64;
+    #[unconfined]
+    safe fn asm_write_cr3(value: u64);
+    #[unconfined]
+    safe fn asm_boot_pml4() -> u64;
+    #[unconfined]
+    safe fn asm_boot_pdpt() -> u64;
+    #[unconfined]
+    safe fn asm_set_tss_rsp0(value: u64);
+    #[unconfined]
+    safe fn asm_set_syscall_stack(value: u64);
+}
+
+pub fn inb(port: u16) -> u8 { unsafe { asm_inb(port) } }
+pub fn outb(port: u16, value: u8) { unsafe { asm_outb(port, value) } }
+pub fn inw(port: u16) -> u16 { unsafe { asm_inw(port) } }
+pub fn outw(port: u16, value: u16) { unsafe { asm_outw(port, value) } }
+pub fn inl(port: u16) -> u32 { unsafe { asm_inl(port) } }
+pub fn outl(port: u16, value: u32) { unsafe { asm_outl(port, value) } }
+pub fn io_wait() { outb(0x80, 0) }
+
+pub fn mb_info() -> u64 { unsafe { asm_mb_info() } }
+pub fn mb_magic() -> u32 { unsafe { asm_mb_magic() } }
+pub fn kernel_end() -> u64 { unsafe { asm_kernel_end() } }
+pub fn trap_stub(vector: u64) -> u64 { unsafe { asm_trap_stub(vector) } }
+pub fn lidt(ptr: *const u8) { unsafe { asm_lidt(ptr) } }
+pub fn cli() { unsafe { asm_cli() } }
+pub fn sti() { unsafe { asm_sti() } }
+pub fn hlt() { unsafe { asm_hlt() } }
+pub fn pause() { unsafe { asm_pause() } }
+pub fn int81() { unsafe { asm_int81() } }
+pub fn irq_save() -> u64 { unsafe { asm_irq_save() } }
+pub fn irq_restore(flags: u64) { unsafe { asm_irq_restore(flags) } }
+pub fn rdtsc() -> u64 { unsafe { asm_rdtsc() } }
+pub fn rdmsr(msr: u32) -> u64 { unsafe { asm_rdmsr(msr) } }
+pub fn wrmsr(msr: u32, value: u64) { unsafe { asm_wrmsr(msr, value) } }
+pub fn read_cr2() -> u64 { unsafe { asm_read_cr2() } }
+pub fn rdrand() -> u64 { unsafe { asm_rdrand() } }
+
+pub fn set_ready() { unsafe { asm_set_ready() } }
+pub fn early_mmap_top() -> u64 { unsafe { asm_early_mmap_top() } }
+pub fn early_key_count() -> u64 { unsafe { asm_early_key_count() } }
+pub fn early_key_value(key: u64) -> u64 { unsafe { asm_early_key_value(key) } }
+
+pub fn register_foreign(
+    exit: u64, mprotect: u64, create: u64, detach: u64,
+    self_: u64, key_create: u64,
+) {
+    unsafe {
+        asm_register_foreign(exit, mprotect, create, detach, self_, key_create)
+    }
+}
+pub fn register_key_storage(
+    tasks_base: u64, stride: u64, keys_offset: u64, current_ptr: u64,
+) {
+    unsafe {
+        asm_register_key_storage(tasks_base, stride, keys_offset, current_ptr)
+    }
+}
+pub fn xsave(ptr: *mut u8) { unsafe { asm_xsave(ptr) } }
+pub fn xrstor(ptr: *const u8) { unsafe { asm_xrstor(ptr) } }
+pub fn register_kernel_state(value: u64) {
+    unsafe { asm_register_kernel_state(value) }
+}
+pub fn get_in_trap() -> u64 { unsafe { asm_get_in_trap() } }
+pub fn set_in_trap(value: u64) { unsafe { asm_set_in_trap(value) } }
+pub fn foreign_slot(i: u64) -> u64 { unsafe { asm_foreign_slot(i) } }
+pub fn read_r13() -> u64 { unsafe { asm_read_r13() } }
+pub fn read_r14() -> u64 { unsafe { asm_read_r14() } }
+
+pub fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
+    let mut out = [0u32; 4];
+    unsafe { asm_cpuid(leaf, subleaf, out.as_mut_ptr()) };
+    out
+}
+
+/// Read a byte/word/dword/qword from physical memory (identity mapped).
+pub unsafe fn mmio_read8(addr: u64) -> u8 {
+    unsafe { *(addr as *const u8) }
+}
+pub unsafe fn mmio_read32(addr: u64) -> u32 {
+    unsafe { *(addr as *const u32) }
+}
+pub unsafe fn mmio_read64(addr: u64) -> u64 {
+    unsafe { *(addr as *const u64) }
+}
+pub unsafe fn mmio_write8(addr: u64, value: u8) {
+    unsafe { *(addr as *mut u8) = value }
+}
+pub unsafe fn mmio_write16(addr: u64, value: u16) {
+    unsafe { *(addr as *mut u16) = value }
+}
+pub unsafe fn mmio_write32(addr: u64, value: u32) {
+    unsafe { *(addr as *mut u32) = value }
+}
+pub unsafe fn mmio_write64(addr: u64, value: u64) {
+    unsafe { *(addr as *mut u64) = value }
+}
+
+pub fn read_cr3() -> u64 { unsafe { asm_read_cr3() } }
+pub fn write_cr3(value: u64) { unsafe { asm_write_cr3(value) } }
+pub fn boot_pml4() -> u64 { unsafe { asm_boot_pml4() } }
+pub fn boot_pdpt() -> u64 { unsafe { asm_boot_pdpt() } }
+pub fn set_tss_rsp0(value: u64) { unsafe { asm_set_tss_rsp0(value) } }
+pub fn set_syscall_stack(value: u64) { unsafe { asm_set_syscall_stack(value) } }

@@ -1,0 +1,140 @@
+// RattleOS native syscall ABI. Numbers 4096+ are ours; semantics are
+// defined here and mirrored in user/rt/src/lib.rt. The only other
+// numbers the dispatcher answers are the compatibility slots the
+// Rattle backend/runtime emits on its own (see syscall.rt):
+// mmap 9, munmap 11, rt_sigaction 13, rt_sigprocmask 14, mremap 25,
+// getrlimit 97, sysinfo 99, futex 202. No other Linux numbers.
+#![dialect(Rust)]
+
+pub const SYS_EXIT: u64 = 4096; // (code) -> process exit
+pub const SYS_THREAD_EXIT: u64 = 4097; // (code) -> thread exit
+pub const SYS_CONSOLE_WRITE: u64 = 4098; // (buf, len) -> len
+pub const SYS_CONSOLE_READ: u64 = 4099; // (buf, len, raw) -> n
+pub const SYS_OPEN: u64 = 4100; // (name, len, flags) -> fd
+pub const SYS_READ: u64 = 4101; // (fd, buf, len) -> n
+pub const SYS_WRITE: u64 = 4102; // (fd, buf, len) -> n
+pub const SYS_CLOSE: u64 = 4103; // (fd) -> 0
+pub const SYS_LIST: u64 = 4104; // (index, ListEntry*) -> 0 / -1 end
+pub const SYS_REMOVE: u64 = 4105; // (name, len) -> 0
+pub const SYS_SPAWN: u64 = 4106; // (name, len, arg, arglen) -> pid
+pub const SYS_WAIT: u64 = 4107; // (pid) -> exit code
+pub const SYS_GETPID: u64 = 4108; // () -> pid
+pub const SYS_THREAD_CREATE: u64 = 4109; // (entry, arg, exit_tramp) -> tid
+pub const SYS_THREAD_JOIN: u64 = 4110; // (tid) -> exit code
+pub const SYS_YIELD: u64 = 4111; // () -> 0
+pub const SYS_SLEEP_MS: u64 = 4112; // (ms) -> 0
+pub const SYS_TIME_MS: u64 = 4113; // () -> uptime ms
+pub const SYS_DATE: u64 = 4114; // (i64[6]*) -> 0
+pub const SYS_MEM_INFO: u64 = 4115; // (MemInfo*) -> 0
+pub const SYS_PS: u64 = 4116; // (index, PsEntry*) -> 0 / -1 end
+pub const SYS_SYSINFO: u64 = 4117; // (SysInfo*) -> 0
+pub const SYS_POWER: u64 = 4118; // (0 shutdown, 1 reboot)
+pub const SYS_FB_ACQUIRE: u64 = 4119; // (FbInfo*) -> 0
+pub const SYS_GETSPECIFIC: u64 = 4120; // (key) -> value
+pub const SYS_SETSPECIFIC: u64 = 4121; // (key, value) -> 0
+pub const SYS_KEY_CREATE: u64 = 4122; // () -> key
+pub const SYS_THREAD_SELF: u64 = 4123; // () -> tid
+pub const SYS_THREAD_DETACH: u64 = 4124; // (tid) -> 0
+pub const SYS_MEM_ALLOC: u64 = 4125; // (len) -> user VA
+pub const SYS_MEM_FREE: u64 = 4126; // (addr, len) -> 0
+pub const SYS_RAW_MODE: u64 = 4127; // (on) -> 0
+pub const SYS_EXEC: u64 = 4128; // (name, len, arg, arglen) -> error
+pub const SYS_FB_RELEASE: u64 = 4129; // () -> 0
+pub const SYS_POLL_KEY: u64 = 4130; // (buf1) -> 1 if a raw key was ready
+pub const SYS_NET_INFO: u64 = 4131; // (NetInfo*) -> 0 / -2 no NIC
+pub const SYS_NET_PING: u64 = 4132; // (ipv4, timeout_ms) -> rtt ms / -1
+pub const SYS_NET_RESOLVE: u64 = 4133; // (name, len, ipv4_out*) -> 0
+pub const SYS_TCP_CONNECT: u64 = 4134; // (ipv4, port) -> sock id
+pub const SYS_TCP_SEND: u64 = 4135; // (id, buf, len) -> sent
+pub const SYS_TCP_RECV: u64 = 4136; // (id, buf, len, timeout_ms) -> n
+pub const SYS_TCP_CLOSE: u64 = 4137; // (id) -> 0
+pub const SYS_NET_DHCP: u64 = 4138; // () -> 0 if lease acquired
+pub const SYS_NET_RESOLVE_AT: u64 = 4139; // (name, len, out*, server_ipv4, port|0=53) -> 0
+pub const SYS_RANDOM: u64 = 4140; // (buf, len) -> len, CSPRNG (rdrand)
+pub const SYS_SPAWN_CAPTURE: u64 = 4141; // (name, len, arg, arglen) -> pid; child stdout+stderr go to a kernel capture pipe (inherited by grandchildren)
+pub const SYS_CAPTURE_READ: u64 = 4142; // (pid, buf, cap) -> bytes copied (frees the capture); -2 if none
+pub const SYS_CHDIR: u64 = 4143; // (name, len) -> 0
+pub const SYS_GETCWD: u64 = 4144; // (buf, cap) -> cwd len (no leading slash; 0 = root)
+pub const SYS_KILL: u64 = 4145; // (pid, code) -> 0; kills a child process tree root
+pub const SYS_MKDIR: u64 = 4146; // (name, len) -> 0
+pub const SYS_STAT: u64 = 4147; // (name, len, out u64[2]) -> 0; out = [kind, size], kind 0 file 1 dir
+pub const SYS_LIST2: u64 = 4148; // (index, ListEntry2*) -> 0 / -1 end; full paths
+pub const SYS_WAIT_TIMEOUT: u64 = 4149; // (pid, timeout_ms) -> exit code / -11 still running
+pub const SYS_RENAME: u64 = 4150;
+pub const SYS_ISATTY: u64 = 4151; // (fd) -> 1 if console tty, 0 if capture/file // (from, fromlen, to, tolen) -> 0
+
+// Native error returns are negative errno-style values (our own
+// assignments, kept small and documented): -1 generic, -2 no such
+// file/program, -9 bad fd, -11 would block / no slot, -12 no memory,
+// -22 invalid argument, -38 unknown syscall.
+pub const ERR: i64 = -1;
+pub const ERR_NOENT: i64 = -2;
+pub const ERR_BADF: i64 = -9;
+pub const ERR_AGAIN: i64 = -11;
+pub const ERR_NOMEM: i64 = -12;
+pub const ERR_INVAL: i64 = -22;
+pub const ERR_NOSYS: i64 = -38;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ListEntry {
+    pub size: u64,
+    pub kind: u64, // 0 file, 1 program, 2 directory
+    pub name: [u8; 64],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ListEntry2 {
+    pub size: u64,
+    pub kind: u64, // 0 file, 1 program, 2 directory
+    pub name: [u8; 128],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MemInfo {
+    pub total: u64,
+    pub used: u64,
+    pub regions: u64,
+    pub free_slots: u64,
+    pub largest: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PsEntry {
+    pub tid: i64,
+    pub pid: i64,
+    pub ring: u64,
+    pub cpu_ms: u64,
+    pub state: [u8; 8],
+    pub name: [u8; 24],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SysInfo {
+    pub ram: u64,
+    pub uptime_ms: u64,
+    pub tasks: u64,
+    pub kernel_end: u64,
+    pub brand: [u8; 64],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FbInfo {
+    pub addr: u64,
+    pub width: u64,
+    pub height: u64,
+    pub pitch: u64,
+}
+/// ipv4 fields are a<<24|b<<16|c<<8|d; mac is packed little-endian
+/// (byte 0 in the low byte).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetInfo {
+    pub present: u64,
+    pub mac: u64,
+    pub ip: u64,
+    pub mask: u64,
+    pub gw: u64,
+    pub dns: u64,
+    pub dhcp: u64,
+}

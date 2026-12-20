@@ -1,0 +1,21 @@
+# build outputs and caches
+build/
+*.elf
+!proved/*.elf
+*.o
+*.rtb
+*.rtg
+*.rts
+*.rti
+*.rtc
+__pycache__/
+*.pyc
+
+# test run artifacts (screenshots .png are kept)
+tests/*.log
+tests/*.ppm
+
+# local handoff records (not part of the public repo)
+HANDOFF.md
+PROGRESS.md
+notes/

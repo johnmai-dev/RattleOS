@@ -1,0 +1,709 @@
+// Console: COM1 serial mirrored to a framebuffer graphical console
+// (1024x768 Bochs VBE, JetBrains Mono 10x20 grayscale glyphs from
+// font.rt, SIL OFL 1.1) with VGA text fallback when no VBE exists.
+// Rendering, scrolling, cursor and ANSI handling are all Rattle.
+// Input ring fed by the keyboard and serial IRQs.
+#![dialect(Rust)]
+
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crate::{font, gfx, prim};
+
+const COM1: u16 = 0x3f8;
+const VGA: u64 = 0xb8000;
+const COLS: usize = 100; // (1024 - 2*8 margin) / 10
+const ROWS: usize = 37; // (768 - 2*8 margin) / 20
+const MARGIN: usize = 8;
+
+struct Console {
+    col: usize,
+    row: usize,
+    fg: u32, // RGB
+    bg: u32, // RGB
+    attr: u8, // 1 bold, 2 dim, 4 italic, 8 underline, 16 reverse, 32 strike
+    fb_addr: u64,
+    fb_pitch: usize,
+    fb_on: bool,
+    suspended: bool, // cube owns the framebuffer
+    grid_ch: [[u8; COLS]; ROWS],
+    grid_fg: [[u32; COLS]; ROWS],
+    grid_bg: [[u32; COLS]; ROWS],
+    grid_attr: [[u8; COLS]; ROWS],
+    cursor_col: usize,
+    cursor_row: usize,
+    cursor_drawn: bool,
+    ansi_state: u8, // 0 normal, 1 saw ESC, 2 in CSI
+    ansi_params: [u32; 16],
+    ansi_nparams: usize,
+    ansi_cur: u32,
+    ansi_cur_set: bool,
+    serial_ready: bool,
+}
+
+struct ConsoleCell(UnsafeCell<Console>);
+unsafe impl Sync for ConsoleCell {}
+static CONSOLE: ConsoleCell = ConsoleCell(UnsafeCell::new(Console {
+    col: 0,
+    row: 0,
+    fg: 0xe6edf3,
+    bg: 0x0d1117,
+    attr: 0,
+    fb_addr: 0,
+    fb_pitch: 0,
+    fb_on: false,
+    suspended: false,
+    grid_ch: [[b' '; COLS]; ROWS],
+    grid_fg: [[0xe6edf3; COLS]; ROWS],
+    grid_bg: [[0x0d1117; COLS]; ROWS],
+    grid_attr: [[0; COLS]; ROWS],
+    cursor_col: 0,
+    cursor_row: 0,
+    cursor_drawn: false,
+    ansi_state: 0,
+    ansi_params: [0; 16],
+    ansi_nparams: 0,
+    ansi_cur: 0,
+    ansi_cur_set: false,
+    serial_ready: false,
+}));
+
+pub static RAW_MODE: AtomicBool = AtomicBool::new(false);
+
+fn console() -> &'static mut Console {
+    unsafe { &mut *CONSOLE.0.get() }
+}
+
+pub fn serial_init() {
+    let c = console();
+    if c.serial_ready {
+        return;
+    }
+    prim::outb(COM1 + 1, 0x00); // disable interrupts
+    prim::outb(COM1 + 3, 0x80); // DLAB
+    prim::outb(COM1 + 0, 0x01); // 115200
+    prim::outb(COM1 + 1, 0x00);
+    prim::outb(COM1 + 3, 0x03); // 8n1
+    prim::outb(COM1 + 2, 0xc7); // FIFO on, clear, 14-byte threshold
+    prim::outb(COM1 + 4, 0x0b); // DTR, RTS, OUT2
+    prim::outb(COM1 + 1, 0x01); // RX interrupt enable
+    c.serial_ready = true;
+}
+
+fn serial_putc(ch: u8) {
+    serial_init();
+    while prim::inb(COM1 + 5) & 0x20 == 0 {
+        prim::pause();
+    }
+    prim::outb(COM1, ch);
+}
+
+pub fn serial_try_getc() -> Option<u8> {
+    if prim::inb(COM1 + 5) & 0x01 != 0 {
+        Some(prim::inb(COM1))
+    } else {
+        None
+    }
+}
+
+/// ANSI palette (GitHub-dark inspired), index = VGA color number.
+fn palette(idx: u8) -> u32 {
+    match idx & 15 {
+        0 => 0x0d1117,
+        1 => 0x1f6feb,
+        2 => 0x3fb950,
+        3 => 0x39c5cf,
+        4 => 0xf85149,
+        5 => 0xbc8cff,
+        6 => 0xd29922,
+        7 => 0xe6edf3,
+        8 => 0x6e7681,
+        9 => 0x58a6ff,
+        10 => 0x56d364,
+        11 => 0x56d4dd,
+        12 => 0xff7b72,
+        13 => 0xd2a8ff,
+        14 => 0xe3b341,
+        _ => 0xffffff,
+    }
+}
+
+const DEFAULT_FG: u32 = 0xe6edf3;
+const DEFAULT_BG: u32 = 0x0d1117;
+
+/// xterm 256-color palette entry as RGB.
+fn color256(n: u32) -> u32 {
+    match n {
+        0..=15 => palette(match n {
+            // ANSI order -> VGA-order palette index
+            0 => 0, 1 => 4, 2 => 2, 3 => 6, 4 => 1, 5 => 5, 6 => 3, 7 => 7,
+            8 => 8, 9 => 12, 10 => 10, 11 => 14, 12 => 9, 13 => 13, 14 => 11,
+            _ => 15,
+        }),
+        16..=231 => {
+            let v = n - 16;
+            let conv = |c: u32| if c == 0 { 0 } else { 55 + c * 40 };
+            (conv(v / 36) << 16) | (conv((v / 6) % 6) << 8) | conv(v % 6)
+        }
+        _ => {
+            let g = 8 + (n - 232) * 10;
+            (g << 16) | (g << 8) | g
+        }
+    }
+}
+
+fn scale_rgb(rgb: u32, num: u32, den: u32) -> u32 {
+    let r = ((rgb >> 16) & 0xff) * num / den;
+    let g = ((rgb >> 8) & 0xff) * num / den;
+    let b = (rgb & 0xff) * num / den;
+    (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
+}
+
+fn blend(fg: u32, bg: u32, alpha: u8) -> u32 {
+    let a = alpha as u32;
+    let inv = 255 - a;
+    let r = (((fg >> 16) & 0xff) * a + ((bg >> 16) & 0xff) * inv) / 255;
+    let g = (((fg >> 8) & 0xff) * a + ((bg >> 8) & 0xff) * inv) / 255;
+    let b = ((fg & 0xff) * a + (bg & 0xff) * inv) / 255;
+    (r << 16) | (g << 8) | b
+}
+
+fn fb_pixel(c: &Console, x: usize, y: usize, rgb: u32) {
+    let addr = c.fb_addr + (y * c.fb_pitch + x * 4) as u64;
+    unsafe { prim::mmio_write32(addr, rgb) };
+}
+
+/// Nearest VGA text attribute index for an RGB color (fallback path).
+fn vga_index(rgb: u32) -> u8 {
+    let mut best = 7u8;
+    let mut best_d = u32::MAX;
+    for i in 0..16u8 {
+        let p = palette(i);
+        let d = |a: u32, b: u32| if a > b { a - b } else { b - a };
+        let dist = d((rgb >> 16) & 0xff, (p >> 16) & 0xff)
+            + d((rgb >> 8) & 0xff, (p >> 8) & 0xff)
+            + d(rgb & 0xff, p & 0xff);
+        if dist < best_d {
+            best_d = dist;
+            best = i;
+        }
+    }
+    best
+}
+
+fn draw_cell(c: &Console, col: usize, row: usize) {
+    if !c.fb_on || c.suspended {
+        return;
+    }
+    let ch = c.grid_ch[row][col];
+    let attr = c.grid_attr[row][col];
+    let (mut fg, mut bg) = (c.grid_fg[row][col], c.grid_bg[row][col]);
+    if attr & 16 != 0 {
+        core::mem::swap(&mut fg, &mut bg); // reverse video
+    }
+    if attr & 2 != 0 {
+        fg = scale_rgb(fg, 1, 2); // dim
+    }
+    if attr & 1 != 0 {
+        fg = scale_rgb(fg, 5, 4); // bold: brighten
+    }
+    let glyph = if (0x20..=0x7e).contains(&ch) {
+        &font::GLYPHS[(ch - font::FIRST) as usize]
+    } else {
+        &font::GLYPHS[0]
+    };
+    let x0 = MARGIN + col * font::CELL_W;
+    let y0 = MARGIN + row * font::CELL_H;
+    for gy in 0..font::CELL_H {
+        // italic: shear, top rows shifted right
+        let shear = if attr & 4 != 0 { (font::CELL_H - 1 - gy) / 6 } else { 0 };
+        for gx in 0..font::CELL_W {
+            let alpha = glyph[gy * font::CELL_W + gx];
+            // bold: also sample the left neighbour for a thicker stem
+            let alpha = if attr & 1 != 0 && gx > 0 {
+                alpha.max(glyph[gy * font::CELL_W + gx - 1] / 2)
+            } else {
+                alpha
+            };
+            let rgb = if alpha == 0 {
+                bg
+            } else if alpha == 255 {
+                fg
+            } else {
+                blend(fg, bg, alpha)
+            };
+            let px = (x0 + gx + shear).min(x0 + font::CELL_W - 1);
+            fb_pixel(c, px, y0 + gy, rgb);
+        }
+    }
+    if attr & 8 != 0 {
+        for gx in 0..font::CELL_W {
+            fb_pixel(c, x0 + gx, y0 + font::CELL_H - 3, fg); // underline
+        }
+    }
+    if attr & 32 != 0 {
+        for gx in 0..font::CELL_W {
+            fb_pixel(c, x0 + gx, y0 + font::CELL_H / 2, fg); // strikethrough
+        }
+    }
+}
+
+fn draw_cursor(c: &mut Console) {
+    if c.fb_on {
+        if c.suspended {
+            return;
+        }
+        // erase the previous underline, then draw at the new spot
+        if c.cursor_drawn {
+            draw_cell(c, c.cursor_col, c.cursor_row);
+        }
+        draw_cell(c, c.col, c.row);
+        c.cursor_col = c.col;
+        c.cursor_row = c.row;
+        c.cursor_drawn = true;
+        let x0 = MARGIN + c.col * font::CELL_W;
+        let y0 = MARGIN + c.row * font::CELL_H + font::CELL_H - 2;
+        for gx in 0..font::CELL_W {
+            fb_pixel(c, x0 + gx, y0, palette(10));
+            fb_pixel(c, x0 + gx, y0 + 1, palette(10));
+        }
+    } else {
+        let pos = (c.row.min(24) * 80 + c.col.min(79)) as u16;
+        prim::outb(0x3d4, 0x0f);
+        prim::outb(0x3d5, (pos & 0xff) as u8);
+        prim::outb(0x3d4, 0x0e);
+        prim::outb(0x3d5, (pos >> 8) as u8);
+    }
+}
+
+fn redraw_all(c: &mut Console) {
+    if !c.fb_on || c.suspended {
+        return;
+    }
+    c.cursor_drawn = false;
+    // clear margins/background
+    let bg = DEFAULT_BG;
+    for y in 0..768usize {
+        for x in 0..1024usize {
+            fb_pixel(c, x, y, bg);
+        }
+    }
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            if c.grid_ch[row][col] != b' ' || c.grid_bg[row][col] != DEFAULT_BG {
+                draw_cell(c, col, row);
+            }
+        }
+    }
+    draw_cursor(c);
+}
+
+fn cell_put(c: &mut Console, col: usize, row: usize, ch: u8) {
+    if col >= COLS || row >= ROWS {
+        return;
+    }
+    c.grid_ch[row][col] = ch;
+    c.grid_fg[row][col] = c.fg;
+    c.grid_bg[row][col] = c.bg;
+    c.grid_attr[row][col] = c.attr;
+    if c.cursor_drawn && c.cursor_col == col && c.cursor_row == row {
+        c.cursor_drawn = false; // draw_cell below erases the underline
+    }
+    if c.fb_on {
+        draw_cell(c, col, row);
+    } else if col < 80 && row < 25 {
+        let addr = VGA + ((row * 80 + col) * 2) as u64;
+        let attr = (vga_index(c.bg) << 4) | vga_index(c.fg);
+        unsafe {
+            prim::mmio_write8(addr, ch);
+            prim::mmio_write8(addr + 1, attr);
+        }
+    }
+}
+
+fn scroll(c: &mut Console) {
+    for row in 1..ROWS {
+        c.grid_ch[row - 1] = c.grid_ch[row];
+        c.grid_fg[row - 1] = c.grid_fg[row];
+        c.grid_bg[row - 1] = c.grid_bg[row];
+        c.grid_attr[row - 1] = c.grid_attr[row];
+    }
+    c.grid_ch[ROWS - 1] = [b' '; COLS];
+    c.grid_fg[ROWS - 1] = [c.fg; COLS];
+    c.grid_bg[ROWS - 1] = [c.bg; COLS];
+    c.grid_attr[ROWS - 1] = [0; COLS];
+    c.row = ROWS - 1;
+    if c.fb_on && !c.suspended {
+        // blit the framebuffer up one text row instead of a full
+        // redraw (which is slow enough to catch mid-clear)
+        if c.cursor_drawn {
+            draw_cell(c, c.cursor_col, c.cursor_row); // erase underline
+            c.cursor_drawn = false;
+        }
+        let w = COLS * font::CELL_W;
+        for y in (MARGIN + font::CELL_H)..(MARGIN + ROWS * font::CELL_H) {
+            for x in MARGIN..(MARGIN + w) {
+                let src = c.fb_addr + ((y * c.fb_pitch) + x * 4) as u64;
+                let dst = c.fb_addr + (((y - font::CELL_H) * c.fb_pitch) + x * 4) as u64;
+                let px = unsafe { prim::mmio_read32(src) };
+                unsafe { prim::mmio_write32(dst, px) };
+            }
+        }
+        for col in 0..COLS {
+            draw_cell(c, col, ROWS - 1);
+        }
+    } else if c.fb_on {
+        redraw_all(c);
+    } else {
+        for row in 0..25usize.min(ROWS) {
+            for col in 0..80usize.min(COLS) {
+                let ch = c.grid_ch[row][col];
+                let attr = (vga_index(c.grid_bg[row][col]) << 4) | vga_index(c.grid_fg[row][col]);
+                let addr = VGA + ((row * 80 + col) * 2) as u64;
+                unsafe {
+                    prim::mmio_write8(addr, ch);
+                    prim::mmio_write8(addr + 1, attr);
+                }
+            }
+        }
+    }
+}
+
+fn newline(c: &mut Console) {
+    c.col = 0;
+    c.row += 1;
+    if c.row >= ROWS {
+        scroll(c);
+    }
+}
+
+/// Apply an SGR parameter list: reset/bold/dim/italic/underline/
+/// reverse/strike, 30-37/40-47, 90-97/100-107, 39/49 default,
+/// 38;5;n / 48;5;n (256-color), 38;2;r;g;b (truecolor).
+fn apply_sgr(c: &mut Console, params: &[u32]) {
+    if params.is_empty() {
+        c.fg = DEFAULT_FG;
+        c.bg = DEFAULT_BG;
+        c.attr = 0;
+        return;
+    }
+    let mut i = 0;
+    while i < params.len() {
+        let code = params[i];
+        i += 1;
+        match code {
+            0 => {
+                c.fg = DEFAULT_FG;
+                c.bg = DEFAULT_BG;
+                c.attr = 0;
+            }
+            1 => c.attr |= 1,
+            2 => c.attr |= 2,
+            3 => c.attr |= 4,
+            4 => c.attr |= 8,
+            7 => c.attr |= 16,
+            9 => c.attr |= 32,
+            22 => c.attr &= !(1 | 2),
+            23 => c.attr &= !4,
+            24 => c.attr &= !8,
+            27 => c.attr &= !16,
+            29 => c.attr &= !32,
+            30..=37 => c.fg = color256(code - 30),
+            38 | 48 => {
+                let is_fg = code == 38;
+                if i < params.len() && params[i] == 5 && i + 1 < params.len() {
+                    let rgb = color256(params[i + 1].min(255));
+                    if is_fg { c.fg = rgb } else { c.bg = rgb }
+                    i += 2;
+                } else if i < params.len() && params[i] == 2 && i + 3 < params.len() {
+                    let rgb = ((params[i + 1].min(255)) << 16)
+                        | ((params[i + 2].min(255)) << 8)
+                        | params[i + 3].min(255);
+                    if is_fg { c.fg = rgb } else { c.bg = rgb }
+                    i += 4;
+                }
+            }
+            39 => c.fg = DEFAULT_FG,
+            40..=47 => c.bg = color256(code - 40),
+            49 => c.bg = DEFAULT_BG,
+            90..=97 => c.fg = color256(code - 90 + 8),
+            100..=107 => c.bg = color256(code - 100 + 8),
+            _ => {}
+        }
+    }
+}
+
+fn screen_putc(c: &mut Console, ch: u8) {
+    match c.ansi_state {
+        1 => {
+            c.ansi_state = if ch == b'[' { 2 } else { 0 };
+            c.ansi_nparams = 0;
+            c.ansi_cur = 0;
+            c.ansi_cur_set = false;
+            return;
+        }
+        2 => {
+            if ch.is_ascii_digit() {
+                c.ansi_cur = (c.ansi_cur * 10 + (ch - b'0') as u32).min(99999);
+                c.ansi_cur_set = true;
+                return;
+            }
+            if ch == b';' || ch == b':' {
+                if c.ansi_nparams < 16 {
+                    c.ansi_params[c.ansi_nparams] = c.ansi_cur;
+                    c.ansi_nparams += 1;
+                }
+                c.ansi_cur = 0;
+                c.ansi_cur_set = false;
+                return;
+            }
+            if (0x40..=0x7e).contains(&ch) {
+                if c.ansi_cur_set || c.ansi_nparams > 0 {
+                    if c.ansi_nparams < 16 {
+                        c.ansi_params[c.ansi_nparams] = c.ansi_cur;
+                        c.ansi_nparams += 1;
+                    }
+                }
+                let params = c.ansi_params;
+                let n = c.ansi_nparams;
+                c.ansi_state = 0;
+                match ch {
+                    b'm' => apply_sgr(c, &params[..n]),
+                    b'J' => {
+                        if n == 0 || params[0] == 2 {
+                            clear_screen(c);
+                        }
+                    }
+                    b'H' | b'f' => {
+                        c.row = if n > 0 { (params[0].max(1) - 1) as usize } else { 0 }
+                            .min(ROWS - 1);
+                        c.col = if n > 1 { (params[1].max(1) - 1) as usize } else { 0 }
+                            .min(COLS - 1);
+                    }
+                    b'K' => {
+                        for col in c.col..COLS {
+                            cell_put(c, col, c.row, b' ');
+                        }
+                    }
+                    b'A' => c.row = c.row.saturating_sub(if n > 0 { params[0].max(1) as usize } else { 1 }),
+                    b'B' => c.row = (c.row + if n > 0 { params[0].max(1) as usize } else { 1 }).min(ROWS - 1),
+                    b'C' => c.col = (c.col + if n > 0 { params[0].max(1) as usize } else { 1 }).min(COLS - 1),
+                    b'D' => c.col = c.col.saturating_sub(if n > 0 { params[0].max(1) as usize } else { 1 }),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    match ch {
+        0x1b => c.ansi_state = 1,
+        b'\n' => newline(c),
+        b'\r' => c.col = 0,
+        0x08 => {
+            if c.col > 0 {
+                c.col -= 1;
+            }
+        }
+        b'\t' => {
+            let next = (c.col + 8) & !7;
+            while c.col < next.min(COLS) {
+                screen_putc(c, b' ');
+            }
+        }
+        0x20..=0x7e => {
+            cell_put(c, c.col, c.row, ch);
+            c.col += 1;
+            if c.col >= COLS {
+                newline(c);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn clear_screen(c: &mut Console) {
+    for row in 0..ROWS {
+        c.grid_ch[row] = [b' '; COLS];
+        c.grid_fg[row] = [c.fg; COLS];
+        c.grid_bg[row] = [c.bg; COLS];
+        c.grid_attr[row] = [0; COLS];
+    }
+    c.col = 0;
+    c.row = 0;
+    if c.fb_on {
+        redraw_all(c);
+    } else {
+        for row in 0..25 {
+            for col in 0..80 {
+                cell_put(c, col, row, b' ');
+            }
+        }
+    }
+}
+
+/// The cube (SYS_FB_ACQUIRE) takes over the framebuffer.
+pub fn suspend() {
+    console().suspended = true;
+}
+
+/// Cube released the framebuffer: restore the graphical console
+/// mode and repaint the grid (serial log is unaffected).
+pub fn restore() {
+    let c = console();
+    c.suspended = false;
+    if let Some(fb) = gfx::vbe_init(1024, 768) {
+        c.fb_addr = fb.addr;
+        c.fb_pitch = fb.pitch;
+        c.fb_on = true;
+        redraw_all(c);
+    } else {
+        c.fb_on = false;
+    }
+}
+
+pub fn init() {
+    serial_init();
+    let flags = prim::irq_save();
+    let c = console();
+    // graphical console when Bochs VBE is present (QEMU default)
+    if let Some(fb) = gfx::vbe_init(1024, 768) {
+        c.fb_addr = fb.addr;
+        c.fb_pitch = fb.pitch;
+        c.fb_on = true;
+    }
+    clear_screen(c);
+    draw_cursor(c);
+    prim::irq_restore(flags);
+}
+
+pub fn clear() {
+    write(b"\x1b[2J\x1b[H");
+}
+
+/// Write bytes to serial (raw, LF -> CRLF) and screen (ANSI parsed).
+/// Callers run with interrupts off (syscall path) or take irq_save.
+static SERIAL_ESC: AtomicUsize = AtomicUsize::new(0); // 0 normal, 1 ESC, 2 CSI
+
+pub fn write(bytes: &[u8]) {
+    let c = console();
+    for &ch in bytes {
+        // Serial log stays plain text: ANSI escapes go to the screen
+        // only, so test assertions and pi serial output are
+        // unaffected by color.
+        let st = SERIAL_ESC.load(Ordering::SeqCst);
+        match st {
+            1 => SERIAL_ESC.store(if ch == b'[' { 2 } else { 0 }, Ordering::SeqCst),
+            2 => {
+                if (0x40..=0x7e).contains(&ch) {
+                    SERIAL_ESC.store(0, Ordering::SeqCst);
+                }
+            }
+            _ => {
+                if ch == 0x1b {
+                    SERIAL_ESC.store(1, Ordering::SeqCst);
+                } else {
+                    if ch == b'\n' {
+                        serial_putc(b'\r');
+                    }
+                    serial_putc(ch);
+                }
+            }
+        }
+        screen_putc(c, ch);
+    }
+    draw_cursor(c);
+}
+
+pub fn kprint(s: &str) {
+    let flags = prim::irq_save();
+    write(s.as_bytes());
+    prim::irq_restore(flags);
+}
+
+// ---------------- input ring ----------------
+const INPUT_SIZE: usize = 1024;
+struct InputCell(UnsafeCell<[u8; INPUT_SIZE]>);
+unsafe impl Sync for InputCell {}
+static INPUT: InputCell = InputCell(UnsafeCell::new([0; INPUT_SIZE]));
+static INPUT_HEAD: AtomicUsize = AtomicUsize::new(0); // producer
+static INPUT_TAIL: AtomicUsize = AtomicUsize::new(0); // consumer
+
+/// Push one input byte (IRQ context). Echoes in line mode, wakes readers.
+pub fn input_push(ch: u8) {
+    let head = INPUT_HEAD.load(Ordering::SeqCst);
+    let tail = INPUT_TAIL.load(Ordering::SeqCst);
+    if head.wrapping_sub(tail) < INPUT_SIZE - 1 {
+        unsafe {
+            (*INPUT.0.get())[head % INPUT_SIZE] = ch;
+        }
+        INPUT_HEAD.store(head.wrapping_add(1), Ordering::SeqCst);
+    }
+    if !RAW_MODE.load(Ordering::SeqCst) {
+        match ch {
+            b'\n' => write(b"\n"),
+            0x7f | 0x08 => write(b"\x08 \x08"),
+            0x03 => write(b"^C\n"),
+            0x20..=0x7e => write(&[ch]),
+            _ => {}
+        }
+    }
+    crate::sched::wake_input();
+}
+
+pub fn input_try_pop() -> Option<u8> {
+    let tail = INPUT_TAIL.load(Ordering::SeqCst);
+    let head = INPUT_HEAD.load(Ordering::SeqCst);
+    if tail == head {
+        return None;
+    }
+    let ch = unsafe { (*INPUT.0.get())[tail % INPUT_SIZE] };
+    INPUT_TAIL.store(tail.wrapping_add(1), Ordering::SeqCst);
+    Some(ch)
+}
+
+pub fn set_raw(raw: bool) {
+    RAW_MODE.store(raw, Ordering::SeqCst);
+}
+pub fn raw_mode() -> bool {
+    RAW_MODE.load(Ordering::SeqCst)
+}
+
+/// Allocation-free number printing for kernel messages (no std fmt).
+pub fn kprint_u64(mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    if v == 0 {
+        kprint("0");
+        return;
+    }
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    let flags = prim::irq_save();
+    write(&buf[i..]);
+    prim::irq_restore(flags);
+}
+pub fn kprint_i64(v: i64) {
+    if v < 0 {
+        kprint("-");
+        kprint_u64(v.unsigned_abs());
+    } else {
+        kprint_u64(v as u64);
+    }
+}
+pub fn kprint_hex(v: u64) {
+    kprint("0x");
+    let mut started = false;
+    for i in (0..16).rev() {
+        let n = ((v >> (i * 4)) & 15) as usize;
+        if n != 0 || started || i == 0 {
+            started = true;
+            let flags = prim::irq_save();
+            write(&[b"0123456789abcdef"[n]]);
+            prim::irq_restore(flags);
+        }
+    }
+}

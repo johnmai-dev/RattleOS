@@ -1,0 +1,101 @@
+// netping: show network configuration and ICMP-ping a host
+// (default: the gateway). Usage: run netping [ipv4-or-name]
+#![dialect(Rust)]
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+fn main() {
+    let info = rt::net_info();
+    if !info.present {
+        rt::println("netping: no NIC");
+        rt::exit(1);
+    }
+    rt::print("mac=");
+    for i in 0..6 {
+        if i > 0 {
+            rt::print(":");
+        }
+        rt::print_hex(info.mac[i] as u64);
+    }
+    rt::print(" ip=");
+    rt::print_ip(info.ip);
+    rt::print(" gw=");
+    rt::print_ip(info.gw);
+    rt::print(" dns=");
+    rt::print_ip(info.dns);
+    rt::println(if info.dhcp { " (dhcp)" } else { " (static)" });
+
+    let mut target = info.gw;
+    if rt::argc() > 1 {
+        let mut buf = [0u8; 128];
+        let n = rt::arg_copy(1, &mut buf);
+        let spec = &buf[..n];
+        let mut resolved: Option<u32> = None;
+        let mut at = n;
+        for i in 0..n {
+            if spec[i] == b'@' {
+                at = i;
+                break;
+            }
+        }
+        if at < n {
+            let rest = &spec[at + 1..];
+            let mut colon = rest.len();
+            for i in 0..rest.len() {
+                if rest[i] == b':' {
+                    colon = i;
+                    break;
+                }
+            }
+            if let Some(server) = rt::parse_ip(&rest[..colon]) {
+                let name = core::str::from_utf8(&spec[..at]).unwrap_or("");
+                let mut port: u16 = 53;
+                if colon < rest.len() {
+                    let mut p: u32 = 0;
+                    for i in colon + 1..rest.len() {
+                        if rest[i].is_ascii_digit() {
+                            p = p * 10 + (rest[i] - b'0') as u32;
+                        }
+                    }
+                    if p > 0 && p < 65536 {
+                        port = p as u16;
+                    }
+                }
+                resolved = rt::net_resolve_at_port(name, server, port);
+            }
+        } else {
+            let name = core::str::from_utf8(spec).unwrap_or("");
+            resolved = rt::net_resolve(name);
+        }
+        match resolved {
+            Some(ip) => target = ip,
+            None => {
+                rt::print("netping: cannot resolve ");
+                rt::write_bytes(&buf[..n]);
+                rt::print("\n");
+                rt::exit(1);
+            }
+        }
+    }
+    let mut ok = 0;
+    for seq in 0..3 {
+        rt::print("ping ");
+        rt::print_ip(target);
+        rt::print(" seq=");
+        rt::print_u64(seq);
+        let rtt = rt::net_ping(target, 2000);
+        if rtt >= 0 {
+            rt::print(" reply rtt=");
+            rt::print_i64(rtt);
+            rt::println("ms");
+            ok += 1;
+        } else {
+            rt::println(" timeout");
+        }
+    }
+    rt::print("netping: ");
+    rt::print_u64(ok);
+    rt::println("/3 replies");
+    rt::exit(if ok > 0 { 0 } else { 1 });
+}

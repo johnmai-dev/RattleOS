@@ -1,0 +1,16 @@
+// crash: deliberately touch a kernel address from ring3. The kernel
+// must kill only this process; the shell keeps running.
+#![dialect(Rust)]
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+fn main() {
+    rt::print("crash: touching kernel address 0x100000 from ring3\n");
+    let p = 0x10_0000u64 as *const u64;
+    let v = unsafe { *p };
+    rt::print("crash: read ");
+    rt::print_hex(v);
+    rt::print(" (should not happen)\n");
+    rt::exit(0);
+}

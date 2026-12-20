@@ -1,0 +1,29 @@
+this verdict is conditional: the program's MIR keeps `main`'s contract if these axioms hold
+
+axiom rt::asm_syscall, of the symbol `asm_syscall`
+    // Its type is `fn(u64, u64, u64, u64, u64, u64) -> i64`.
+    #[unconfined]
+    safe fn asm_syscall(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64;
+
+axiom rt::asm_rt_argc, of the symbol `asm_rt_argc`
+    // Its type is `fn() -> u64`.
+    #[total]
+    safe fn asm_rt_argc() -> u64;
+
+axiom rt::asm_thread_exit_addr, of the symbol `asm_thread_exit_addr`
+    // Its type is `fn() -> u64`.
+    #[total]
+    safe fn asm_thread_exit_addr() -> u64;
+
+axiom rt::asm_rt_arg_copy, of the symbol `asm_rt_arg_copy`
+    // Its type is `fn(u64, *mut u8, u64) -> u64`.
+    #[total]
+    safe fn asm_rt_arg_copy(i: u64, buf: *mut u8, cap: u64) -> u64;
+
+axiom rt::asm_poke32, of the symbol `asm_poke32`
+    // Its type is `fn(u64, u32) -> ()`.
+    #[unconfined]
+    safe fn asm_poke32(addr: u64, val: u32);
+
+Each also says that what it gives is valid at its type, and that it doesn't exit unless it is unconfined.
+No theorem covers the executable. It also trusts the backend, the link, libc and all other code in the image.
