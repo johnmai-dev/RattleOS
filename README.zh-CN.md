@@ -16,15 +16,6 @@
 
 RattleOS 是用 [Rattle](https://github.com/anthropics/rattle) 编写的 x86-64 操作系统，通过 QEMU 和 initramfs 启动。目前是研究预览。
 
-## 特性
-
-- Ring3 进程、ramfs，用户程序放在 `/bin`
-- 2048×1536 控制台，启动时显示居中标志
-- `sh`：bash 子集和常用 Unix 工具
-- e1000 网络、TCP 客户端和 TLS 1.3
-- `pi`：交互式编码助手
-- 已证明：`hello`、`bench`、`execer`。未证明：`shell`、内核
-
 ## 快速开始
 
 需要 QEMU、GNU binutils、Python 3、Rattle 编译器和 Rattle 库源码。

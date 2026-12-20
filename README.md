@@ -16,15 +16,6 @@ English · [中文](README.zh-CN.md)
 
 RattleOS is an x86-64 operating system written in [Rattle](https://github.com/anthropics/rattle). It boots in QEMU with an initramfs. Research preview.
 
-## Features
-
-- Ring3 processes, ramfs, and user programs in `/bin`
-- 2048×1536 console with a centered boot lockup
-- `sh`: bash subset and common Unix tools
-- e1000 networking, TCP client, and TLS 1.3
-- `pi`: interactive coding agent
-- Proved: `hello`, `bench`, `execer`. Unproved: `shell`, kernel
-
 ## Quick start
 
 Needs QEMU, GNU binutils, Python 3, a Rattle compiler, and the Rattle library sources.
