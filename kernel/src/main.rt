@@ -48,6 +48,7 @@ fn main() {
     net::init();
     prim::sti();
     console::kprint("RattleOS: interrupts on, scheduler up\n");
+    console::boot_animation();
     // Init: spawn the shell as a ring3 process, respawn it if it
     // ever exits. ppid 1 = kernel main.
     loop {

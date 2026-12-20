@@ -1,4 +1,4 @@
-// calc: self-check fixture for the RattleOS pi coding agent.
+// calc: self-check fixture for the RattleOS agent.
 // Reads ramfs file calc.txt ("op=add a=2 b=3 expect=5"), computes,
 // prints PASS/FAIL and exits 0/1. Ring3, native syscalls, no std.
 #![dialect(Rust)]

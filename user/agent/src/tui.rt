@@ -1,7 +1,6 @@
-// Interactive TUI for the RattleOS pi port. Layout follows upstream
-// pi interactive mode: startup header, transcript, editor, footer.
-// The console font is ASCII, so the half-block pi logo is drawn with
-// the same brand colors on block cells instead of U+2580/U+2588.
+// Interactive TUI for the RattleOS agent. Layout follows pi
+// interactive mode: startup header, transcript, editor, footer.
+// The pi logo is omitted.
 #![dialect(Rust)]
 
 const COLS: usize = 100;
@@ -42,7 +41,7 @@ impl Tui {
             input_len: 0,
             cursor: 0,
             expanded: false,
-            tools_expanded: false,
+            tools_expanded: true,
             busy: false,
             status: [0; 80],
             status_len: 0,
@@ -157,38 +156,45 @@ fn write_n(bytes: &[u8], max: usize) {
     rt::write_bytes(&bytes[..n]);
 }
 
-fn logo() {
-    // Brand cells matching upstream pi colors: coral, blue, yellow.
-    rt::print("\x1b[48;2;228;138;122m  \x1b[0m\x1b[48;2;228;138;122m  \x1b[0m\x1b[48;2;228;138;122m  \x1b[0m ");
-    goto(2, 0);
-    rt::print("\x1b[48;2;79;142;179m  \x1b[0m\x1b[48;2;79;142;179m  \x1b[0m  \x1b[48;2;234;182;93m  \x1b[0m");
+fn clear_line(row: usize) {
+    goto(row, 0);
+    rt::print("\x1b[0m\x1b[K");
+}
+
+fn put_line(row: usize, text: &[u8]) {
+    clear_line(row);
+    write_n(text, COLS - 1);
 }
 
 pub fn render(tui: &Tui, model: &[u8], cwd: &[u8]) {
-    rt::print("\x1b[0m\x1b[2J");
-    goto(0, 0);
-    logo();
-    goto(0, 6);
+    // Repaint in place. A full-screen clear on every key redraws the
+    // 2048x1536 framebuffer and makes typing lag or tear.
+    rt::print("\x1b[0m");
+    clear_line(0);
     rt::print("\x1b[2mRattleOS\x1b[0m");
-    goto(1, 6);
+    clear_line(1);
     if tui.expanded {
         rt::print("escape interrupt");
     } else {
         rt::print("\x1b[2mescape\x1b[0m interrupt \x1b[2m·\x1b[0m \x1b[2mctrl+c/ctrl+d\x1b[0m clear/exit \x1b[2m·\x1b[0m \x1b[2m/\x1b[0m commands \x1b[2m·\x1b[0m \x1b[2m!\x1b[0m bash \x1b[2m·\x1b[0m \x1b[2mctrl+o\x1b[0m more");
     }
-    goto(3, 0);
+    clear_line(2);
     if tui.expanded {
-        rt::print("\x1b[2mescape to interrupt\x1b[0m\n");
-        rt::print("\x1b[2mctrl+c to clear\x1b[0m\n");
-        rt::print("\x1b[2mctrl+c twice to exit\x1b[0m\n");
-        rt::print("\x1b[2mctrl+d to exit when the editor is empty\x1b[0m\n");
-        rt::print("\x1b[2m/ for commands\x1b[0m\n");
-        rt::print("\x1b[2m! to run bash\x1b[0m\n");
-        rt::print("\x1b[2mctrl+o to collapse help and tool output\x1b[0m");
+        put_line(3, b"escape to interrupt");
+        put_line(4, b"ctrl+c to clear, ctrl+c twice to exit");
+        put_line(5, b"ctrl+d exits when the editor is empty");
+        put_line(6, b"/ for commands, ! to run bash");
+        put_line(7, b"ctrl+o to collapse help and tool output");
+        clear_line(8);
     } else {
+        clear_line(3);
         rt::print("\x1b[2mPress ctrl+o to show full startup help and loaded resources.\x1b[0m");
-        goto(5, 0);
-        rt::print("\x1b[2mPi can explain its own features and look up its docs. Ask it how to use or extend Pi.\x1b[0m");
+        clear_line(4);
+        clear_line(5);
+        rt::print("\x1b[2mType a prompt and press Enter. /help lists commands.\x1b[0m");
+        clear_line(6);
+        clear_line(7);
+        clear_line(8);
     }
 
     // Transcript: last TRANSCRIPT_ROWS wrapped lines.
@@ -212,7 +218,7 @@ pub fn render(tui: &Tui, model: &[u8], cwd: &[u8]) {
     let mut row = TRANSCRIPT_TOP;
     let mut n = skip;
     while n < count && row < TRANSCRIPT_TOP + TRANSCRIPT_ROWS {
-        goto(row, 0);
+        clear_line(row);
         let text = &tui.lines[starts[n]..starts[n] + lens[n]];
         match kinds[n] {
             1 => {
@@ -254,9 +260,17 @@ pub fn render(tui: &Tui, model: &[u8], cwd: &[u8]) {
         row += 1;
         n += 1;
     }
+    while row < EDITOR_ROW - 1 {
+        clear_line(row);
+        row += 1;
+    }
 
-    // Editor
-    goto(EDITOR_ROW, 0);
+    render_chrome(model, cwd);
+    render_input(tui, model, cwd);
+}
+
+fn render_rule(row: usize) {
+    goto(row, 0);
     rt::print("\x1b[38;2;88;166;255m");
     let mut c = 0usize;
     while c < COLS - 1 {
@@ -264,6 +278,35 @@ pub fn render(tui: &Tui, model: &[u8], cwd: &[u8]) {
         c += 1;
     }
     rt::print("\x1b[0m");
+}
+
+fn render_chrome(model: &[u8], cwd: &[u8]) {
+    render_rule(EDITOR_ROW);
+    render_rule(EDITOR_ROW + 2);
+    clear_line(FOOTER_ROW);
+    rt::print("\x1b[2m/");
+    write_n(cwd, 40);
+    rt::print("\x1b[0m");
+    let model_len = model.len().min(40);
+    let col = COLS.saturating_sub(model_len + 1);
+    goto(FOOTER_ROW + 1, col);
+    rt::print("\x1b[38;2;139;148;158m");
+    write_n(model, model_len);
+    rt::print("\x1b[0m");
+}
+
+/// Update only the status line and editor text. Typing should not
+/// repaint the rules, footer, transcript, or the rest of the screen.
+pub fn render_input(tui: &Tui, model: &[u8], cwd: &[u8]) {
+    let _ = cwd;
+    // Slash hints and turn status sit just above the editor.
+    clear_line(EDITOR_ROW - 1);
+    if tui.status_len > 0 {
+        rt::print("\x1b[2m");
+        write_n(&tui.status[..tui.status_len], COLS - 1);
+        rt::print("\x1b[0m");
+    }
+
     goto(EDITOR_ROW + 1, 0);
     if tui.busy {
         rt::print("\x1b[2m Working...\x1b[0m");
@@ -271,39 +314,36 @@ pub fn render(tui: &Tui, model: &[u8], cwd: &[u8]) {
             rt::print(" ");
             write_n(&tui.status[..tui.status_len], 80);
         }
+        rt::print("\x1b[K");
     } else {
         rt::print(" ");
-        let shown = tui.input_len.min(96);
+        let width = 96usize;
+        let mut start = 0usize;
+        if tui.cursor > width {
+            start = tui.cursor - width;
+        }
+        let shown = (tui.input_len - start).min(width);
         let mut k = 0usize;
         while k < shown {
-            if k == tui.cursor {
+            let at = start + k;
+            if at == tui.cursor {
                 rt::print("\x1b[7m");
-                rt::write_bytes(&tui.input[k..k + 1]);
+                rt::write_bytes(&tui.input[at..at + 1]);
                 rt::print("\x1b[0m");
             } else {
-                rt::write_bytes(&tui.input[k..k + 1]);
+                rt::write_bytes(&tui.input[at..at + 1]);
             }
             k += 1;
         }
-        if tui.cursor >= shown {
+        if tui.cursor >= tui.input_len {
             rt::print("\x1b[7m \x1b[0m");
         }
+        rt::print("\x1b[K");
     }
-    goto(EDITOR_ROW + 2, 0);
-    rt::print("\x1b[38;2;88;166;255m");
-    c = 0;
-    while c < COLS - 1 {
-        rt::print("-");
-        c += 1;
-    }
-    rt::print("\x1b[0m");
 
-    // Footer: cwd, then context estimate and model.
-    goto(FOOTER_ROW, 0);
-    rt::print("\x1b[2m/");
-    write_n(cwd, 40);
-    rt::print("\x1b[0m");
-    goto(FOOTER_ROW + 1, 0);
+    // Footer context estimate can change after a turn; keep it current
+    // without redrawing the rules.
+    clear_line(FOOTER_ROW + 1);
     let tokens = tui.history_bytes / 4;
     let window = 64000usize;
     let pct_tenths = if window == 0 { 0 } else { tokens * 1000 / window };
@@ -326,6 +366,9 @@ pub enum Key {
     Backspace,
     Left,
     Right,
+    Up,
+    Down,
+    Tab,
     Escape,
     CtrlC,
     CtrlD,
@@ -344,6 +387,7 @@ pub fn read_key() -> Key {
         0x03 => Key::CtrlC,
         0x04 => Key::CtrlD,
         0x0f => Key::CtrlO,
+        0x09 => Key::Tab,
         0x1b => {
             rt::sleep_ms(30);
             let mut one = [0u8; 1];
@@ -359,6 +403,8 @@ pub fn read_key() -> Key {
             match one[0] {
                 b'C' => Key::Right,
                 b'D' => Key::Left,
+                b'A' => Key::Up,
+                b'B' => Key::Down,
                 _ => Key::Other,
             }
         }

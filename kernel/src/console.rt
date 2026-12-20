@@ -73,6 +73,10 @@ static CONSOLE: ConsoleCell = ConsoleCell(UnsafeCell::new(Console {
 }));
 
 pub static RAW_MODE: AtomicBool = AtomicBool::new(false);
+// Characters echoed on the current line-mode input. The prompt is
+// printed by the shell before the read, so it is not counted here
+// and backspace must not erase it.
+static LINE_ECHO: AtomicUsize = AtomicUsize::new(0);
 
 fn console() -> &'static mut Console {
     unsafe { &mut *CONSOLE.0.get() }
@@ -178,6 +182,71 @@ fn fb_pixel(c: &Console, x: usize, y: usize, rgb: u32) {
     unsafe { prim::mmio_write32(addr, rgb) };
 }
 
+fn fb_pair(a: u32, b: u32) -> u64 {
+    (a as u64) | ((b as u64) << 32)
+}
+
+/// Fill the linear framebuffer. 64-bit stores cut the clear loop in half;
+/// a per-pixel fill of 2048x1536 is slow enough to show a torn frame.
+fn fb_fill(c: &Console, rgb: u32) {
+    let pair = fb_pair(rgb, rgb);
+    let mut y = 0usize;
+    while y < FB_H {
+        let row = c.fb_addr + (y * c.fb_pitch) as u64;
+        let mut x = 0usize;
+        while x < FB_W {
+            unsafe { prim::mmio_write64(row + (x * 4) as u64, pair) };
+            x += 2;
+        }
+        y += 1;
+    }
+}
+
+fn fb_fill_rect(c: &Console, x0: usize, y0: usize, x1: usize, y1: usize, rgb: u32) {
+    let pair = fb_pair(rgb, rgb);
+    let mut y = y0;
+    while y < y1 && y < FB_H {
+        let mut x = x0;
+        if (x & 1) != 0 && x < x1 && x < FB_W {
+            fb_pixel(c, x, y, rgb);
+            x += 1;
+        }
+        while x + 1 < x1 && x + 1 < FB_W {
+            let addr = c.fb_addr + (y * c.fb_pitch + x * 4) as u64;
+            unsafe { prim::mmio_write64(addr, pair) };
+            x += 2;
+        }
+        if x < x1 && x < FB_W {
+            fb_pixel(c, x, y, rgb);
+        }
+        y += 1;
+    }
+}
+
+fn fb_copy_up(c: &Console, x0: usize, x1: usize, y_src: usize, y_end: usize, dy: usize) {
+    let mut y = y_src;
+    while y < y_end {
+        let src = c.fb_addr + (y * c.fb_pitch) as u64;
+        let dst = c.fb_addr + ((y - dy) * c.fb_pitch) as u64;
+        let mut x = x0;
+        if (x & 1) != 0 && x < x1 {
+            let px = unsafe { prim::mmio_read32(src + (x * 4) as u64) };
+            unsafe { prim::mmio_write32(dst + (x * 4) as u64, px) };
+            x += 1;
+        }
+        while x + 1 < x1 {
+            let pair = unsafe { prim::mmio_read64(src + (x * 4) as u64) };
+            unsafe { prim::mmio_write64(dst + (x * 4) as u64, pair) };
+            x += 2;
+        }
+        if x < x1 {
+            let px = unsafe { prim::mmio_read32(src + (x * 4) as u64) };
+            unsafe { prim::mmio_write32(dst + (x * 4) as u64, px) };
+        }
+        y += 1;
+    }
+}
+
 /// Nearest VGA text attribute index for an RGB color (fallback path).
 fn vga_index(rgb: u32) -> u8 {
     let mut best = 7u8;
@@ -219,26 +288,52 @@ fn draw_cell(c: &Console, col: usize, row: usize) {
     };
     let x0 = MARGIN + col * font::CELL_W;
     let y0 = MARGIN + row * font::CELL_H;
+    let plain = (attr & (1 | 4)) == 0;
     for gy in 0..font::CELL_H {
         // italic: shear, top rows shifted right
         let shear = if attr & 4 != 0 { (font::CELL_H - 1 - gy) / 6 } else { 0 };
-        for gx in 0..font::CELL_W {
-            let alpha = glyph[gy * font::CELL_W + gx];
-            // bold: also sample the left neighbour for a thicker stem
-            let alpha = if attr & 1 != 0 && gx > 0 {
-                alpha.max(glyph[gy * font::CELL_W + gx - 1] / 2)
-            } else {
-                alpha
-            };
-            let rgb = if alpha == 0 {
-                bg
-            } else if alpha == 255 {
-                fg
-            } else {
-                blend(fg, bg, alpha)
-            };
-            let px = (x0 + gx + shear).min(x0 + font::CELL_W - 1);
-            fb_pixel(c, px, y0 + gy, rgb);
+        if plain && shear == 0 {
+            let mut gx = 0usize;
+            while gx < font::CELL_W {
+                let a0 = glyph[gy * font::CELL_W + gx];
+                let a1 = glyph[gy * font::CELL_W + gx + 1];
+                let rgb0 = if a0 == 0 {
+                    bg
+                } else if a0 == 255 {
+                    fg
+                } else {
+                    blend(fg, bg, a0)
+                };
+                let rgb1 = if a1 == 0 {
+                    bg
+                } else if a1 == 255 {
+                    fg
+                } else {
+                    blend(fg, bg, a1)
+                };
+                let addr = c.fb_addr + ((y0 + gy) * c.fb_pitch + (x0 + gx) * 4) as u64;
+                unsafe { prim::mmio_write64(addr, fb_pair(rgb0, rgb1)) };
+                gx += 2;
+            }
+        } else {
+            for gx in 0..font::CELL_W {
+                let alpha = glyph[gy * font::CELL_W + gx];
+                // bold: also sample the left neighbour for a thicker stem
+                let alpha = if attr & 1 != 0 && gx > 0 {
+                    alpha.max(glyph[gy * font::CELL_W + gx - 1] / 2)
+                } else {
+                    alpha
+                };
+                let rgb = if alpha == 0 {
+                    bg
+                } else if alpha == 255 {
+                    fg
+                } else {
+                    blend(fg, bg, alpha)
+                };
+                let px = (x0 + gx + shear).min(x0 + font::CELL_W - 1);
+                fb_pixel(c, px, y0 + gy, rgb);
+            }
         }
     }
     if attr & 8 != 0 {
@@ -413,22 +508,72 @@ fn draw_tracked(c: &Console, text: &[u8], y: i32, scale: i32, tracking: i32, rgb
 }
 
 fn draw_mascot(c: &Console) {
+    draw_mascot_reveal(c, lockup::H);
+}
+
+fn lockup_rgb(kind: u8) -> u32 {
+    if kind == 1 {
+        ACCENT
+    } else if kind == 2 {
+        0xa39e93
+    } else {
+        MASCOT_CREAM
+    }
+}
+
+fn clear_lockup(c: &Console) {
+    if !c.fb_on || c.mascot_y <= -lockup::H {
+        return;
+    }
+    let ox = (FB_W as i32 - lockup::W) / 2;
+    let oy = c.mascot_y;
+    let x0 = if ox < 0 { 0 } else { ox as usize };
+    let y0 = if oy < 0 { 0 } else { oy as usize };
+    let x1 = (ox + lockup::W).min(FB_W as i32).max(0) as usize;
+    let y1 = (oy + lockup::H).min(FB_H as i32).max(0) as usize;
+    if x0 < x1 && y0 < y1 {
+        fb_fill_rect(c, x0, y0, x1, y1, DEFAULT_BG);
+    }
+}
+
+fn draw_mascot_reveal(c: &Console, reveal_y: i32) {
     // One centered lockup: smooth mark, wordmark, caption.
+    // reveal_y clips the draw so the boot animation can uncover it.
     if !c.fb_on || c.suspended || c.mascot_y <= -lockup::H {
         return;
     }
     let ox = (FB_W as i32 - lockup::W) / 2;
     let oy = c.mascot_y;
     for &(px, py, alpha, kind) in lockup::PIXELS.iter() {
-        let rgb = if kind == 1 {
-            ACCENT
-        } else if kind == 2 {
-            0xa39e93
-        } else {
-            MASCOT_CREAM
-        };
-        mascot_cover(c, ox + px as i32, oy + py as i32, rgb, alpha);
+        if py as i32 > reveal_y {
+            continue;
+        }
+        mascot_cover(c, ox + px as i32, oy + py as i32, lockup_rgb(kind), alpha);
     }
+}
+
+/// Uncover the boot lockup from top to bottom, then leave the finished frame.
+pub fn boot_animation() {
+    let c = console();
+    if !c.fb_on {
+        return;
+    }
+    let frames = 28i32;
+    let mut frame = 0i32;
+    while frame <= frames {
+        let reveal = lockup::H * frame / frames;
+        let flags = prim::irq_save();
+        clear_lockup(c);
+        draw_mascot_reveal(c, reveal);
+        prim::irq_restore(flags);
+        crate::sched::sleep_ms(36);
+        frame += 1;
+    }
+    let flags = prim::irq_save();
+    clear_lockup(c);
+    draw_mascot(c);
+    prim::irq_restore(flags);
+    crate::sched::sleep_ms(280);
 }
 
 fn redraw_all(c: &mut Console) {
@@ -437,12 +582,7 @@ fn redraw_all(c: &mut Console) {
     }
     c.cursor_drawn = false;
     // clear margins/background
-    let bg = DEFAULT_BG;
-    for y in 0..FB_H {
-        for x in 0..FB_W {
-            fb_pixel(c, x, y, bg);
-        }
-    }
+    fb_fill(c, DEFAULT_BG);
     for row in 0..ROWS {
         for col in 0..COLS {
             if c.grid_ch[row][col] != b' ' || c.grid_bg[row][col] != DEFAULT_BG {
@@ -477,6 +617,55 @@ fn cell_put(c: &mut Console, col: usize, row: usize, ch: u8) {
     }
 }
 
+fn clear_lockup_at(c: &Console, oy: i32) {
+    if !c.fb_on {
+        return;
+    }
+    let ox = (FB_W as i32 - lockup::W) / 2;
+    let x0 = if ox < 0 { 0 } else { ox as usize };
+    let y0 = if oy < 0 { 0 } else { oy as usize };
+    let x1 = (ox + lockup::W).min(FB_W as i32).max(0) as usize;
+    let y1 = (oy + lockup::H).min(FB_H as i32).max(0) as usize;
+    if x0 < x1 && y0 < y1 {
+        fb_fill_rect(c, x0, y0, x1, y1, DEFAULT_BG);
+    }
+}
+
+fn redraw_cells_overlapping(c: &Console, oy: i32) {
+    let ox = (FB_W as i32 - lockup::W) / 2;
+    let x1 = ox + lockup::W;
+    let y1 = oy + lockup::H;
+    let mut row = 0usize;
+    while row < ROWS {
+        let cy0 = (MARGIN + row * font::CELL_H) as i32;
+        let cy1 = cy0 + font::CELL_H as i32;
+        if cy1 > oy && cy0 < y1 {
+            let mut col = 0usize;
+            while col < COLS {
+                let cx0 = (MARGIN + col * font::CELL_W) as i32;
+                let cx1 = cx0 + font::CELL_W as i32;
+                if cx1 > ox && cx0 < x1 && (c.grid_ch[row][col] != b' ' || c.grid_bg[row][col] != DEFAULT_BG) {
+                    draw_cell(c, col, row);
+                }
+                col += 1;
+            }
+        }
+        row += 1;
+    }
+}
+
+/// Move the boot lockup with the scrolled text without repainting the
+/// whole 2048x1536 framebuffer.
+fn restore_lockup_after_scroll(c: &mut Console) {
+    let old_y = c.mascot_y + font::CELL_H as i32;
+    clear_lockup_at(c, old_y);
+    clear_lockup_at(c, c.mascot_y);
+    redraw_cells_overlapping(c, old_y);
+    redraw_cells_overlapping(c, c.mascot_y);
+    draw_mascot(c);
+    draw_cursor(c);
+}
+
 fn scroll(c: &mut Console) {
     c.mascot_y -= font::CELL_H as i32; // mascot scrolls with text
     for row in 1..ROWS {
@@ -498,19 +687,19 @@ fn scroll(c: &mut Console) {
             c.cursor_drawn = false;
         }
         let w = COLS * font::CELL_W;
-        for y in (MARGIN + font::CELL_H)..(MARGIN + ROWS * font::CELL_H) {
-            for x in MARGIN..(MARGIN + w) {
-                let src = c.fb_addr + ((y * c.fb_pitch) + x * 4) as u64;
-                let dst = c.fb_addr + (((y - font::CELL_H) * c.fb_pitch) + x * 4) as u64;
-                let px = unsafe { prim::mmio_read32(src) };
-                unsafe { prim::mmio_write32(dst, px) };
-            }
-        }
+        fb_copy_up(
+            c,
+            MARGIN,
+            MARGIN + w,
+            MARGIN + font::CELL_H,
+            MARGIN + ROWS * font::CELL_H,
+            font::CELL_H,
+        );
         for col in 0..COLS {
             draw_cell(c, col, ROWS - 1);
         }
         if c.mascot_y > -lockup::H {
-            redraw_all(c);
+            restore_lockup_after_scroll(c);
         }
     } else if c.fb_on {
         redraw_all(c);
@@ -735,7 +924,6 @@ pub fn init() {
     }
     clear_screen(c);
     c.mascot_y = 296;
-    draw_mascot(c);
     draw_cursor(c);
     prim::irq_restore(flags);
 }
@@ -750,7 +938,7 @@ static SERIAL_ESC: AtomicUsize = AtomicUsize::new(0); // 0 normal, 1 ESC, 2 CSI
 
 fn serial_filter_putc(ch: u8) {
     // Serial log stays plain text: ANSI escapes go to the screen
-    // only, so test assertions and pi serial output are
+    // only, so test assertions and agent serial output are
     // unaffected by color.
     let st = SERIAL_ESC.load(Ordering::SeqCst);
     match st {
@@ -817,10 +1005,27 @@ pub fn input_push(ch: u8) {
     }
     if !RAW_MODE.load(Ordering::SeqCst) {
         match ch {
-            b'\n' => write(b"\n"),
-            0x7f | 0x08 => write(b"\x08 \x08"),
-            0x03 => write(b"^C\n"),
-            0x20..=0x7e => write(&[ch]),
+            b'\n' => {
+                write(b"\n");
+                LINE_ECHO.store(0, Ordering::SeqCst);
+            }
+            0x7f | 0x08 => {
+                // Erase only characters typed on this line. An empty
+                // line leaves the prompt alone.
+                let n = LINE_ECHO.load(Ordering::SeqCst);
+                if n > 0 {
+                    LINE_ECHO.store(n - 1, Ordering::SeqCst);
+                    write(b"\x08 \x08");
+                }
+            }
+            0x03 => {
+                write(b"^C\n");
+                LINE_ECHO.store(0, Ordering::SeqCst);
+            }
+            0x20..=0x7e => {
+                write(&[ch]);
+                LINE_ECHO.fetch_add(1, Ordering::SeqCst);
+            }
             _ => {}
         }
     }
@@ -840,6 +1045,7 @@ pub fn input_try_pop() -> Option<u8> {
 
 pub fn set_raw(raw: bool) {
     RAW_MODE.store(raw, Ordering::SeqCst);
+    LINE_ECHO.store(0, Ordering::SeqCst);
 }
 pub fn raw_mode() -> bool {
     RAW_MODE.load(Ordering::SeqCst)

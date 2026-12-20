@@ -62,6 +62,8 @@ pub const SYS_LIST2: u64 = 4148; // (index, ListEntry2*) -> 0 / -1 end; full pat
 pub const SYS_WAIT_TIMEOUT: u64 = 4149; // (pid, timeout_ms) -> exit code / -11 still running
 pub const SYS_RENAME: u64 = 4150;
 pub const SYS_ISATTY: u64 = 4151; // (fd) -> 1 if console tty, 0 if capture/file // (from, fromlen, to, tolen) -> 0
+pub const SYS_PIPE: u64 = 4152; // (i64[2] out) -> 0; out = [read_fd, write_fd]
+pub const SYS_SPAWN_IO: u64 = 4153; // (name, arg, i64[2] fds) -> pid; child stdin/stdout use those pipe fds
 
 // Native error returns are negative errno-style values (our own
 // assignments, kept small and documented): -1 generic, -2 no such

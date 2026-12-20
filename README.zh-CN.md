@@ -18,7 +18,7 @@ RattleOS 是用 [Rattle](https://github.com/anthropics/rattle) 编写的 x86-64 
 
 ## 在 Mac 上体验
 
-从最新 Release 下载 `TryRattleOS-mac.zip`，用 `brew install qemu` 安装 QEMU，然后打开 `TryRattleOS.app`。
+从最新 Release 下载 `TryRattleOS-mac.zip`。解压后先执行 `xattr -c ./TryRattleOS.app`，再打开 `TryRattleOS.app`。QEMU 已经打包在应用里。
 
 ## 快速开始
 
@@ -37,9 +37,9 @@ export RATTLE_SRC=/path/to/rattle-src
 qemu-system-x86_64 -m 512 -cpu max -kernel kernel32.elf -initrd initramfs.tar -serial stdio
 ```
 
-可以试 `help`、`ls /bin`、`hello`、`cube`、`pi`、`nethttp`。
+可以试 `help`、`ls /bin`、`hello`、`cube`、`agent`、`nethttp`。
 
-`pi` 读取 `/etc/pi.cfg`。使用 DeepSeek 时，设置 `provider=deepseek`、`base_url=https://api.deepseek.com`、`model=deepseek-chat` 和 `api_key`。
+`agent` 读取 `/etc/agent.cfg`。默认 provider 是 DeepSeek，默认模型是 `deepseek-flash`。在运行中的系统里加上 `apiKey=<你的密钥>`。密钥不放进镜像。
 
 ## 许可
 

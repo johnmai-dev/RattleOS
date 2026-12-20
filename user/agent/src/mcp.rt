@@ -1,0 +1,913 @@
+// MCP client for the RattleOS agent. Reads mcp.json and talks
+// JSON-RPC to stdio servers over kernel pipes, or to streamable
+// HTTP servers over TCP. Tool names follow pi: mcp__<server>__<tool>.
+#![dialect(Rust)]
+
+#[derive(Clone, Copy)]
+pub struct Tool {
+    pub server: [u8; 32],
+    pub server_len: usize,
+    pub name: [u8; 32],
+    pub name_len: usize,
+    pub desc: [u8; 120],
+    pub desc_len: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Client {
+    pub write_fd: i64,
+    pub read_fd: i64,
+    pub pid: i64,
+    pub next_id: u64,
+    pub server: [u8; 32],
+    pub server_len: usize,
+    pub command: [u8; 32],
+    pub command_len: usize,
+    pub url: [u8; 96],
+    pub url_len: usize,
+    pub host: [u8; 64],
+    pub host_len: usize,
+    pub path: [u8; 64],
+    pub path_len: usize,
+    pub ip: u32,
+    pub port: u16,
+    pub http: bool,
+    pub tls: bool,
+    pub tools: [Tool; 8],
+    pub tool_n: usize,
+    pub resource_uri: [u8; 64],
+    pub resource_uri_len: usize,
+    pub resource_name: [u8; 32],
+    pub resource_name_len: usize,
+    pub up: bool,
+}
+
+pub struct Hub {
+    pub clients: [Client; 2],
+    pub n: usize,
+}
+
+fn empty_tool() -> Tool {
+    Tool {
+        server: [0; 32],
+        server_len: 0,
+        name: [0; 32],
+        name_len: 0,
+        desc: [0; 120],
+        desc_len: 0,
+    }
+}
+
+fn empty_client() -> Client {
+    Client {
+        write_fd: -1,
+        read_fd: -1,
+        pid: -1,
+        next_id: 1,
+        server: [0; 32],
+        server_len: 0,
+        command: [0; 32],
+        command_len: 0,
+        url: [0; 96],
+        url_len: 0,
+        host: [0; 64],
+        host_len: 0,
+        path: [0; 64],
+        path_len: 0,
+        ip: 0,
+        port: 80,
+        http: false,
+        tls: false,
+        tools: [
+            empty_tool(), empty_tool(), empty_tool(), empty_tool(),
+            empty_tool(), empty_tool(), empty_tool(), empty_tool(),
+        ],
+        tool_n: 0,
+        resource_uri: [0; 64],
+        resource_uri_len: 0,
+        resource_name: [0; 32],
+        resource_name_len: 0,
+        up: false,
+    }
+}
+
+impl Hub {
+    pub fn new() -> Hub {
+        Hub { clients: [empty_client(), empty_client()], n: 0 }
+    }
+}
+
+impl Client {
+    pub fn new() -> Client {
+        empty_client()
+    }
+}
+
+fn read_file(path: &str) -> Option<alloc::vec::Vec<u8>> {
+    let fd = rt::open(path, rt::OPEN_READ);
+    if fd < 0 {
+        return None;
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = rt::read(fd, &mut chunk);
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n as usize]);
+        if out.len() > 8192 {
+            break;
+        }
+    }
+    rt::close(fd);
+    Some(out)
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn copy_min(dst: &mut [u8], src: &[u8]) -> usize {
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
+    n
+}
+
+fn json_quoted_after(hay: &[u8], from: usize, key: &[u8], out: &mut [u8]) -> usize {
+    let Some(rel) = find(&hay[from..], key) else { return 0; };
+    let mut i = from + rel + key.len();
+    while i < hay.len() && hay[i] != b'"' {
+        i += 1;
+    }
+    if i >= hay.len() {
+        return 0;
+    }
+    i += 1;
+    let start = i;
+    while i < hay.len() && hay[i] != b'"' {
+        i += 1;
+    }
+    copy_min(out, &hay[start..i])
+}
+
+fn json_name_at(hay: &[u8], from: usize) -> Option<(usize, usize)> {
+    let rel = find(&hay[from..], b"\"name\":")?;
+    let mut i = from + rel + 6;
+    while i < hay.len() && hay[i] != b'"' {
+        i += 1;
+    }
+    if i >= hay.len() {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < hay.len() && hay[i] != b'"' {
+        i += 1;
+    }
+    Some((start, i))
+}
+
+fn write_line(fd: i64, bytes: &[u8]) -> bool {
+    let mut off = 0usize;
+    let mut spins = 0u32;
+    while off < bytes.len() {
+        let n = rt::write(fd, &bytes[off..]);
+        if n == -11 {
+            rt::sleep_ms(10);
+            spins += 1;
+            if spins > 200 {
+                return false;
+            }
+            continue;
+        }
+        if n <= 0 {
+            return false;
+        }
+        off += n as usize;
+    }
+    true
+}
+
+fn read_line(fd: i64, out: &mut alloc::vec::Vec<u8>) -> bool {
+    out.clear();
+    let mut spins = 0u32;
+    loop {
+        let mut b = [0u8; 1];
+        let n = rt::read(fd, &mut b);
+        if n == -11 || n == 0 {
+            rt::sleep_ms(10);
+            spins += 1;
+            if spins > 400 {
+                return false;
+            }
+            continue;
+        }
+        if n < 0 {
+            return false;
+        }
+        if b[0] == b'\n' {
+            return !out.is_empty();
+        }
+        if b[0] != b'\r' {
+            out.push(b[0]);
+        }
+        if out.len() > 8192 {
+            return false;
+        }
+    }
+}
+
+fn append_id(client: &mut Client, req: &mut alloc::vec::Vec<u8>) {
+    let mut n = client.next_id;
+    client.next_id += 1;
+    if n == 0 {
+        req.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut t = 0usize;
+    while n > 0 {
+        tmp[t] = b'0' + (n % 10) as u8;
+        n /= 10;
+        t += 1;
+    }
+    while t > 0 {
+        t -= 1;
+        req.push(tmp[t]);
+    }
+}
+
+struct McpTcp {
+    id: i64,
+}
+
+impl crate::tls::Transport for McpTcp {
+    fn send_all(&mut self, data: &[u8]) -> Result<(), crate::String> {
+        let mut sent = 0usize;
+        while sent < data.len() {
+            let n = rt::tcp_send(self.id, &data[sent..]);
+            if n <= 0 {
+                return Err(crate::String::from_utf8_lossy(b"tcp_send failed"));
+            }
+            sent += n as usize;
+        }
+        Ok(())
+    }
+    fn recv_exact(&mut self, buf: &mut [u8]) -> Result<(), crate::String> {
+        let mut got = 0usize;
+        while got < buf.len() {
+            let n = rt::tcp_recv(self.id, &mut buf[got..], 30000);
+            if n <= 0 {
+                return Err(crate::String::from_utf8_lossy(b"tcp_recv failed"));
+            }
+            got += n as usize;
+        }
+        Ok(())
+    }
+}
+
+fn finish_http_payload(raw: &[u8], resp: &mut alloc::vec::Vec<u8>) -> bool {
+    let Some(split) = find(raw, b"\r\n\r\n") else { return false; };
+    let payload = &raw[split + 4..];
+    if let Some(at) = find(payload, b"data:") {
+        let mut i = at + 5;
+        while i < payload.len() && (payload[i] == b' ' || payload[i] == b'\t') {
+            i += 1;
+        }
+        let start = i;
+        while i < payload.len() && payload[i] != b'\n' && payload[i] != b'\r' {
+            i += 1;
+        }
+        resp.extend_from_slice(&payload[start..i]);
+        return !resp.is_empty();
+    }
+    resp.extend_from_slice(payload);
+    true
+}
+
+fn build_http_request(client: &Client, body: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut req = alloc::vec::Vec::new();
+    req.extend_from_slice(b"POST ");
+    if client.path_len == 0 {
+        req.extend_from_slice(b"/mcp");
+    } else {
+        req.extend_from_slice(&client.path[..client.path_len]);
+    }
+    req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    req.extend_from_slice(&client.host[..client.host_len]);
+    req.extend_from_slice(b"\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2024-11-05\r\nConnection: close\r\nContent-Length: ");
+    let mut n = body.len() as u64;
+    if n == 0 {
+        req.push(b'0');
+    } else {
+        let mut tmp = [0u8; 20];
+        let mut t = 0usize;
+        while n > 0 {
+            tmp[t] = b'0' + (n % 10) as u8;
+            n /= 10;
+            t += 1;
+        }
+        while t > 0 {
+            t -= 1;
+            req.push(tmp[t]);
+        }
+    }
+    req.extend_from_slice(b"\r\n\r\n");
+    req.extend_from_slice(body);
+    req
+}
+
+fn https_exchange(client: &Client, body: &[u8], resp: &mut alloc::vec::Vec<u8>) -> bool {
+    resp.clear();
+    let id = rt::tcp_connect(client.ip, client.port);
+    if id < 0 {
+        return false;
+    }
+    let mut tls = crate::tls::TlsClient::new(McpTcp { id });
+    let mut client_random = [0u8; 32];
+    let mut session_id = [0u8; 32];
+    let mut ephemeral = [0u8; 32];
+    if rt::random_bytes(&mut client_random) != 32
+        || rt::random_bytes(&mut session_id) != 32
+        || rt::random_bytes(&mut ephemeral) != 32
+    {
+        rt::tcp_close(id);
+        return false;
+    }
+    let host = core::str::from_utf8(&client.host[..client.host_len]).unwrap_or("");
+    let mut hostname = crate::String::new();
+    hostname.push_str(host);
+    let config = crate::tls::TlsConfig {
+        hostname,
+        roots: crate::load_roots(),
+        now_unix: crate::now_unix(),
+        client_random,
+        session_id,
+        ephemeral_private: ephemeral,
+    };
+    if tls.handshake(&config).is_err() {
+        rt::tcp_close(id);
+        return false;
+    }
+    let req = build_http_request(client, body);
+    if tls.send_app(&req).is_err() {
+        rt::tcp_close(id);
+        return false;
+    }
+    let mut raw = alloc::vec::Vec::new();
+    loop {
+        match tls.recv_app() {
+            Ok(Some(chunk)) => {
+                raw.extend_from_slice(&chunk);
+                if raw.len() > 16384 {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let _ = tls.close();
+    rt::tcp_close(id);
+    finish_http_payload(&raw, resp)
+}
+
+fn http_exchange(client: &Client, body: &[u8], resp: &mut alloc::vec::Vec<u8>) -> bool {
+    if client.tls {
+        return https_exchange(client, body, resp);
+    }
+    resp.clear();
+    let id = rt::tcp_connect(client.ip, client.port);
+    if id < 0 {
+        return false;
+    }
+    let req = build_http_request(client, body);
+    let mut sent = 0usize;
+    while sent < req.len() {
+        let w = rt::tcp_send(id, &req[sent..]);
+        if w <= 0 {
+            rt::tcp_close(id);
+            return false;
+        }
+        sent += w as usize;
+    }
+    let mut raw = alloc::vec::Vec::new();
+    let mut buf = [0u8; 1024];
+    let mut timeouts = 0u32;
+    loop {
+        let n = rt::tcp_recv(id, &mut buf, 2000);
+        if n == -11 {
+            timeouts += 1;
+            if !raw.is_empty() && find(&raw, b"\r\n\r\n").is_some() {
+                break;
+            }
+            if timeouts > 4 {
+                break;
+            }
+            continue;
+        }
+        if n <= 0 {
+            break;
+        }
+        timeouts = 0;
+        raw.extend_from_slice(&buf[..n as usize]);
+        if raw.len() > 16384 {
+            break;
+        }
+    }
+    rt::tcp_close(id);
+    finish_http_payload(&raw, resp)
+}
+
+fn request(client: &mut Client, body: &[u8], resp: &mut alloc::vec::Vec<u8>) -> bool {
+    if client.http {
+        return http_exchange(client, body, resp);
+    }
+    if !write_line(client.write_fd, body) {
+        return false;
+    }
+    read_line(client.read_fd, resp)
+}
+
+fn notify(client: &mut Client, body: &[u8]) {
+    if client.http {
+        let mut resp = alloc::vec::Vec::new();
+        let _ = http_exchange(client, body, &mut resp);
+        return;
+    }
+    let _ = write_line(client.write_fd, body);
+}
+
+fn parse_url(url: &[u8], client: &mut Client) -> bool {
+    let (rest, tls) = if url.starts_with(b"https://") {
+        client.tls = true;
+        (&url[8..], true)
+    } else if url.starts_with(b"http://") {
+        client.tls = false;
+        (&url[7..], false)
+    } else {
+        return false;
+    };
+    let _ = tls;
+    let mut slash = rest.len();
+    let mut i = 0usize;
+    while i < rest.len() {
+        if rest[i] == b'/' {
+            slash = i;
+            break;
+        }
+        i += 1;
+    }
+    let hostport = &rest[..slash];
+    let mut colon = hostport.len();
+    i = 0;
+    while i < hostport.len() {
+        if hostport[i] == b':' {
+            colon = i;
+            break;
+        }
+        i += 1;
+    }
+    client.host_len = copy_min(&mut client.host, &hostport[..colon]);
+    client.port = if client.tls { 443 } else { 80 };
+    if colon < hostport.len() {
+        let mut p = 0u16;
+        let mut k = colon + 1;
+        while k < hostport.len() && hostport[k] >= b'0' && hostport[k] <= b'9' {
+            p = p * 10 + (hostport[k] - b'0') as u16;
+            k += 1;
+        }
+        if p > 0 {
+            client.port = p;
+        }
+    }
+    if slash < rest.len() {
+        client.path_len = copy_min(&mut client.path, &rest[slash..]);
+    } else {
+        client.path[..4].copy_from_slice(b"/mcp");
+        client.path_len = 4;
+    }
+    if let Some(ip) = rt::net_resolve(core::str::from_utf8(&client.host[..client.host_len]).unwrap_or("")) {
+        client.ip = ip;
+        true
+    } else if let Some(ip) = rt::parse_ip(&client.host[..client.host_len]) {
+        client.ip = ip;
+        true
+    } else {
+        false
+    }
+}
+
+fn handshake(client: &mut Client) -> bool {
+    let mut resp = alloc::vec::Vec::new();
+    if !request(client, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"agent\",\"version\":\"0.1.0\"}}}\n", &mut resp) {
+        return false;
+    }
+    notify(client, b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+    if !request(client, b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n", &mut resp) {
+        return false;
+    }
+    client.tool_n = 0;
+    let mut from = 0usize;
+    while client.tool_n < client.tools.len() {
+        let Some((start, end)) = json_name_at(&resp, from) else { break; };
+        let mut tool = empty_tool();
+        tool.server_len = copy_min(&mut tool.server, &client.server[..client.server_len]);
+        tool.name_len = copy_min(&mut tool.name, &resp[start..end]);
+        let desc_from = end;
+        let mut desc_tmp = [0u8; 120];
+        let dn = json_quoted_after(&resp, desc_from, b"\"description\":", &mut desc_tmp);
+        if dn > 0 {
+            tool.desc_len = copy_min(&mut tool.desc, &desc_tmp[..dn]);
+        }
+        client.tools[client.tool_n] = tool;
+        client.tool_n += 1;
+        from = end + 1;
+    }
+    if request(client, b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\",\"params\":{}}\n", &mut resp) {
+        let mut uri_tmp = [0u8; 64];
+        let un = json_quoted_after(&resp, 0, b"\"uri\":", &mut uri_tmp);
+        if un > 0 {
+            client.resource_uri_len = copy_min(&mut client.resource_uri, &uri_tmp[..un]);
+        }
+        let mut name_tmp = [0u8; 32];
+        let nn = json_quoted_after(&resp, 0, b"\"name\":", &mut name_tmp);
+        if nn > 0 {
+            client.resource_name_len = copy_min(&mut client.resource_name, &name_tmp[..nn]);
+        }
+    }
+    client.next_id = 4;
+    client.up = true;
+    true
+}
+
+fn connect_stdio(client: &mut Client) -> bool {
+    let (in_r, in_w) = rt::pipe();
+    let (out_r, out_w) = rt::pipe();
+    if in_r < 0 || out_r < 0 {
+        return false;
+    }
+    let name = core::str::from_utf8(&client.command[..client.command_len]).unwrap_or("");
+    let pid = rt::spawn_io(name, "", in_w, out_r);
+    if pid < 0 {
+        rt::close(in_r);
+        rt::close(in_w);
+        rt::close(out_r);
+        rt::close(out_w);
+        return false;
+    }
+    client.write_fd = in_w;
+    client.read_fd = out_r;
+    client.pid = pid;
+    rt::close(in_r);
+    rt::close(out_w);
+    handshake(client)
+}
+
+pub fn disconnect(client: &mut Client) {
+    if client.write_fd >= 0 {
+        rt::close(client.write_fd);
+        client.write_fd = -1;
+    }
+    if client.read_fd >= 0 {
+        rt::close(client.read_fd);
+        client.read_fd = -1;
+    }
+    if client.pid >= 0 {
+        let _ = rt::wait_timeout(client.pid, 500);
+        client.pid = -1;
+    }
+    client.up = false;
+}
+
+fn load_config() -> Option<alloc::vec::Vec<u8>> {
+    if let Some(cfg) = read_file("/etc/mcp.json") {
+        return Some(cfg);
+    }
+    if let Some(cfg) = read_file(".pi/mcp.json") {
+        return Some(cfg);
+    }
+    read_file("/work/.pi/mcp.json")
+}
+
+fn next_server(cfg: &[u8], from: usize, client: &mut Client) -> Option<usize> {
+    let Some(rel) = find(&cfg[from..], b"\"") else { return None; };
+    let mut i = from + rel + 1;
+    let start = i;
+    while i < cfg.len() && cfg[i] != b'"' {
+        i += 1;
+    }
+    if i >= cfg.len() {
+        return None;
+    }
+    let name = &cfg[start..i];
+    if name == b"mcpServers" || name == b"command" || name == b"url" || name == b"args"
+        || name == b"enabled" || name == b"type" || name == b"description"
+    {
+        return next_server(cfg, i + 1, client);
+    }
+    // A server object follows the name.
+    let mut j = i + 1;
+    while j < cfg.len() && cfg[j] != b'{' && cfg[j] != b'"' {
+        j += 1;
+    }
+    if j >= cfg.len() || cfg[j] != b'{' {
+        return next_server(cfg, i + 1, client);
+    }
+    let obj_start = j;
+    let mut depth = 0i32;
+    while j < cfg.len() {
+        if cfg[j] == b'{' {
+            depth += 1;
+        } else if cfg[j] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                j += 1;
+                break;
+            }
+        }
+        j += 1;
+    }
+    let obj = &cfg[obj_start..j];
+    *client = empty_client();
+    client.server_len = copy_min(&mut client.server, name);
+    client.command_len = json_quoted_after(obj, 0, b"\"command\":", &mut client.command);
+    client.url_len = json_quoted_after(obj, 0, b"\"url\":", &mut client.url);
+    if find(obj, b"\"enabled\":false").is_some() || find(obj, b"\"enabled\": false").is_some() {
+        client.command_len = 0;
+        client.url_len = 0;
+    }
+    Some(j)
+}
+
+pub fn connect_all(hub: &mut Hub) -> bool {
+    hub.n = 0;
+    let Some(cfg) = load_config() else { return false; };
+    let Some(at) = find(&cfg, b"\"mcpServers\"") else { return false; };
+    let mut from = at + 12;
+    while hub.n < hub.clients.len() {
+        let mut client = empty_client();
+        let Some(next) = next_server(&cfg, from, &mut client) else { break; };
+        from = next;
+        if client.server_len == 0 {
+            continue;
+        }
+        let mut ok = false;
+        if client.url_len > 0 {
+            client.http = true;
+            let mut url = [0u8; 96];
+            let ul = client.url_len;
+            url[..ul].copy_from_slice(&client.url[..ul]);
+            ok = parse_url(&url[..ul], &mut client) && handshake(&mut client);
+        } else if client.command_len > 0 {
+            ok = connect_stdio(&mut client);
+        }
+        if ok {
+            hub.clients[hub.n] = client;
+            hub.n += 1;
+        } else {
+            disconnect(&mut client);
+        }
+    }
+    hub.n > 0
+}
+
+pub fn connect(client: &mut Client) -> bool {
+    let mut hub = Hub::new();
+    if !connect_all(&mut hub) {
+        return false;
+    }
+    *client = hub.clients[0];
+    // Leave the first server running; drop any extras from this helper.
+    let mut i = 1usize;
+    while i < hub.n {
+        disconnect(&mut hub.clients[i]);
+        i += 1;
+    }
+    true
+}
+
+fn take_text(resp: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let mut text = [0u8; 512];
+    let tn = json_quoted_after(resp, 0, b"\"text\":", &mut text);
+    if tn > 0 {
+        out.extend_from_slice(&text[..tn]);
+        return true;
+    }
+    out.extend_from_slice(resp);
+    true
+}
+
+pub fn call_tool(client: &mut Client, name: &[u8], args: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    if !client.up {
+        return false;
+    }
+    let mut req = alloc::vec::Vec::new();
+    req.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
+    append_id(client, &mut req);
+    req.extend_from_slice(b",\"method\":\"tools/call\",\"params\":{\"name\":\"");
+    req.extend_from_slice(name);
+    req.extend_from_slice(b"\",\"arguments\":");
+    if args.is_empty() {
+        req.extend_from_slice(b"{}");
+    } else {
+        req.extend_from_slice(args);
+    }
+    req.extend_from_slice(b"}}\n");
+    let mut resp = alloc::vec::Vec::new();
+    if !request(client, &req, &mut resp) {
+        return false;
+    }
+    take_text(&resp, out)
+}
+
+pub fn call_echo(client: &mut Client, text: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let mut args = alloc::vec::Vec::new();
+    args.extend_from_slice(b"{\"text\":\"");
+    args.extend_from_slice(text);
+    args.extend_from_slice(b"\"}");
+    call_tool(client, b"echo", &args, out)
+}
+
+pub fn list_resources(client: &mut Client, out: &mut alloc::vec::Vec<u8>) -> bool {
+    if !client.up {
+        return false;
+    }
+    let mut req = alloc::vec::Vec::new();
+    req.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
+    append_id(client, &mut req);
+    req.extend_from_slice(b",\"method\":\"resources/list\",\"params\":{}}\n");
+    request(client, &req, out)
+}
+
+pub fn read_resource(client: &mut Client, uri: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    if !client.up {
+        return false;
+    }
+    let mut req = alloc::vec::Vec::new();
+    req.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
+    append_id(client, &mut req);
+    req.extend_from_slice(b",\"method\":\"resources/read\",\"params\":{\"uri\":\"");
+    req.extend_from_slice(uri);
+    req.extend_from_slice(b"\"}}\n");
+    let mut resp = alloc::vec::Vec::new();
+    if !request(client, &req, &mut resp) {
+        return false;
+    }
+    take_text(&resp, out)
+}
+
+pub fn find_tool(hub: &Hub, full: &[u8]) -> Option<(usize, [u8; 32], usize)> {
+    let mut i = 0usize;
+    while i < hub.n {
+        let mut t = 0usize;
+        while t < hub.clients[i].tool_n {
+            let tool = &hub.clients[i].tools[t];
+            let mut name = [0u8; 80];
+            let mut n = 0usize;
+            name[..5].copy_from_slice(b"mcp__");
+            n = 5;
+            let sn = tool.server_len.min(32);
+            name[n..n + sn].copy_from_slice(&tool.server[..sn]);
+            n += sn;
+            name[n] = b'_';
+            name[n + 1] = b'_';
+            n += 2;
+            let tn = tool.name_len.min(32);
+            name[n..n + tn].copy_from_slice(&tool.name[..tn]);
+            n += tn;
+            if n == full.len() && &name[..n] == full {
+                let mut raw = [0u8; 32];
+                raw[..tn].copy_from_slice(&tool.name[..tn]);
+                return Some((i, raw, tn));
+            }
+            t += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn hub_call(hub: &mut Hub, full: &[u8], args: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let Some((idx, raw, raw_len)) = find_tool(hub, full) else { return false; };
+    call_tool(&mut hub.clients[idx], &raw[..raw_len], args, out)
+}
+
+pub fn hub_list_resources(hub: &mut Hub, out: &mut alloc::vec::Vec<u8>) -> bool {
+    out.extend_from_slice(b"{\"resources\":[");
+    let mut first = true;
+    let mut i = 0usize;
+    let mut any = false;
+    while i < hub.n {
+        if hub.clients[i].resource_uri_len > 0 {
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            any = true;
+            out.extend_from_slice(b"{\"server\":\"");
+            out.extend_from_slice(&hub.clients[i].server[..hub.clients[i].server_len]);
+            out.extend_from_slice(b"\",\"uri\":\"");
+            out.extend_from_slice(&hub.clients[i].resource_uri[..hub.clients[i].resource_uri_len]);
+            out.extend_from_slice(b"\",\"name\":\"");
+            out.extend_from_slice(&hub.clients[i].resource_name[..hub.clients[i].resource_name_len]);
+            out.extend_from_slice(b"\"}");
+        }
+        i += 1;
+    }
+    out.extend_from_slice(b"]}");
+    any || hub.n > 0
+}
+
+pub fn hub_read_resource(hub: &mut Hub, server: &[u8], uri: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let mut i = 0usize;
+    while i < hub.n {
+        let same = server.is_empty()
+            || (hub.clients[i].server_len == server.len()
+                && &hub.clients[i].server[..server.len()] == server);
+        if same {
+            let mut local = [0u8; 64];
+            let n = if uri.is_empty() {
+                let len = hub.clients[i].resource_uri_len;
+                local[..len].copy_from_slice(&hub.clients[i].resource_uri[..len]);
+                len
+            } else {
+                let len = uri.len().min(64);
+                local[..len].copy_from_slice(&uri[..len]);
+                len
+            };
+            return read_resource(&mut hub.clients[i], &local[..n], out);
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn append_tools_json(hub: &Hub, out: &mut alloc::vec::Vec<u8>) {
+    // Pi default MCP exposure is codemode: tools stay callable from
+    // scripts and are not declared directly to the model.
+    if hub.n > 0 {
+        out.extend_from_slice(b",{\"type\":\"function\",\"function\":{\"name\":\"codemode\",\"description\":\"Run JavaScript that calls other tools. The input is raw JavaScript in the code field.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}}}");
+    }
+}
+
+pub fn append_prompt(hub: &Hub, out: &mut alloc::vec::Vec<u8>) {
+    if hub.n == 0 {
+        return;
+    }
+    out.extend_from_slice(b"\n\nMCP servers reachable from codemode scripts:\n");
+    let mut i = 0usize;
+    while i < hub.n {
+        out.extend_from_slice(b"- mcp__");
+        out.extend_from_slice(&hub.clients[i].server[..hub.clients[i].server_len]);
+        out.extend_from_slice(b": ");
+        let mut t = 0usize;
+        while t < hub.clients[i].tool_n {
+            if t > 0 {
+                out.extend_from_slice(b", ");
+            }
+            out.extend_from_slice(b"mcp__");
+            out.extend_from_slice(&hub.clients[i].tools[t].server[..hub.clients[i].tools[t].server_len]);
+            out.extend_from_slice(b"__");
+            out.extend_from_slice(&hub.clients[i].tools[t].name[..hub.clients[i].tools[t].name_len]);
+            t += 1;
+        }
+        out.extend_from_slice(b". Call them as tools.mcp__server__tool(args) or tools.mcp__server__tool({...}). Resource tools: list_mcp_resources, read_mcp_resource.\n");
+        i += 1;
+    }
+}
+
+pub fn print_list(hub: &Hub) {
+    let mut i = 0usize;
+    while i < hub.n {
+        rt::write_bytes(&hub.clients[i].server[..hub.clients[i].server_len]);
+        rt::print(": connected tools=");
+        rt::print_u64(hub.clients[i].tool_n as u64);
+        rt::print("\n");
+        let mut t = 0usize;
+        while t < hub.clients[i].tool_n {
+            rt::print("  mcp__");
+            rt::write_bytes(&hub.clients[i].tools[t].server[..hub.clients[i].tools[t].server_len]);
+            rt::print("__");
+            rt::write_bytes(&hub.clients[i].tools[t].name[..hub.clients[i].tools[t].name_len]);
+            rt::print("\n");
+            t += 1;
+        }
+        if hub.clients[i].resource_uri_len > 0 {
+            rt::print("  resource ");
+            rt::write_bytes(&hub.clients[i].resource_uri[..hub.clients[i].resource_uri_len]);
+            rt::print("\n");
+        }
+        i += 1;
+    }
+}

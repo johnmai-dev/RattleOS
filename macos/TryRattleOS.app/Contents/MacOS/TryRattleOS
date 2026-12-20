@@ -20,6 +20,7 @@ alert() {
 find_qemu() {
   local candidate
   for candidate in \
+    "$resources/qemu/bin/qemu-system-x86_64" \
     "$(command -v qemu-system-x86_64 2>/dev/null || true)" \
     /opt/homebrew/bin/qemu-system-x86_64 \
     /usr/local/bin/qemu-system-x86_64
@@ -34,7 +35,7 @@ find_qemu() {
 
 qemu="$(find_qemu || true)"
 if [[ -z "$qemu" ]]; then
-  alert "QEMU is not installed. In Terminal, run: brew install qemu"
+  alert "Bundled QEMU is missing from this TryRattleOS download."
   exit 1
 fi
 
@@ -45,6 +46,16 @@ if [[ ! -f "$kernel" || ! -f "$initrd" ]]; then
   exit 1
 fi
 
+qemu_args=()
+if [[ "$qemu" == "$resources/qemu/bin/qemu-system-x86_64" ]]; then
+  firmware="$resources/qemu/share/qemu"
+  if [[ ! -d "$firmware" ]]; then
+    alert "Bundled QEMU firmware is missing from this TryRattleOS download."
+    exit 1
+  fi
+  qemu_args+=(-L "$firmware")
+fi
+
 display_args=(-display cocoa)
 if ! "$qemu" -display help 2>/dev/null | grep -q cocoa; then
   display_args=(-display default)
@@ -53,6 +64,7 @@ fi
 # RattleOS is x86-64. Apple Silicon Macs run it through QEMU emulation.
 exec "$qemu" \
   -name TryRattleOS \
+  "${qemu_args[@]}" \
   -m 512 \
   -cpu max \
   -vga std \

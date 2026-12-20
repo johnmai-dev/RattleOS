@@ -126,7 +126,7 @@ try:
     command("pwd", b"/work")
     command("run sh", b"rattleos:/work$ ")
     command("ls -la ..", b"README")
-    command("ls /bin", b"pi")
+    command("ls /bin", b"agent")
     command("grep -n op calc.txt", b"op=sub")
     command("echo op=add > /tmp/calc2.txt", b"$ ")
     command("diff calc.txt /tmp/calc2.txt; echo diff-rc=$?", b"diff-rc=1")

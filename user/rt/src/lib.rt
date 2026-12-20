@@ -62,6 +62,8 @@ pub const SYS_LIST2: u64 = 4148;
 pub const SYS_WAIT_TIMEOUT: u64 = 4149;
 pub const SYS_RENAME: u64 = 4150;
 pub const SYS_ISATTY: u64 = 4151;
+pub const SYS_PIPE: u64 = 4152;
+pub const SYS_SPAWN_IO: u64 = 4153;
 
 unsafe extern "C" {
     #[unconfined]
@@ -315,6 +317,28 @@ pub fn write(fd: i64, bytes: &[u8]) -> i64 {
 }
 pub fn close(fd: i64) -> i64 {
     syscall(SYS_CLOSE, fd as u64, 0, 0)
+}
+/// Create a byte pipe. Returns (read_fd, write_fd) or negative error.
+pub fn pipe() -> (i64, i64) {
+    let mut fds = [0i64; 2];
+    let r = syscall(SYS_PIPE, fds.as_mut_ptr() as u64, 0, 0);
+    if r < 0 {
+        (r, r)
+    } else {
+        (fds[0], fds[1])
+    }
+}
+/// Spawn a program whose stdin and stdout/stderr use the given pipe fds.
+pub fn spawn_io(name: &str, arg: &str, stdin_fd: i64, stdout_fd: i64) -> i64 {
+    let fds = [stdin_fd, stdout_fd];
+    syscall5(
+        SYS_SPAWN_IO,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        arg.as_ptr() as u64,
+        arg.len() as u64,
+        fds.as_ptr() as u64,
+    )
 }
 pub fn remove(name: &str) -> i64 {
     syscall(SYS_REMOVE, name.as_ptr() as u64, name.len() as u64, 0)
@@ -750,7 +774,7 @@ pub fn list2(index: u64, out: &mut ListEntry2) -> i64 {
 }
 
 /// True when fd is the console tty (not a capture pipe or file).
-/// Like isatty(3): --color=auto tools colorize only then, so pi
+/// Like isatty(3): --color=auto tools colorize only then, so agent
 /// tool results captured through the pipe stay plain.
 pub fn isatty(fd: i64) -> bool {
     syscall(SYS_ISATTY, fd as u64, 0, 0) == 1

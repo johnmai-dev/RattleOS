@@ -470,12 +470,408 @@ fn print_prompt() {
     rt::print("\x1b[0m\x1b[38;2;217;119;87m$\x1b[0m ");
 }
 
+const BUILTINS: [&[u8]; 20] = [
+    b"help", b"echo", b"ls", b"cd", b"pwd", b"sh", b"cat", b"write", b"rm",
+    b"uptime", b"date", b"mem", b"ps", b"sysinfo", b"threads", b"bench",
+    b"cube", b"agent", b"clear", b"reboot",
+];
+
+fn starts_with(s: &[u8], prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && &s[..prefix.len()] == prefix
+}
+
+fn word_start(line: &[u8], len: usize) -> usize {
+    let mut i = len;
+    while i > 0 && line[i - 1] != b' ' {
+        i -= 1;
+    }
+    i
+}
+
+fn first_word(line: &[u8], start: usize) -> bool {
+    let mut i = 0usize;
+    while i < start {
+        if line[i] != b' ' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn command_word(line: &[u8], start: usize) -> &[u8] {
+    let mut i = 0usize;
+    while i < start && line[i] == b' ' {
+        i += 1;
+    }
+    let begin = i;
+    while i < start && line[i] != b' ' {
+        i += 1;
+    }
+    &line[begin..i]
+}
+
+fn add_match(
+    matches: &mut [[u8; 96]; 48],
+    lens: &mut [usize; 48],
+    dirs: &mut [bool; 48],
+    n: &mut usize,
+    text: &[u8],
+    is_dir: bool,
+) {
+    if *n >= matches.len() || text.is_empty() || text.len() > 96 {
+        return;
+    }
+    let mut i = 0usize;
+    while i < *n {
+        if lens[i] == text.len() && &matches[i][..text.len()] == text {
+            return;
+        }
+        i += 1;
+    }
+    matches[*n][..text.len()].copy_from_slice(text);
+    lens[*n] = text.len();
+    dirs[*n] = is_dir;
+    *n += 1;
+}
+
+fn collect_commands(
+    prefix: &[u8],
+    matches: &mut [[u8; 96]; 48],
+    lens: &mut [usize; 48],
+    dirs: &mut [bool; 48],
+    n: &mut usize,
+) {
+    let mut i = 0usize;
+    while i < BUILTINS.len() {
+        if starts_with(BUILTINS[i], prefix) {
+            add_match(matches, lens, dirs, n, BUILTINS[i], false);
+        }
+        i += 1;
+    }
+    let mut idx = 0u64;
+    loop {
+        let mut entry = rt::ListEntry::new();
+        if rt::list(idx, &mut entry) < 0 {
+            break;
+        }
+        idx += 1;
+        let full = entry.name_str().as_bytes();
+        if let Some(child) = child_name(b"bin", full) {
+            if starts_with(child, prefix) {
+                add_match(matches, lens, dirs, n, child, false);
+            }
+        }
+    }
+}
+
+fn collect_paths(
+    word: &[u8],
+    dirs_only: bool,
+    matches: &mut [[u8; 96]; 48],
+    lens: &mut [usize; 48],
+    dirs: &mut [bool; 48],
+    n: &mut usize,
+) {
+    let mut slash = word.len();
+    let mut i = 0usize;
+    while i < word.len() {
+        if word[i] == b'/' {
+            slash = i;
+        }
+        i += 1;
+    }
+    let (dir_text, prefix) = if slash == word.len() {
+        (b"".as_slice(), word)
+    } else {
+        (&word[..slash + 1], &word[slash + 1..])
+    };
+    let mut dir_buf = [0u8; 128];
+    let dlen = if dir_text.is_empty() {
+        resolve_dir(b"", &mut dir_buf)
+    } else {
+        resolve_dir(dir_text, &mut dir_buf)
+    };
+    let dir = &dir_buf[..dlen];
+    let mut idx = 0u64;
+    loop {
+        let mut entry = rt::ListEntry::new();
+        if rt::list(idx, &mut entry) < 0 {
+            break;
+        }
+        idx += 1;
+        let full = entry.name_str().as_bytes();
+        let Some(child) = child_name(dir, full) else {
+            continue;
+        };
+        let is_dir = entry.kind == 2;
+        if dirs_only && !is_dir {
+            continue;
+        }
+        if !starts_with(child, prefix) {
+            continue;
+        }
+        let mut text = [0u8; 96];
+        let head = dir_text.len();
+        if head + child.len() > text.len() {
+            continue;
+        }
+        text[..head].copy_from_slice(dir_text);
+        text[head..head + child.len()].copy_from_slice(child);
+        add_match(matches, lens, dirs, n, &text[..head + child.len()], is_dir);
+    }
+}
+
+fn common_len(matches: &[[u8; 96]; 48], lens: &[usize; 48], n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let mut len = lens[0];
+    let mut i = 1usize;
+    while i < n {
+        let mut k = 0usize;
+        while k < len && k < lens[i] && matches[0][k] == matches[i][k] {
+            k += 1;
+        }
+        len = k;
+        i += 1;
+    }
+    len
+}
+
+fn echo_append(line: &mut [u8], len: &mut usize, extra: &[u8]) {
+    let mut i = 0usize;
+    while i < extra.len() && *len < line.len() {
+        line[*len] = extra[i];
+        *len += 1;
+        i += 1;
+    }
+    rt::write_bytes(extra);
+}
+
+fn complete_line(line: &mut [u8], len: &mut usize, again: bool) {
+    let start = word_start(line, *len);
+    let mut word_buf = [0u8; 96];
+    let word_len = (*len - start).min(word_buf.len());
+    word_buf[..word_len].copy_from_slice(&line[start..start + word_len]);
+    let word = &word_buf[..word_len];
+    let mut cmd_buf = [0u8; 32];
+    let cmd_src = command_word(line, start);
+    let cmd_len = cmd_src.len().min(cmd_buf.len());
+    cmd_buf[..cmd_len].copy_from_slice(&cmd_src[..cmd_len]);
+    let mut matches = [[0u8; 96]; 48];
+    let mut lens = [0usize; 48];
+    let mut dirs = [false; 48];
+    let mut n = 0usize;
+    let first = first_word(line, start);
+    if first && !word.iter().any(|&b| b == b'/') {
+        collect_commands(word, &mut matches, &mut lens, &mut dirs, &mut n);
+    } else {
+        collect_paths(word, &cmd_buf[..cmd_len] == b"cd", &mut matches, &mut lens, &mut dirs, &mut n);
+    }
+    if n == 0 {
+        return;
+    }
+    let shared = common_len(&matches, &lens, n);
+    if shared > word.len() {
+        let mut extra = [0u8; 96];
+        let add = shared - word.len();
+        extra[..add].copy_from_slice(&matches[0][word.len()..shared]);
+        echo_append(line, len, &extra[..add]);
+    }
+    if n == 1 && *len < line.len() {
+        if dirs[0] {
+            if *len == 0 || line[*len - 1] != b'/' {
+                echo_append(line, len, b"/");
+            }
+        } else {
+            echo_append(line, len, b" ");
+        }
+        return;
+    }
+    if again && shared <= word.len() {
+        rt::print("\n");
+        let mut i = 0usize;
+        while i < n {
+            rt::write_bytes(&matches[i][..lens[i]]);
+            if dirs[i] {
+                rt::print("/");
+            }
+            rt::print("  ");
+            i += 1;
+        }
+        rt::print("\n");
+        print_prompt();
+        rt::write_bytes(&line[..*len]);
+    }
+}
+
+const HIST_MAX: usize = 24;
+const HIST_LEN: usize = 240;
+
+struct History {
+    items: [[u8; HIST_LEN]; HIST_MAX],
+    lens: [usize; HIST_MAX],
+    n: usize,
+}
+
+impl History {
+    fn new() -> History {
+        History {
+            items: [[0; HIST_LEN]; HIST_MAX],
+            lens: [0; HIST_MAX],
+            n: 0,
+        }
+    }
+
+    fn push(&mut self, line: &[u8]) {
+        if line.is_empty() {
+            return;
+        }
+        if self.n > 0 {
+            let last = self.n - 1;
+            if self.lens[last] == line.len() && &self.items[last][..line.len()] == line {
+                return;
+            }
+        }
+        if self.n == HIST_MAX {
+            let mut i = 1usize;
+            while i < HIST_MAX {
+                self.items[i - 1] = self.items[i];
+                self.lens[i - 1] = self.lens[i];
+                i += 1;
+            }
+            self.n -= 1;
+        }
+        let n = line.len().min(HIST_LEN);
+        self.items[self.n][..n].copy_from_slice(&line[..n]);
+        self.lens[self.n] = n;
+        self.n += 1;
+    }
+}
+
+fn replace_line(line: &mut [u8], len: &mut usize, text: &[u8]) {
+    while *len > 0 {
+        rt::print("\x08 \x08");
+        *len -= 1;
+    }
+    let n = text.len().min(line.len());
+    line[..n].copy_from_slice(&text[..n]);
+    *len = n;
+    rt::write_bytes(&line[..n]);
+}
+
+fn read_escape() -> u8 {
+    rt::sleep_ms(30);
+    let mut one = [0u8; 1];
+    if !rt::poll_key(&mut one) || one[0] != b'[' {
+        return 0;
+    }
+    if !rt::poll_key(&mut one) {
+        return 0;
+    }
+    one[0]
+}
+
+/// Interactive line editor. Tab completes commands and paths the way
+/// a Linux shell does: unique matches fill in, a second Tab lists the rest.
+/// Up and Down walk the command history.
+fn read_line_complete(buf: &mut [u8], hist: &mut History) -> i64 {
+    rt::raw_mode(true);
+    let mut line = [0u8; 512];
+    let mut len = 0usize;
+    let mut tab_pending = false;
+    let mut draft = [0u8; 512];
+    let mut draft_len = 0usize;
+    let mut browse = hist.n;
+    loop {
+        let mut b = [0u8; 1];
+        if rt::read_raw(&mut b) <= 0 {
+            rt::raw_mode(false);
+            return 0;
+        }
+        match b[0] {
+            b'\n' | b'\r' => {
+                rt::print("\n");
+                let n = len.min(buf.len().saturating_sub(1));
+                buf[..n].copy_from_slice(&line[..n]);
+                buf[n] = b'\n';
+                hist.push(&line[..len]);
+                rt::raw_mode(false);
+                return (n + 1) as i64;
+            }
+            0x1b => {
+                match read_escape() {
+                    b'A' => {
+                        if hist.n > 0 {
+                            if browse == hist.n {
+                                draft_len = len;
+                                draft[..len].copy_from_slice(&line[..len]);
+                                browse = hist.n - 1;
+                                replace_line(&mut line, &mut len, &hist.items[browse][..hist.lens[browse]]);
+                            } else if browse > 0 {
+                                browse -= 1;
+                                replace_line(&mut line, &mut len, &hist.items[browse][..hist.lens[browse]]);
+                            }
+                        }
+                    }
+                    b'B' => {
+                        if browse < hist.n {
+                            if browse + 1 < hist.n {
+                                browse += 1;
+                                replace_line(&mut line, &mut len, &hist.items[browse][..hist.lens[browse]]);
+                            } else {
+                                browse = hist.n;
+                                replace_line(&mut line, &mut len, &draft[..draft_len]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                tab_pending = false;
+            }
+            0x7f | 0x08 => {
+                if len > 0 {
+                    len -= 1;
+                    rt::print("\x08 \x08");
+                }
+                tab_pending = false;
+            }
+            0x03 => {
+                rt::print("^C\n");
+                rt::raw_mode(false);
+                return -4;
+            }
+            0x04 => {
+                if len == 0 {
+                    rt::raw_mode(false);
+                    return 0;
+                }
+            }
+            0x09 => {
+                complete_line(&mut line, &mut len, tab_pending);
+                tab_pending = true;
+            }
+            ch if (0x20..=0x7e).contains(&ch) => {
+                if len < line.len() {
+                    line[len] = ch;
+                    len += 1;
+                    rt::write_bytes(&[ch]);
+                }
+                tab_pending = false;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn main() {
     banner();
     let mut line_buf = [0u8; 1024];
+    let mut hist = History::new();
     loop {
         print_prompt();
-        let n = rt::read_line(&mut line_buf);
+        let n = read_line_complete(&mut line_buf, &mut hist);
         if n <= 0 {
             if n < 0 {
                 rt::println("");
@@ -507,7 +903,7 @@ fn main() {
                 rt::println("  threads              native thread spawn/join demo");
                 rt::println("  bench                quick CPU bench");
                 rt::println("  cube                 3D cube (any key exits)");
-                rt::println("  pi [task]            pi coding agent (interactive)");
+                rt::println("  agent [task]         coding agent (interactive)");
                 rt::println("  netping [host]       network info + ping");
                 rt::println("  nethttp [url]        HTTP GET");
                 rt::println("  clear                clear screen");

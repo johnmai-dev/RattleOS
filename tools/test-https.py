@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """HTTPS integration test: local CA + fake OpenAI-compatible HTTPS
-server on the host; guest pi does TLS 1.3 (cert verified against
+server on the host; guest agent does TLS 1.3 (cert verified against
 ca.pem seeded into ramfs for this test build only) and fixes calc
-via pi tool calls (read, edit, bash, final text reply).
+via agent tool calls (read, edit, bash, final text reply).
 The fs.rt seed patch is reverted and the tree rebuilt afterwards.
 """
 import json, os, select, ssl, subprocess, sys, threading, time
@@ -34,7 +34,7 @@ class H(BaseHTTPRequestHandler):
         body = self.rfile.read(n)
         req = json.loads(body)
         assert req["model"] == "openai-fast", req
-        # pi protocol: read/write/edit/bash/grep/find/ls tools
+        # agent protocol: read/write/edit/bash/grep/find/ls tools
         names = [t["function"]["name"] for t in req["tools"]]
         assert names == ["read", "write", "edit", "bash", "grep",
                          "find", "ls"], names
@@ -100,7 +100,7 @@ try:
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, cwd=ROOT)
     out = b""; sent = False; start = time.time()
-    log = open(os.path.join(ROOT, "tests/pi-https.log"), "wb")
+    log = open(os.path.join(ROOT, "tests/agent-https.log"), "wb")
     while time.time() - start < 240:
         r, _, _ = select.select([p.stdout], [], [], 1)
         if r:
@@ -108,9 +108,9 @@ try:
             if not chunk: break
             out += chunk; log.write(chunk); log.flush()
             if not sent and b"$ " in out:
-                p.stdin.write(b"pi https:10.0.2.2:18443:localhost\n")
+                p.stdin.write(b"agent https:10.0.2.2:18443:localhost\n")
                 p.stdin.flush(); sent = True
-            if b"pi: done" in out or b"pi: model error" in out:
+            if b"agent: done" in out or b"agent: model error" in out:
                 time.sleep(1); break
     try:
         p.stdin.write(b"cat work/calc.txt\nshutdown\n"); p.stdin.flush()
@@ -118,10 +118,10 @@ try:
     except Exception:
         p.kill()
     log.close(); srv.shutdown()
-    for marker in [b"TLS ok", b"HTTP 200", b"pi tool read",
+    for marker in [b"TLS ok", b"HTTP 200", b"read ",
                    b"Successfully replaced text in calc.txt",
                    b"calc: 2+3=5 expect=5 PASS",
-                   b"pi: done", b"op=add"]:
+                   b"agent: done", b"op=add"]:
         ok = marker in out
         print(f"{'ok' if ok else 'FAIL'}: {marker!r}")
         assert ok, out[-3000:]

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""QEMU acceptance for pi on RattleOS: mock model uses the pi tools
+"""QEMU acceptance for agent on RattleOS: mock model uses the agent tools
 (read, bash, edit, bash) to fix work/calc.txt, then a reply with no
 tool calls ends the turn. Also checks the JSONL session file and a
-few bin/sh features pi's bash tool relies on.
-Usage: test-pi-qemu.py [os-dir]
-Log: <os-dir>/tests/pi-mock.log
+few bin/sh features the agent bash tool relies on.
+Usage: test-agent-qemu.py [os-dir]
+Log: <os-dir>/tests/agent-mock.log
 """
 import os, select, subprocess, sys, time
 
@@ -61,29 +61,29 @@ class Qemu:
             self.proc.kill()
 
 
-q = Qemu(os.path.join(OS_DIR, "tests", "pi-mock.log"))
+q = Qemu(os.path.join(OS_DIR, "tests", "agent-mock.log"))
 try:
     q.wait_for(b"RattleOS: Rattle kernel starting", 30)
     q.wait_for(b"rattleos:~$ ", 30)
-    q.command("ls", b"bin/pi")
+    q.command("ls", b"bin/agent")
     q.command("cat work/calc.txt", b"op=sub")
     q.buf = b""
-    q.send("pi mock")
-    for marker in [b"pi (RattleOS)", b"mode=mock",
-                   b'pi tool read {"path":"calc.txt"}',
+    q.send("agent mock")
+    for marker in [b"agent (RattleOS)", b"mode=mock",
+                   b'read {"path":"calc.txt"}',
                    b"op=sub a=2 b=3 expect=5",
-                   b'pi tool bash {"command":"calc"}',
+                   b'bash {"command":"calc"}',
                    b"calc: 2-3=-1 expect=5 FAIL",
                    b"Command exited with code 1",
-                   b"pi tool edit",
+                   b"edit ",
                    b"Successfully replaced text in calc.txt",
                    b"calc: 2+3=5 expect=5 PASS",
                    b"Done. calc.txt now uses op=add",
-                   b"pi: done (5 model calls"]:
+                   b"agent: done (5 model calls"]:
         q.wait_for(marker, 60)
-        print(f"ok: pi marker {marker!r}")
+        print(f"ok: agent marker {marker!r}")
     q.command("cat work/calc.txt", b"op=add a=2 b=3 expect=5")
-    q.command("cat work/pi-session.jsonl", b'"parentId"')
+    q.command("cat work/agent-session.jsonl", b'"parentId"')
     q.command("run sh echo hello | tr a-z A-Z", b"HELLO")
     q.command("shutdown", b"shutting down", 15)
     print(f"ok: qemu exited rc={q.proc.wait(timeout=15)}")

@@ -444,6 +444,25 @@ fn native(
             if fd.kind == 3 {
                 return val(abi::ERR_BADF); // capture pipe is write-only
             }
+            if fd.kind == 4 {
+                if fd.writable {
+                    return val(abi::ERR_BADF);
+                }
+                if !user_ok(a2, a3) {
+                    return val(abi::ERR_INVAL);
+                }
+                let mut buf = [0u8; 1024];
+                let want = (a3 as usize).min(buf.len());
+                let n = proc::pipe_read(fd.file_idx, &mut buf[..want]);
+                if n > 0 {
+                    let mut i = 0i64;
+                    while i < n {
+                        unsafe { prim::mmio_write8(a2 + i as u64, buf[i as usize]) };
+                        i += 1;
+                    }
+                }
+                return val(n);
+            }
             if !user_ok(a2, a3) {
                 return val(abi::ERR_INVAL);
             }
@@ -469,6 +488,17 @@ fn native(
                 Some(f) => f,
                 None => return val(abi::ERR_BADF),
             };
+            if fd.kind == 4 {
+                if !fd.writable {
+                    return val(abi::ERR_BADF);
+                }
+                if !user_ok(a2, a3) {
+                    return val(abi::ERR_INVAL);
+                }
+                let bytes =
+                    unsafe { core::slice::from_raw_parts(a2 as *const u8, a3 as usize) };
+                return val(proc::pipe_write(fd.file_idx, bytes));
+            }
             if fd.kind == 1 || fd.kind == 3 {
                 if !user_ok(a2, a3) {
                     return val(abi::ERR_INVAL);
@@ -1135,12 +1165,46 @@ fn native(
         }
         abi::SYS_ISATTY => {
             // fd 0/1/2 are the console unless stdout/stderr are
-            // redirected into a capture pipe (pi tool results).
+            // redirected into a capture pipe (agent tool results).
             let captured = proc::proc_capture(idx) >= 0;
-            if a1 <= 2 && !captured {
+            if a1 <= 2 && !captured && proc::fd_kind(idx, a1 as i64) != 4 {
                 val(1)
             } else {
                 val(0)
+            }
+        }
+        abi::SYS_PIPE => {
+            if !user_ok(a1, 16) {
+                return val(abi::ERR_INVAL);
+            }
+            match proc::pipe_create(idx) {
+                Some((rfd, wfd)) => {
+                    write_user_u64(a1, rfd as u64);
+                    write_user_u64(a1 + 8, wfd as u64);
+                    val(0)
+                }
+                None => val(abi::ERR_AGAIN),
+            }
+        }
+        abi::SYS_SPAWN_IO => {
+            let mut name = [0u8; 64];
+            let mut arg = [0u8; 4096];
+            let n = match read_user_str(a1, a2, &mut name) {
+                Some(n) => n,
+                None => return val(abi::ERR_INVAL),
+            };
+            let m = match read_user_str(a3, a4, &mut arg) {
+                Some(m) => m,
+                None => return val(abi::ERR_INVAL),
+            };
+            if !user_ok(a5, 16) {
+                return val(abi::ERR_INVAL);
+            }
+            let stdin_fd = unsafe { prim::mmio_read64(a5) } as i64;
+            let stdout_fd = unsafe { prim::mmio_read64(a5 + 8) } as i64;
+            match proc::spawn_io(&name[..n], &arg[..m], pid, stdin_fd, stdout_fd) {
+                Some(child) => val(child as i64),
+                None => val(abi::ERR_NOENT),
             }
         }
         _ => val(abi::ERR_NOSYS),

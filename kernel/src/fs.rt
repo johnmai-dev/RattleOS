@@ -69,10 +69,10 @@ pub fn seed() -> usize {
         b"Welcome to RattleOS.\nThe shell runs as a ring3 user process on the\n\
           native RattleOS syscall ABI; kernel, shell, ramfs and programs\n\
           are all Rattle code.\nTry: ls, cat README, write hello.txt hi there, ps, mem,\n\
-          threads, bench, cube, hello, pi, sh ls -la work\n",
+          threads, bench, cube, hello, agent, sh ls -la work\n",
     );
     init_entry(&mut all[1], KIND_FILE, b"hello.txt", b"Hello, RattleOS\n");
-    // pi working directory: the calc
+    // agent working directory: the calc
     // self-check fixture starts red (sub != 5).
     init_entry(&mut all[2], KIND_DIR, b"work", b"");
     init_entry(&mut all[3], KIND_FILE, b"work/calc.txt", b"op=sub a=2 b=3 expect=5\n");
@@ -88,18 +88,53 @@ pub fn seed() -> usize {
     init_entry(
         &mut all[7],
         KIND_FILE,
-        b"etc/pi.cfg",
-        b"# pi provider config (runtime only; edit in the running OS,\n\
-          # keys put here are not in the kernel/initramfs image).\n\
-          provider=pollinations\n\
-          # For DeepSeek, switch to:\n\
-          # provider=deepseek\n\
-          # base_url=https://api.deepseek.com\n\
-          # model=deepseek-chat\n\
-          # api_key=<your DeepSeek API key>\n",
+        b"etc/agent.cfg",
+        b"# agent provider config, same idea as pi settings:\n\
+          # defaultProvider / defaultModel, key kept out of the image.\n\
+          defaultProvider=deepseek\n\
+          defaultModel=deepseek-flash\n\
+          baseUrl=https://api.deepseek.com\n\
+          # apiKey=<your DeepSeek API key>\n",
     );
     init_entry(&mut all[8], KIND_DIR, b"dev", b"");
     init_entry(&mut all[9], KIND_FILE, b"dev/null", b"");
+    init_entry(&mut all[10], KIND_DIR, b"skills", b"");
+    init_entry(&mut all[11], KIND_DIR, b"skills/hello", b"");
+    init_entry(
+        &mut all[12],
+        KIND_FILE,
+        b"skills/hello/SKILL.md",
+        b"---\n\
+          name: hello\n\
+          description: Reply with the RattleOS greeting. Use when the user asks for the RattleOS hello message.\n\
+          ---\n\
+          \n\
+          # hello\n\
+          \n\
+          When this skill is loaded, reply with exactly: Hello, RattleOS\n",
+    );
+    init_entry(
+        &mut all[13],
+        KIND_FILE,
+        b"etc/mcp.json",
+        b"{\"mcpServers\":{\"echo\":{\"command\":\"mcpserve\"}}}\n",
+    );
+    init_entry(&mut all[14], KIND_DIR, b"work/prompts", b"");
+    init_entry(
+        &mut all[15],
+        KIND_FILE,
+        b"work/prompts/greet.md",
+        b"---\n\
+          description: Ask for the RattleOS greeting\n\
+          ---\n\
+          Reply with exactly: Hello, RattleOS\n",
+    );
+    init_entry(
+        &mut all[16],
+        KIND_FILE,
+        b"work/AGENTS.md",
+        b"This workspace is RattleOS. Prefer the hello skill when asked for the greeting.\n",
+    );
     unpack_initramfs()
 }
 
@@ -152,7 +187,7 @@ fn tar_octal(field: &[u8]) -> usize {
 }
 
 /// Unpack the multiboot module (QEMU -initrd) as a ustar archive
-/// into the ramfs: bin/hello, bin/pi, ... become real files.
+/// into the ramfs: bin/hello, bin/agent, ... become real files.
 /// Returns the number of entries unpacked (0 = no module).
 fn unpack_initramfs() -> usize {
     let info = prim::mb_info();

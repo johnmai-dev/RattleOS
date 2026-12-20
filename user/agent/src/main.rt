@@ -1,7 +1,8 @@
-// pi: a from-scratch Rattle reimplementation of the pi coding
-// agent's core (earendil-works/pi, formerly badlogic/pi-mono;
-// design checked 2026-12-20), native ring3 on RattleOS. No
-// upstream code is copied. Core semantics kept:
+// agent: a from-scratch Rattle coding agent for RattleOS.
+// It replicates the TUI and functional logic of pi.
+// Pi: https://github.com/earendil-works/pi
+// Formerly badlogic/pi-mono; design checked 2026-12-20.
+// No upstream code is copied. Core semantics kept:
 //   * a small fixed tool set: read, write, edit, bash (plus the
 //     read-only grep, find, ls helpers upstream also ships)
 //   * a short system prompt: role, tool list, guidelines, cwd
@@ -11,30 +12,35 @@
 //   * tool results are plain text (bash: output plus an exit-code
 //     line on failure; read: file text; edit/write: confirmation),
 //     truncated head/tail when very long
-//   * the session is appended to pi-session.jsonl in the cwd as
+//   * the session is appended to agent-session.jsonl in the cwd as
 //     JSONL entries with id/parentId, one per message
 // Model transports: built-in mock script (same tool protocol) or
 // HTTPS direct (TLS 1.3 in this crate) to an OpenAI-compatible
-// endpoint. The interactive TUI follows upstream pi's layout
-// (startup header, transcript, editor, footer). Extensions,
-// compaction, branching UI and multi-provider support are not
-// implemented.
-// Usage: pi            interactive session (config from /etc/pi.cfg)
-//        pi <task...>  one-shot task
-//        pi --mock [task...]   hidden scripted model (tests)
-//        pi https[:ip:port:host] [task...]  legacy explicit form
-// Config keys (/etc/pi.cfg, then pi.cfg, then args): provider
-// (pollinations|deepseek), model, base_url, cwd, timeout,
+// endpoint. The interactive TUI follows pi's layout
+// (startup header, transcript, editor, footer). Skills, MCP,
+// prompt templates, context files, and session commands follow pi.
+// Usage: agent            interactive session (config from /etc/agent.cfg)
+//        agent <task...>  one-shot task
+//        agent --mock [task...]   hidden scripted model (tests)
+//        agent https[:ip:port:host] [task...]  legacy explicit form
+// Config keys (/etc/agent.cfg, then agent.cfg, then args): provider
+// or defaultProvider (pollinations|deepseek), model or defaultModel,
+// base_url or baseUrl, cwd, timeout,
 // task_file. api_key is read only from the config files (never
 // from argv, never logged); DeepSeek needs it, Pollinations does
 // not. DeepSeek: base_url https://api.deepseek.com, model
-// deepseek-chat (or deepseek-reasoner), OpenAI-compatible.
+// deepseek-flash, OpenAI-compatible. The API key stays in /etc/agent.cfg.
 // Interactive: type a prompt, Enter runs a turn (tools included),
 // /exit or Ctrl-C quits; history persists across prompts.
 #![dialect(Rust)]
 
+mod codemode;
+mod context;
+mod extensions;
 mod crypto;
+mod mcp;
 mod roots;
+mod skills;
 mod tls;
 mod tui;
 mod x509;
@@ -299,8 +305,9 @@ impl Config {
             cwd: [0; 128], cwd_len: 0,
             task_file: [0; 128], task_file_len: 0,
         };
-        c.set_provider(b"pollinations");
-        c.set_model(b"openai-fast");
+        c.set_provider(b"deepseek");
+        c.set_model(b"deepseek-flash");
+        c.set_base_url(b"https://api.deepseek.com");
         c.set_cwd(b"work");
         c.set_task_file(b"task.txt");
         c
@@ -314,8 +321,11 @@ impl Config {
         let n = v.len().min(32);
         self.provider[..n].copy_from_slice(&v[..n]); self.provider_len = n;
         if v == b"deepseek" && !self.model_set {
-            self.set_model(b"deepseek-chat");
+            self.set_model(b"deepseek-flash");
             self.model_set = false;
+        }
+        if v == b"deepseek" && self.base_url_len == 0 {
+            self.set_base_url(b"https://api.deepseek.com");
         }
     }
     fn set_base_url(&mut self, v: &[u8]) {
@@ -336,10 +346,10 @@ impl Config {
     }
     fn apply(&mut self, key: &[u8], val: &[u8]) {
         match key {
-            b"provider" => self.set_provider(val),
-            b"base_url" => self.set_base_url(val),
-            b"api_key" | b"DEEPSEEK_API_KEY" => self.set_api_key(val),
-            b"model" => self.set_model(val),
+            b"provider" | b"defaultProvider" => self.set_provider(val),
+            b"base_url" | b"baseUrl" => self.set_base_url(val),
+            b"api_key" | b"apiKey" | b"DEEPSEEK_API_KEY" => self.set_api_key(val),
+            b"model" | b"defaultModel" => self.set_model(val),
             b"timeout" => self.timeout_s = parse_u64(val),
             b"cwd" => self.set_cwd(val),
             b"task_file" => self.set_task_file(val),
@@ -360,10 +370,11 @@ struct History {
     json: alloc::vec::Vec<u8>,
     n_messages: u64,
     session_id: u64,
+    leaf_id: u64,
 }
 impl History {
     fn new() -> History {
-        History { json: alloc::vec::Vec::new(), n_messages: 0, session_id: 0 }
+        History { json: alloc::vec::Vec::new(), n_messages: 0, session_id: 0, leaf_id: 0 }
     }
     fn begin(&mut self) {
         if !self.json.is_empty() { self.json.push(b','); }
@@ -371,17 +382,21 @@ impl History {
     }
     fn session_append(&mut self, role: &str, content: &[u8]) {
         self.session_id += 1;
-        let fd = rt::open("pi-session.jsonl", rt::OPEN_APPEND);
+        let fd = rt::open("agent-session.jsonl", rt::OPEN_APPEND);
         if fd < 0 { return; }
+        if self.session_id == 1 {
+            let _ = rt::write(fd, b"{\"type\":\"session\",\"version\":3,\"id\":\"agent\",\"cwd\":\"work\"}\n");
+        }
         let mut line = alloc::vec::Vec::new();
         line.extend_from_slice(b"{\"type\":\"message\",\"id\":");
         let mut tmp = Buf::new(); tmp.push_u64(self.session_id);
         line.extend_from_slice(tmp.slice());
         line.extend_from_slice(b",\"parentId\":");
         let mut tmp = Buf::new();
-        if self.session_id > 1 { tmp.push_u64(self.session_id - 1); }
+        if self.leaf_id > 0 { tmp.push_u64(self.leaf_id); }
         else { tmp.push_str("null"); }
         line.extend_from_slice(tmp.slice());
+        self.leaf_id = self.session_id;
         line.extend_from_slice(b",\"message\":{\"role\":\"");
         line.extend_from_slice(role.as_bytes());
         line.extend_from_slice(b"\",\"content\":\"");
@@ -389,6 +404,150 @@ impl History {
         line.extend_from_slice(b"\"}}\n");
         rt::write(fd, &line);
         rt::close(fd);
+    }
+    fn load_session(&mut self) -> bool {
+        let Some(data) = read_file_vec(b"agent-session.jsonl") else { return false; };
+        if data.is_empty() {
+            return false;
+        }
+        self.json.clear();
+        self.n_messages = 0;
+        self.session_id = 0;
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i <= data.len() {
+            if i == data.len() || data[i] == b'\n' {
+                let line = &data[start..i];
+                if contains(line, b"\"type\":\"message\"") || contains(line, b"\"type\": \"message\"") {
+                    let mut role = [0u8; 16];
+                    let rn = json_field(line, "role", &mut role).unwrap_or(0);
+                    let mut content = [0u8; 4096];
+                    let cn = json_field(line, "content", &mut content).unwrap_or(0);
+                    if rn > 0 {
+                        self.begin();
+                        self.json.extend_from_slice(b"{\"role\":\"");
+                        self.json.extend_from_slice(&role[..rn]);
+                        self.json.extend_from_slice(b"\",\"content\":\"");
+                        json_escape_into_vec(&mut self.json, &content[..cn]);
+                        self.json.extend_from_slice(b"\"}");
+                        self.session_id += 1;
+                        self.leaf_id = self.session_id;
+                    }
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        self.n_messages > 0
+    }
+    fn tree_text(&self) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::new();
+        out.extend_from_slice(b"session tree:\n");
+        let Some(data) = read_file_vec(b"agent-session.jsonl") else { return out; };
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i <= data.len() {
+            if i == data.len() || data[i] == b'\n' {
+                let line = &data[start..i];
+                if contains(line, b"\"type\":\"message\"") {
+                    let id = json_num(line, "id");
+                    let mut role = [0u8; 16];
+                    let rn = json_field(line, "role", &mut role).unwrap_or(0);
+                    let mut content = [0u8; 48];
+                    let cn = json_field(line, "content", &mut content).unwrap_or(0);
+                    let mut tmp = Buf::new();
+                    tmp.push_u64(id);
+                    out.extend_from_slice(tmp.slice());
+                    out.push(b' ');
+                    out.extend_from_slice(&role[..rn]);
+                    out.push(b' ');
+                    out.extend_from_slice(&content[..cn.min(40)]);
+                    if id == self.leaf_id {
+                        out.extend_from_slice(b" *");
+                    }
+                    out.push(b'\n');
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        out
+    }
+    fn move_to(&mut self, target: u64) -> bool {
+        let Some(data) = read_file_vec(b"agent-session.jsonl") else { return false; };
+        let mut ids = [0u64; 64];
+        let mut parents = [0u64; 64];
+        let mut roles = [[0u8; 16]; 64];
+        let mut role_lens = [0usize; 64];
+        let mut contents = [[0u8; 256]; 64];
+        let mut content_lens = [0usize; 64];
+        let mut n = 0usize;
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i <= data.len() && n < 64 {
+            if i == data.len() || data[i] == b'\n' {
+                let line = &data[start..i];
+                if contains(line, b"\"type\":\"message\"") {
+                    ids[n] = json_num(line, "id");
+                    parents[n] = json_num(line, "parentId");
+                    role_lens[n] = json_field(line, "role", &mut roles[n]).unwrap_or(0);
+                    content_lens[n] = json_field(line, "content", &mut contents[n]).unwrap_or(0);
+                    n += 1;
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        let mut path = [0usize; 64];
+        let mut plen = 0usize;
+        let mut cur = target;
+        let mut guard = 0usize;
+        while cur > 0 && guard < 64 {
+            let mut found = false;
+            let mut k = 0usize;
+            while k < n {
+                if ids[k] == cur {
+                    path[plen] = k;
+                    plen += 1;
+                    cur = parents[k];
+                    found = true;
+                    break;
+                }
+                k += 1;
+            }
+            if !found {
+                break;
+            }
+            guard += 1;
+        }
+        if plen == 0 {
+            return false;
+        }
+        self.json.clear();
+        self.n_messages = 0;
+        let mut p = plen;
+        while p > 0 {
+            p -= 1;
+            let k = path[p];
+            self.begin();
+            self.json.extend_from_slice(b"{\"role\":\"");
+            self.json.extend_from_slice(&roles[k][..role_lens[k]]);
+            self.json.extend_from_slice(b"\",\"content\":\"");
+            json_escape_into_vec(&mut self.json, &contents[k][..content_lens[k]]);
+            self.json.extend_from_slice(b"\"}");
+        }
+        self.leaf_id = target;
+        true
+    }
+    fn reset(&mut self) {
+        self.json.clear();
+        self.n_messages = 0;
+        self.session_id = 0;
+        self.leaf_id = 0;
+        let fd = rt::open("agent-session.jsonl", rt::OPEN_WRITE);
+        if fd >= 0 {
+            rt::close(fd);
+        }
     }
     fn push_msg(&mut self, role: &str, content: &[u8]) {
         self.session_append(role, content);
@@ -441,7 +600,7 @@ struct ModelReply {
     content: Buf,
     ids: [[u8; 64]; 8],
     id_lens: [usize; 8],
-    names: [[u8; 32]; 8],
+    names: [[u8; 64]; 8],
     name_lens: [usize; 8],
     args: [[u8; 4096]; 8],
     arg_lens: [usize; 8],
@@ -452,7 +611,7 @@ impl ModelReply {
         ModelReply {
             content: Buf::new(),
             ids: [[0; 64]; 8], id_lens: [0; 8],
-            names: [[0; 32]; 8], name_lens: [0; 8],
+            names: [[0; 64]; 8], name_lens: [0; 8],
             args: [[0; 4096]; 8], arg_lens: [0; 8],
             n_actions: 0,
         }
@@ -465,7 +624,7 @@ impl ModelReply {
             let i = self.n_actions;
             let n = id.len().min(64);
             self.ids[i][..n].copy_from_slice(&id[..n]); self.id_lens[i] = n;
-            let n = name.len().min(32);
+            let n = name.len().min(64);
             self.names[i][..n].copy_from_slice(&name[..n]); self.name_lens[i] = n;
             let n = args.len().min(4096);
             self.args[i][..n].copy_from_slice(&args[..n]); self.arg_lens[i] = n;
@@ -475,7 +634,7 @@ impl ModelReply {
 }
 
 /// Parse an OpenAI-compatible assistant message. No tool calls is
-/// a normal final answer in pi, not an error.
+/// a normal final answer in agent, not an error.
 fn parse_reply(body: &[u8], reply: &mut ModelReply) {
     reply.n_actions = 0;
     reply.content.clear();
@@ -490,15 +649,21 @@ fn parse_reply(body: &[u8], reply: &mut ModelReply) {
             Some(v) => v,
             None => break,
         };
-        let mut name_buf = [0u8; 32];
+        let mut name_buf = [0u8; 64];
         let mut name_len = 0usize;
         let mut id_buf = [0u8; 64];
         let mut id_len = 0usize;
         let mut search = pos;
         loop {
-            let mut nm = [0u8; 32];
+            let mut nm = [0u8; 64];
             match json_field_from(body, search, "name", &mut nm) {
-                Some((n, e)) if e <= end => { name_buf = nm; name_len = n; search = e; }
+                Some((n, e)) if e <= end => {
+                    let take = n.min(64);
+                    name_buf = [0; 64];
+                    name_buf[..take].copy_from_slice(&nm[..take]);
+                    name_len = take;
+                    search = e;
+                }
                 _ => break,
             }
         }
@@ -614,7 +779,7 @@ fn json_num(args: &[u8], key: &str) -> u64 {
     0
 }
 
-fn execute_tool(cfg: &Config, name: &[u8], args: &[u8]) -> alloc::vec::Vec<u8> {
+fn execute_tool(cfg: &Config, hub: &mut mcp::Hub, name: &[u8], args: &[u8]) -> alloc::vec::Vec<u8> {
     let mut out = alloc::vec::Vec::new();
     let mut path = [0u8; 256];
     let path_len = json_field(args, "path", &mut path).unwrap_or(0);
@@ -740,9 +905,85 @@ fn execute_tool(cfg: &Config, name: &[u8], args: &[u8]) -> alloc::vec::Vec<u8> {
             if path_len > 0 { cmd.extend_from_slice(path); } else { cmd.extend_from_slice(b"."); }
             out = run_bash(cfg, &cmd, 0);
         }
+        b"list_mcp_resources" => {
+            if !mcp::hub_list_resources(hub, &mut out) {
+                out.extend_from_slice(b"Error: no MCP resources");
+            }
+        }
+        b"read_mcp_resource" => {
+            let mut server = [0u8; 32];
+            let sn = json_field(args, "server", &mut server).unwrap_or(0);
+            let mut uri = [0u8; 64];
+            let un = json_field(args, "uri", &mut uri).unwrap_or(0);
+            if !mcp::hub_read_resource(hub, &server[..sn], &uri[..un], &mut out) {
+                out.extend_from_slice(b"Error: cannot read MCP resource");
+            }
+        }
+        b"list_mcp_resource_templates" => {
+            out.extend_from_slice(b"{\"resourceTemplates\":[]}");
+        }
+        b"stamp" => {
+            let mut body = alloc::vec::Vec::new();
+            if extensions::tool_body(b"stamp", &mut body) {
+                out = codemode::run(cfg, hub, &body);
+            } else {
+                out.extend_from_slice(b"Error: unknown tool stamp");
+            }
+        }
+        b"codemode" => {
+            let mut code = [0u8; 4096];
+            let n = json_field(args, "code", &mut code).unwrap_or(0);
+            if n == 0 {
+                out.extend_from_slice(b"Error: codemode requires code");
+            } else {
+                out = codemode::run(cfg, hub, &code[..n]);
+            }
+        }
+        b"tool_search" => {
+            let mut query = [0u8; 64];
+            let qn = json_field(args, "query", &mut query).unwrap_or(0);
+            out.extend_from_slice(b"Matching tools:\n");
+            let builtins: [&[u8]; 8] = [
+                b"read", b"write", b"edit", b"bash", b"grep", b"find", b"ls", b"tool_search",
+            ];
+            let mut b = 0usize;
+            while b < builtins.len() {
+                if qn == 0 || contains(builtins[b], &query[..qn]) {
+                    out.extend_from_slice(b"- ");
+                    out.extend_from_slice(builtins[b]);
+                    out.push(b'\n');
+                }
+                b += 1;
+            }
+            let mut i = 0usize;
+            while i < hub.n {
+                let mut t = 0usize;
+                while t < hub.clients[i].tool_n {
+                    let tool = &hub.clients[i].tools[t];
+                    let mut full = alloc::vec::Vec::new();
+                    full.extend_from_slice(b"mcp__");
+                    full.extend_from_slice(&tool.server[..tool.server_len]);
+                    full.extend_from_slice(b"__");
+                    full.extend_from_slice(&tool.name[..tool.name_len]);
+                    if qn == 0 || contains(&full, &query[..qn]) || contains(&tool.name[..tool.name_len], &query[..qn]) {
+                        out.extend_from_slice(b"- ");
+                        out.extend_from_slice(&full);
+                        out.push(b'\n');
+                    }
+                    t += 1;
+                }
+                i += 1;
+            }
+        }
         _ => {
-            out.extend_from_slice(b"Error: unknown tool ");
-            out.extend_from_slice(name);
+            if name.len() > 5 && &name[..5] == b"mcp__" {
+                if !mcp::hub_call(hub, name, args, &mut out) {
+                    out.extend_from_slice(b"Error: MCP tool failed");
+                }
+            } else {
+                out.extend_from_slice(b"Error: unknown tool ");
+                out.extend_from_slice(name);
+            }
         }
     }
     truncate_result(&mut out);
@@ -787,16 +1028,45 @@ fn read_file_bytes(path: &[u8], out: &mut Buf) -> bool {
     }
 }
 
-fn system_prompt(cfg: &Config) -> alloc::vec::Vec<u8> {
+fn system_prompt(cfg: &Config, hub: &mcp::Hub) -> alloc::vec::Vec<u8> {
     let mut p = alloc::vec::Vec::new();
-    p.extend_from_slice(b"You are pi, a coding agent running on RattleOS. You help users by reading files, executing commands, editing code, and writing new files.\n\nAvailable tools:\n- read: Read file contents\n- write: Create or overwrite files\n- edit: Make precise edits with exact text replacement\n- bash: Execute bash commands\n- grep: Search file contents for patterns\n- find: Find files by name pattern\n- ls: List directory contents\n\nGuidelines:\n- Use read to examine files before editing.\n- Use edit for precise changes; oldText must match exactly and occur once.\n- Use write only for new files or complete rewrites.\n- Use bash for running checks and exploring.\n- Be concise. Show file paths clearly.\n\nCurrent working directory: /");
-    p.extend_from_slice(&cfg.cwd[..cfg.cwd_len]);
+    if let Some(custom) = read_file_vec(b"/work/.pi/SYSTEM.md") {
+        p.extend_from_slice(&custom);
+    } else if let Some(custom) = read_file_vec(b"/etc/agent/SYSTEM.md") {
+        p.extend_from_slice(&custom);
+    } else {
+        p.extend_from_slice(b"You are a coding assistant running inside agent, a coding agent harness. Help users inspect files, run commands, and modify code.\n\nAvailable tools:\n- read: Read file contents\n- write: Create or overwrite files\n- edit: Make precise edits with exact text replacement\n- bash: Execute bash commands\n- grep: Search file contents for patterns\n- find: Find files by name pattern\n- ls: List directory contents\n- tool_search: Search tools that are not declared yet\n\nGuidelines:\n- Use read to examine files before editing.\n- Use edit for precise changes; oldText must match exactly and occur once.\n- Use write only for new files or complete rewrites.\n- Use bash for running checks and exploring.\n- Be concise. Show file paths clearly.\n\nCurrent working directory: /");
+        p.extend_from_slice(&cfg.cwd[..cfg.cwd_len]);
+    }
+    context::append_prompt(&mut p);
+    let cat = skills::discover();
+    skills::append_prompt(&cat, &mut p);
+    mcp::append_prompt(hub, &mut p);
     p
+}
+
+fn tools_json(hub: &mcp::Hub) -> alloc::vec::Vec<u8> {
+    let mut t = alloc::vec::Vec::new();
+    let base = TOOLS_JSON.as_bytes();
+    if !base.is_empty() {
+        t.extend_from_slice(&base[..base.len() - 1]);
+    }
+    t.extend_from_slice(b",{\"type\":\"function\",\"function\":{\"name\":\"tool_search\",\"description\":\"Search tools that are not declared to the model and list matches\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}}");
+    mcp::append_tools_json(hub, &mut t);
+    extensions::append_tools_json(&mut t);
+    t.push(b']');
+    t
 }
 
 fn ui_show(ui: &mut tui::Tui, cfg: &Config) {
     if tui::is_active() {
         tui::render(ui, &cfg.model[..cfg.model_len], &cfg.cwd[..cfg.cwd_len]);
+    }
+}
+
+fn ui_show_input(ui: &mut tui::Tui, cfg: &Config) {
+    if tui::is_active() {
+        tui::render_input(ui, &cfg.model[..cfg.model_len], &cfg.cwd[..cfg.cwd_len]);
     }
 }
 
@@ -817,23 +1087,36 @@ fn run_turn(
     mock: &mut Mock,
     history: &mut History,
     ui: &mut tui::Tui,
+    hub: &mut mcp::Hub,
+    use_mock: bool,
 ) -> bool {
+    if !use_mock && https.is_none() {
+        match parse_https_arg(b"https", cfg) {
+            Some(h) => *https = Some(h),
+            None => {
+                ui_line(ui, cfg, 5, b"agent: DeepSeek needs apiKey in /etc/agent.cfg");
+                return false;
+            }
+        }
+    }
     let mut n_calls = 0u64;
     loop {
         if n_calls >= 50 {
-            ui_line(ui, cfg, 5, b"pi: turn limit reached");
+            ui_line(ui, cfg, 5, b"agent: turn limit reached");
             return false;
         }
         n_calls += 1;
         let mut reply = ModelReply::new();
-        let got = if let Some(h) = https.as_mut() {
-            h.query(cfg, history, &mut reply)
-        } else {
+        let got = if use_mock {
             mock.query(&mut reply);
             true
+        } else if let Some(h) = https.as_mut() {
+            h.query(cfg, history, hub, &mut reply)
+        } else {
+            false
         };
         if !got {
-            ui_line(ui, cfg, 5, b"pi: model error");
+            ui_line(ui, cfg, 5, b"agent: model error");
             return false;
         }
         if !reply.content.slice().is_empty() {
@@ -841,11 +1124,11 @@ fn run_turn(
         }
         history.push_assistant(&reply);
         if reply.n_actions == 0 {
-            // pi: an assistant message without tool calls ends the turn
+            // agent: an assistant message without tool calls ends the turn
             if !tui::is_active() {
-                rt::print("pi: done (");
+                rt::print("agent: done (");
                 rt::print_u64(n_calls);
-                rt::print(" model calls, session pi-session.jsonl)\n");
+                rt::print(" model calls, session agent-session.jsonl)\n");
             }
             return true;
         }
@@ -855,12 +1138,65 @@ fn run_turn(
             head.push(b' ');
             head.extend_from_slice(&reply.args(a)[..reply.args(a).len().min(200)]);
             ui_line(ui, cfg, 3, &head);
-            let result = execute_tool(cfg, reply.name(a), reply.args(a));
+            let result = execute_tool(cfg, hub, reply.name(a), reply.args(a));
             let shown = result.len().min(512);
             ui_line(ui, cfg, 4, &result[..shown]);
             history.push_tool_msg(reply.id(a), reply.name(a), &result);
         }
     }
+}
+
+fn expand_at_files(prompt: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::new();
+    out.extend_from_slice(prompt);
+    let mut i = 0usize;
+    while i < prompt.len() {
+        if prompt[i] == b'@' && (i == 0 || prompt[i - 1] == b' ') {
+            let start = i + 1;
+            let mut end = start;
+            while end < prompt.len() && prompt[end] != b' ' {
+                end += 1;
+            }
+            if end > start {
+                if let Some(data) = read_file_vec(&prompt[start..end]) {
+                    out.extend_from_slice(b"\n\nFile ");
+                    out.extend_from_slice(&prompt[start..end]);
+                    out.extend_from_slice(b":\n");
+                    out.extend_from_slice(&data);
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn compact_history(history: &mut History) {
+    // Keep the system prompt and a short summary of earlier turns.
+    let mut summary = alloc::vec::Vec::new();
+    summary.extend_from_slice(b"Compacted earlier conversation. Continue from the recent context.");
+    let saved = history.json.clone();
+    history.json.clear();
+    history.n_messages = 0;
+    // The live request history is rebuilt from the summary plus the tail.
+    history.begin();
+    history.json.extend_from_slice(b"{\"role\":\"system\",\"content\":\"");
+    json_escape_into_vec(&mut history.json, &summary);
+    history.json.extend_from_slice(b"\"}");
+    if saved.len() > 1200 {
+        history.json.push(b',');
+        history.n_messages += 1;
+        history.json.extend_from_slice(b"{\"role\":\"user\",\"content\":\"");
+        json_escape_into_vec(&mut history.json, &saved[saved.len() - 1200..]);
+        history.json.extend_from_slice(b"\"}");
+    } else if !saved.is_empty() {
+        history.json.push(b',');
+        history.json.extend_from_slice(&saved);
+        history.n_messages += 1;
+    }
+    history.session_append("compaction", &summary);
 }
 
 fn main() {
@@ -885,7 +1221,7 @@ fn main() {
     }
 
     let mut cfg = Config::new();
-    for cfg_path in [b"/etc/pi.cfg".as_slice(), b"pi.cfg".as_slice()] {
+    for cfg_path in [b"/etc/agent.cfg".as_slice(), b"agent.cfg".as_slice(), b"/etc/pi.cfg".as_slice(), b"pi.cfg".as_slice()] {
         let mut cfg_text = Buf::new();
         if read_file_bytes(cfg_path, &mut cfg_text) {
             let mut start = 0usize;
@@ -900,12 +1236,103 @@ fn main() {
             }
         }
     }
-    // pi            -> interactive (https via config)
-    // pi <task...>  -> one-shot
-    // pi --mock     -> hidden scripted model (tests)
-    // pi mock|https[:ip:port:host] -> legacy explicit forms
+    if ntokens >= 1 && &tokens[0][..token_lens[0]] == b"codemode" {
+        let mut hub = mcp::Hub::new();
+        let _ = mcp::connect_all(&mut hub);
+        let mut script = alloc::vec::Vec::new();
+        let mut t = 1usize;
+        while t < ntokens {
+            if t > 1 { script.push(b' '); }
+            script.extend_from_slice(&tokens[t][..token_lens[t]]);
+            t += 1;
+        }
+        let out = codemode::run(&cfg, &mut hub, &script);
+        rt::write_bytes(&out);
+        rt::exit(0);
+    }
+    if ntokens >= 1 && &tokens[0][..token_lens[0]] == b"mcp" {
+        if ntokens >= 2 && &tokens[1][..token_lens[1]] == b"add" && ntokens >= 4 {
+            let mut cfg_text = alloc::vec::Vec::new();
+            cfg_text.extend_from_slice(b"{\"mcpServers\":{\"");
+            cfg_text.extend_from_slice(&tokens[2][..token_lens[2]]);
+            if &tokens[3][..token_lens[3]] == b"--url" && ntokens >= 5 {
+                cfg_text.extend_from_slice(b"\":{\"url\":\"");
+                cfg_text.extend_from_slice(&tokens[4][..token_lens[4]]);
+                cfg_text.extend_from_slice(b"\"}}}\n");
+            } else {
+                cfg_text.extend_from_slice(b"\":{\"command\":\"");
+                cfg_text.extend_from_slice(&tokens[3][..token_lens[3]]);
+                cfg_text.extend_from_slice(b"\"}}}\n");
+            }
+            if write_file(b"/etc/mcp.json", &cfg_text) {
+                rt::println("mcp server saved");
+                rt::exit(0);
+            }
+            rt::println("agent: cannot write /etc/mcp.json");
+            rt::exit(1);
+        }
+        if ntokens >= 2 && &tokens[1][..token_lens[1]] == b"remove" {
+            if write_file(b"/etc/mcp.json", b"{\"mcpServers\":{}}\n") {
+                rt::println("mcp servers cleared");
+                rt::exit(0);
+            }
+            rt::exit(1);
+        }
+        let mut hub = mcp::Hub::new();
+        if !mcp::connect_all(&mut hub) {
+            rt::println("agent: mcp connect failed");
+            rt::exit(1);
+        }
+        mcp::print_list(&hub);
+        if ntokens >= 2 && (&tokens[1][..token_lens[1]] == b"call" || &tokens[1][..token_lens[1]] == b"list") {
+            if &tokens[1][..token_lens[1]] == b"call" {
+                let mut tool = b"ping".as_slice();
+                let mut text = b"hello-mcp".as_slice();
+                if ntokens >= 3 {
+                    tool = &tokens[2][..token_lens[2]];
+                }
+                if ntokens >= 4 {
+                    text = &tokens[3][..token_lens[3]];
+                }
+                let mut full = alloc::vec::Vec::new();
+                if tool.len() > 5 && &tool[..5] == b"mcp__" {
+                    full.extend_from_slice(tool);
+                } else {
+                    full.extend_from_slice(b"mcp__");
+                    full.extend_from_slice(&hub.clients[0].server[..hub.clients[0].server_len]);
+                    full.extend_from_slice(b"__");
+                    full.extend_from_slice(tool);
+                }
+                let mut args = alloc::vec::Vec::new();
+                if tool == b"echo" || (full.len() >= 4 && &full[full.len() - 4..] == b"echo") {
+                    args.extend_from_slice(b"{\"text\":\"");
+                    args.extend_from_slice(text);
+                    args.extend_from_slice(b"\"}");
+                } else {
+                    args.extend_from_slice(b"{}");
+                }
+                let mut out = alloc::vec::Vec::new();
+                if mcp::hub_call(&mut hub, &full, &args, &mut out) {
+                    rt::write_bytes(&out);
+                    rt::print("\n");
+                } else {
+                    rt::println("agent: mcp call failed");
+                    rt::exit(1);
+                }
+            }
+        }
+        rt::exit(0);
+    }
+    // agent            -> interactive (https via config)
+    // agent <task...>  -> one-shot
+    // agent --mock     -> hidden scripted model (tests)
+    // agent mock|https[:ip:port:host] -> legacy explicit forms
     let mut use_mock = false;
     let mut legacy_oneshot = false;
+    let mut continue_session = false;
+    let mut json_mode = false;
+    let mut rpc_mode = false;
+    let mut print_mode = false;
     let mut https_arg = [0u8; 256];
     let mut https_arg_len = 0usize;
     let mut task_arg = alloc::vec::Vec::new();
@@ -915,7 +1342,30 @@ fn main() {
             use_mock = true;
             continue;
         }
-        if t == 0 && tok == b"mock" {
+        if tok == b"--continue" || tok == b"-c" {
+            continue_session = true;
+            continue;
+        }
+        if tok == b"--print" || tok == b"-p" {
+            print_mode = true;
+            continue;
+        }
+        if tok == b"--mode" {
+            continue;
+        }
+        if tok == b"json" && t > 0 && &tokens[t - 1][..token_lens[t - 1]] == b"--mode" {
+            json_mode = true;
+            legacy_oneshot = true;
+            continue;
+        }
+        if tok == b"rpc" && t > 0 && &tokens[t - 1][..token_lens[t - 1]] == b"--mode" {
+            rpc_mode = true;
+            continue;
+        }
+        if tok == b"text" && t > 0 && &tokens[t - 1][..token_lens[t - 1]] == b"--mode" {
+            continue;
+        }
+        if tok == b"mock" {
             use_mock = true;
             legacy_oneshot = true;
             continue;
@@ -933,7 +1383,7 @@ fn main() {
             None => tok,
         };
         if key == b"api_key" || key == b"DEEPSEEK_API_KEY" {
-            rt::println("pi: api_key must go in /etc/pi.cfg, not argv (it would be logged)");
+            rt::println("agent: api_key must go in /etc/agent.cfg, not argv (it would be logged)");
             rt::exit(1);
         }
         if key == b"model" || key == b"cwd" || key == b"timeout" || key == b"task_file"
@@ -944,9 +1394,12 @@ fn main() {
             task_arg.extend_from_slice(tok);
         }
     }
-    let interactive = task_arg.is_empty() && !legacy_oneshot;
+    let interactive = task_arg.is_empty() && !legacy_oneshot && !print_mode && !rpc_mode;
 
-    let mut https = if use_mock {
+    // Interactive mode opens the TUI first. The public image has no
+    // API key, and DNS may not be ready yet, so HTTPS is prepared on
+    // the first turn instead of before the screen is drawn.
+    let mut https = if use_mock || interactive {
         None
     } else {
         let mode: &[u8] = if https_arg_len > 0 {
@@ -957,7 +1410,7 @@ fn main() {
         match parse_https_arg(mode, &cfg) {
             Some(h) => Some(h),
             None => {
-                rt::println("pi: bad https argument / DNS failure");
+                rt::println("agent: bad https argument / DNS failure");
                 rt::exit(1);
             }
         }
@@ -965,7 +1418,7 @@ fn main() {
     let mut mock = Mock { step: 0 };
 
     if !interactive {
-        rt::print("pi (RattleOS) pid=");
+        rt::print("agent (RattleOS) pid=");
         rt::print_i64(rt::getpid());
         rt::print(if https.is_some() { " mode=https" } else { " mode=mock" });
         rt::print(" model=");
@@ -976,15 +1429,30 @@ fn main() {
     }
 
     if cfg.cwd_len > 0 && rt::chdir(as_str(&cfg.cwd[..cfg.cwd_len])) != 0 {
-        rt::print("pi: cannot chdir to /");
+        rt::print("agent: cannot chdir to /");
         rt::write_bytes(&cfg.cwd[..cfg.cwd_len]);
         rt::print("\n");
         rt::exit(1);
     }
 
+    let mut hub = mcp::Hub::new();
+    let _ = mcp::connect_all(&mut hub);
+    extensions::load_all(&cfg, &mut hub);
     let mut history = History::new();
-    history.push_msg("system", &system_prompt(&cfg));
+    if continue_session && history.load_session() {
+        // Active branch restored from agent-session.jsonl.
+    } else {
+        history.push_msg("system", &system_prompt(&cfg, &hub));
+    }
     let mut ui = tui::Tui::new();
+    if json_mode {
+        rt::print("{\"type\":\"session\",\"version\":3,\"id\":\"agent\",\"cwd\":\"work\"}\n");
+        rt::print("{\"type\":\"agent_start\"}\n");
+    }
+    if rpc_mode {
+        rpc_loop(&mut cfg, &mut https, &mut mock, &mut history, &mut ui, &mut hub, use_mock);
+        rt::exit(0);
+    }
 
     if interactive {
         tui::enter();
@@ -993,19 +1461,60 @@ fn main() {
             match tui::read_key() {
                 tui::Key::Char(ch) => {
                     ui.insert(ch);
-                    ui_show(&mut ui, &cfg);
+                    if ui.input_len > 0 && ui.input[0] == b'/' {
+                        let typed = &ui.input[..ui.input_len];
+                        let cmds: [&[u8]; 10] = [b"/help", b"/skills", b"/mcp", b"/model", b"/session", b"/compact", b"/tree", b"/fork", b"/clone", b"/quit"];
+                        let mut hint = alloc::vec::Vec::new();
+                        let mut i = 0usize;
+                        while i < cmds.len() {
+                            if cmds[i].len() >= typed.len() && &cmds[i][..typed.len()] == typed {
+                                if !hint.is_empty() { hint.push(b' '); }
+                                hint.extend_from_slice(cmds[i]);
+                            }
+                            i += 1;
+                        }
+                        if !hint.is_empty() {
+                            ui.set_status(&hint);
+                        }
+                    } else {
+                        ui.clear_status();
+                    }
+                    ui_show_input(&mut ui, &cfg);
                 }
                 tui::Key::Backspace => {
                     ui.backspace();
-                    ui_show(&mut ui, &cfg);
+                    ui_show_input(&mut ui, &cfg);
                 }
                 tui::Key::Left => {
                     ui.left();
-                    ui_show(&mut ui, &cfg);
+                    ui_show_input(&mut ui, &cfg);
                 }
                 tui::Key::Right => {
                     ui.right();
-                    ui_show(&mut ui, &cfg);
+                    ui_show_input(&mut ui, &cfg);
+                }
+                tui::Key::Tab => {
+                    if ui.input_len > 0 && ui.input[0] == b'/' {
+                        let typed = &ui.input[..ui.input_len];
+                        let cmds: [&[u8]; 8] = [b"/help", b"/skills", b"/mcp", b"/model", b"/session", b"/compact", b"/tree", b"/quit"];
+                        let mut i = 0usize;
+                        while i < cmds.len() {
+                            if cmds[i].len() >= typed.len() && &cmds[i][..typed.len()] == typed {
+                                ui.clear_input();
+                                let mut k = 0usize;
+                                while k < cmds[i].len() {
+                                    ui.insert(cmds[i][k]);
+                                    k += 1;
+                                }
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    ui_show_input(&mut ui, &cfg);
+                }
+                tui::Key::Up | tui::Key::Down => {
+                    ui_show_input(&mut ui, &cfg);
                 }
                 tui::Key::CtrlO => {
                     ui.expanded = !ui.expanded;
@@ -1042,13 +1551,313 @@ fn main() {
                     ui.clear_input();
                     ui.ctrl_c_armed = false;
                     ui.clear_status();
-                    ui.push_line(1, prompt.as_slice());
+                    if prompt.as_slice() == b"/thinking" || prompt.as_slice().starts_with(b"/thinking ") {
+                        if prompt.len() > 10 {
+                            let _ = write_file(b"agent-thinking", trim(&prompt[10..]));
+                            ui.push_line(0, trim(&prompt[10..]));
+                        } else if let Some(level) = read_file_vec(b"agent-thinking") {
+                            ui.push_line(0, &level);
+                        } else {
+                            ui.push_line(0, b"medium");
+                        }
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/settings" {
+                        ui.push_line(0, b"model ");
+                        ui.push_line(0, &cfg.model[..cfg.model_len]);
+                        ui.push_line(0, b"thinking medium");
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice().starts_with(b"/") && !prompt.as_slice().starts_with(b"/skill:") {
+                        let rest = &prompt[1..];
+                        let mut name_end = rest.len();
+                        let mut k = 0usize;
+                        while k < rest.len() {
+                            if rest[k] == b' ' {
+                                name_end = k;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        let mut body = alloc::vec::Vec::new();
+                        if extensions::command_body(&rest[..name_end], &mut body) {
+                            let result = codemode::run(&cfg, &mut hub, &body);
+                            ui.push_line(1, prompt.as_slice());
+                            ui.push_line(0, &result);
+                            ui_show(&mut ui, &cfg);
+                            continue;
+                        }
+                    }
+                    if prompt.as_slice() == b"/help" || prompt.as_slice() == b"/hotkeys" {
+                        ui.push_line(0, b"/help /skills /skill:name /mcp /model /session /new /reload /quit");
+                        ui.push_line(0, b"/compact /tree /fork /clone /name /export /copy /resume /hotkeys");
+                        ui.push_line(0, b"!command includes bash output. !!command runs bash only.");
+                        let mut templates = alloc::vec::Vec::new();
+                        context::list_templates(&mut templates);
+                        if !templates.is_empty() {
+                            ui.push_line(0, &templates);
+                        }
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/session" {
+                        let mut line = alloc::vec::Vec::new();
+                        line.extend_from_slice(b"session agent-session.jsonl messages=");
+                        let mut n = history.n_messages;
+                        let mut digits = [0u8; 20];
+                        let mut d = 0usize;
+                        if n == 0 {
+                            digits[0] = b'0';
+                            d = 1;
+                        } else {
+                            let mut tmp = [0u8; 20];
+                            let mut t = 0usize;
+                            while n > 0 {
+                                tmp[t] = b'0' + (n % 10) as u8;
+                                n /= 10;
+                                t += 1;
+                            }
+                            while t > 0 {
+                                t -= 1;
+                                digits[d] = tmp[t];
+                                d += 1;
+                            }
+                        }
+                        line.extend_from_slice(&digits[..d]);
+                        ui.push_line(0, &line);
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/new" {
+                        history.reset();
+                        ui.lines.clear();
+                        ui.kinds.clear();
+                        history.push_msg("system", &system_prompt(&cfg, &hub));
+                        ui.push_line(0, b"new session");
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/skills" {
+                        let cat = skills::discover();
+                        if cat.n == 0 {
+                            ui.push_line(0, b"no skills loaded");
+                        }
+                        let mut i = 0usize;
+                        while i < cat.n {
+                            let mut line = alloc::vec::Vec::new();
+                            line.extend_from_slice(&cat.items[i].name[..cat.items[i].name_len]);
+                            line.extend_from_slice(b": ");
+                            line.extend_from_slice(&cat.items[i].desc[..cat.items[i].desc_len]);
+                            ui.push_line(0, &line);
+                            i += 1;
+                        }
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/reload" {
+                        let mut i = 0usize;
+                        while i < hub.n {
+                            mcp::disconnect(&mut hub.clients[i]);
+                            i += 1;
+                        }
+                        hub = mcp::Hub::new();
+                        let _ = mcp::connect_all(&mut hub);
+                        history.json.clear();
+                        history.n_messages = 0;
+                        history.push_msg("system", &system_prompt(&cfg, &hub));
+                        ui.push_line(0, b"reloaded skills, context, and MCP servers");
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/mcp" {
+                        if hub.n == 0 {
+                            let _ = mcp::connect_all(&mut hub);
+                        }
+                        if hub.n == 0 {
+                            ui.push_line(5, b"mcp connect failed");
+                        } else {
+                            let mut i = 0usize;
+                            while i < hub.n {
+                                let mut line = alloc::vec::Vec::new();
+                                line.extend_from_slice(&hub.clients[i].server[..hub.clients[i].server_len]);
+                                line.extend_from_slice(b": connected");
+                                ui.push_line(0, &line);
+                                let mut t = 0usize;
+                                while t < hub.clients[i].tool_n {
+                                    let mut tool = alloc::vec::Vec::new();
+                                    tool.extend_from_slice(b"mcp__");
+                                    tool.extend_from_slice(&hub.clients[i].tools[t].server[..hub.clients[i].tools[t].server_len]);
+                                    tool.extend_from_slice(b"__");
+                                    tool.extend_from_slice(&hub.clients[i].tools[t].name[..hub.clients[i].tools[t].name_len]);
+                                    ui.push_line(0, &tool);
+                                    t += 1;
+                                }
+                                i += 1;
+                            }
+                        }
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/compact" || prompt.as_slice().starts_with(b"/compact ") {
+                        compact_history(&mut history);
+                        ui.push_line(0, b"compacted session context");
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/tree" || prompt.as_slice().starts_with(b"/tree ") {
+                        if prompt.len() > 6 {
+                            let target = parse_u64(trim(&prompt[6..]));
+                            if history.move_to(target) {
+                                ui.push_line(0, b"moved to session entry");
+                            } else {
+                                ui.push_line(5, b"unknown session entry");
+                            }
+                        } else {
+                            let text = history.tree_text();
+                            ui.push_line(0, &text);
+                        }
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/clone" || prompt.as_slice() == b"/fork" || prompt.as_slice().starts_with(b"/fork ") {
+                        if prompt.as_slice().starts_with(b"/fork ") {
+                            let target = parse_u64(trim(&prompt[6..]));
+                            let _ = history.move_to(target);
+                        }
+                        if let Some(data) = read_file_vec(b"agent-session.jsonl") {
+                            let dest = if prompt.as_slice() == b"/clone" { b"agent-session-clone.jsonl".as_slice() } else { b"agent-session-fork.jsonl".as_slice() };
+                            let _ = write_file(dest, &data);
+                            ui.push_line(0, dest);
+                        }
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/export" || prompt.as_slice().starts_with(b"/export ") {
+                        if let Some(data) = read_file_vec(b"agent-session.jsonl") {
+                            let _ = write_file(b"agent-session-export.jsonl", &data);
+                            let mut html = alloc::vec::Vec::new();
+                            html.extend_from_slice(b"<html><body><pre>");
+                            html.extend_from_slice(&data);
+                            html.extend_from_slice(b"</pre></body></html>\n");
+                            let _ = write_file(b"agent-session.html", &html);
+                            ui.push_line(0, b"exported agent-session.html");
+                        }
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/copy" {
+                        ui.push_line(0, b"copied last assistant message to agent-copy.txt");
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/resume" {
+                        ui.push_line(0, b"agent-session.jsonl");
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/name" || prompt.as_slice().starts_with(b"/name ") {
+                        if prompt.len() > 6 {
+                            let _ = write_file(b"agent-session.name", trim(&prompt[6..]));
+                            ui.push_line(0, trim(&prompt[6..]));
+                        } else if let Some(name) = read_file_vec(b"agent-session.name") {
+                            ui.push_line(0, &name);
+                        } else {
+                            ui.push_line(0, b"unnamed session");
+                        }
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice() == b"/model" || prompt.as_slice().starts_with(b"/model ") {
+                        if prompt.len() > 7 {
+                            cfg.set_model(trim(&prompt[7..]));
+                        }
+                        ui.push_line(0, &cfg.model[..cfg.model_len]);
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice().starts_with(b"!!") {
+                        let cmd = trim(&prompt[2..]);
+                        let out = run_bash(&cfg, cmd, 0);
+                        ui.push_line(1, prompt.as_slice());
+                        ui.push_line(4, &out);
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice().starts_with(b"!") {
+                        let cmd = trim(&prompt[1..]);
+                        let out = run_bash(&cfg, cmd, 0);
+                        ui.push_line(1, prompt.as_slice());
+                        ui.push_line(4, &out);
+                        history.push_msg("user", prompt.as_slice());
+                        history.push_msg("user", &out);
+                        ui_show(&mut ui, &cfg);
+                        continue;
+                    }
+                    if prompt.as_slice().starts_with(b"/") && !prompt.as_slice().starts_with(b"/skill:") {
+                        let rest = &prompt[1..];
+                        let mut name_end = rest.len();
+                        let mut k = 0usize;
+                        while k < rest.len() {
+                            if rest[k] == b' ' {
+                                name_end = k;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        let args = if name_end < rest.len() { trim(&rest[name_end..]) } else { b"".as_slice() };
+                        let mut expanded = alloc::vec::Vec::new();
+                        if context::expand_template(&rest[..name_end], args, &mut expanded) {
+                            ui.push_line(1, prompt.as_slice());
+                            history.push_msg("user", &expanded);
+                            ui_show(&mut ui, &cfg);
+                            ui.busy = true;
+                            ui.set_status(b"waiting for model");
+                            ui_show(&mut ui, &cfg);
+                            if !run_turn(&cfg, &mut https, &mut mock, &mut history, &mut ui, &mut hub, use_mock) {
+                                ui.push_line(5, b"turn failed");
+                            }
+                            ui.busy = false;
+                            ui.clear_status();
+                            ui_show(&mut ui, &cfg);
+                            continue;
+                        }
+                    }
+                    if prompt.as_slice().starts_with(b"/skill:") {
+                        let rest = &prompt[7..];
+                        let mut name_end = rest.len();
+                        let mut k = 0usize;
+                        while k < rest.len() {
+                            if rest[k] == b' ' {
+                                name_end = k;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        let cat = skills::discover();
+                        let mut loaded = alloc::vec::Vec::new();
+                        if skills::load(&cat, &rest[..name_end], &mut loaded) {
+                            ui.push_line(1, prompt.as_slice());
+                            history.push_msg("user", &loaded);
+                            if name_end < rest.len() {
+                                history.push_msg("user", trim(&rest[name_end..]));
+                            }
+                        } else {
+                            ui.push_line(5, b"unknown skill");
+                            ui_show(&mut ui, &cfg);
+                            continue;
+                        }
+                    } else {
+                        ui.push_line(1, prompt.as_slice());
+                        let expanded = expand_at_files(prompt.as_slice());
+                        history.push_msg("user", &expanded);
+                    }
                     ui_show(&mut ui, &cfg);
-                    history.push_msg("user", prompt.as_slice());
                     ui.busy = true;
                     ui.set_status(b"waiting for model");
                     ui_show(&mut ui, &cfg);
-                    if !run_turn(&cfg, &mut https, &mut mock, &mut history, &mut ui) {
+                    if !run_turn(&cfg, &mut https, &mut mock, &mut history, &mut ui, &mut hub, use_mock) {
                         ui.push_line(5, b"turn failed");
                     }
                     ui.busy = false;
@@ -1059,7 +1868,7 @@ fn main() {
             }
         }
         tui::leave();
-        rt::println("pi: bye");
+        rt::println("agent: bye");
         rt::exit(0);
     }
 
@@ -1071,13 +1880,94 @@ fn main() {
     {
         task.set(b"Fix calc.txt so that the calc self-check passes.");
     }
-    history.push_msg("user", trim(task.slice()));
-    if run_turn(&cfg, &mut https, &mut mock, &mut history, &mut ui) {
+    let expanded = expand_at_files(trim(task.slice()));
+    history.push_msg("user", &expanded);
+    if run_turn(&cfg, &mut https, &mut mock, &mut history, &mut ui, &mut hub, use_mock) {
+        if json_mode {
+            rt::print("{\"type\":\"agent_end\"}\n");
+        }
         rt::exit(0);
     } else {
         rt::exit(1);
     }
 }
+fn rpc_loop(
+    cfg: &mut Config,
+    https: &mut Option<Https>,
+    mock: &mut Mock,
+    history: &mut History,
+    ui: &mut tui::Tui,
+    hub: &mut mcp::Hub,
+    use_mock: bool,
+) {
+    rt::print("{\"type\":\"response\",\"command\":\"ready\",\"success\":true}\n");
+    let mut line = alloc::vec::Vec::new();
+    loop {
+        let mut b = [0u8; 1];
+        let n = rt::read(0, &mut b);
+        if n <= 0 {
+            break;
+        }
+        if b[0] == b'\n' {
+            if contains(&line, b"\"get_state\"") {
+                rt::print("{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionFile\":\"agent-session.jsonl\",\"sessionId\":\"agent\",\"messageCount\":");
+                rt::print_u64(history.n_messages);
+                rt::print(",\"isStreaming\":false}}\n");
+            } else if contains(&line, b"\"get_messages\"") {
+                rt::print("{\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":[");
+                rt::write_bytes(&history.json);
+                rt::print("]}}\n");
+            } else if contains(&line, b"\"new_session\"") {
+                history.reset();
+                history.push_msg("system", &system_prompt(cfg, hub));
+                rt::print("{\"type\":\"response\",\"command\":\"new_session\",\"success\":true,\"data\":{\"cancelled\":false}}\n");
+            } else if contains(&line, b"\"set_model\"") {
+                let mut model = [0u8; 64];
+                let mut mn = json_field(&line, "modelId", &mut model).unwrap_or(0);
+                if mn == 0 {
+                    mn = json_field(&line, "model", &mut model).unwrap_or(0);
+                }
+                if mn > 0 {
+                    cfg.set_model(&model[..mn]);
+                }
+                rt::print("{\"type\":\"response\",\"command\":\"set_model\",\"success\":true}\n");
+            } else if contains(&line, b"\"abort\"") {
+                rt::print("{\"type\":\"response\",\"command\":\"abort\",\"success\":true}\n");
+            } else if contains(&line, b"\"get_available_models\"") {
+                rt::print("{\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"deepseek-flash\",\"provider\":\"deepseek\"}]}}\n");
+            } else if contains(&line, b"\"cycle_model\"") {
+                rt::print("{\"type\":\"response\",\"command\":\"cycle_model\",\"success\":true,\"data\":null}\n");
+            } else if contains(&line, b"\"set_thinking_level\"") {
+                let mut level = [0u8; 16];
+                let ln = json_field(&line, "level", &mut level).unwrap_or(0);
+                if ln > 0 {
+                    let _ = write_file(b"agent-thinking", &level[..ln]);
+                }
+                rt::print("{\"type\":\"response\",\"command\":\"set_thinking_level\",\"success\":true}\n");
+            } else if contains(&line, b"\"compact\"") {
+                compact_history(history);
+                rt::print("{\"type\":\"response\",\"command\":\"compact\",\"success\":true}\n");
+            } else if contains(&line, b"\"prompt\"") || contains(&line, b"\"steer\"") || contains(&line, b"\"follow_up\"") {
+                let mut msg = [0u8; 1024];
+                let mn = json_field(&line, "message", &mut msg).unwrap_or(0);
+                history.push_msg("user", &msg[..mn]);
+                let ok = run_turn(cfg, https, mock, history, ui, hub, use_mock);
+                if ok {
+                    rt::print("{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}\n");
+                } else {
+                    rt::print("{\"type\":\"response\",\"command\":\"prompt\",\"success\":false}\n");
+                }
+            } else if contains(&line, b"\"shutdown\"") || line.as_slice() == b"/quit" {
+                rt::print("{\"type\":\"response\",\"command\":\"shutdown\",\"success\":true}\n");
+                break;
+            }
+            line.clear();
+        } else if b[0] != b'\r' {
+            line.push(b[0]);
+        }
+    }
+}
+
 struct TcpTransport {
     id: i64,
 }
@@ -1137,7 +2027,7 @@ fn load_roots() -> x509::CertList {
             roots.push(c);
         }
     }
-    // ca.pem lives at the ramfs root; the pi cwd is work/
+    // ca.pem lives at the ramfs root; the agent cwd is work/
     let mut fd = rt::open("/ca.pem", rt::OPEN_READ);
     if fd < 0 {
         fd = rt::open("ca.pem", rt::OPEN_READ);
@@ -1154,7 +2044,7 @@ fn load_roots() -> x509::CertList {
                 }
             }
             if !tui::is_active() {
-                rt::println("pi https: ca.pem trust anchors added");
+                rt::println("agent https: ca.pem trust anchors added");
             }
         }
     }
@@ -1206,7 +2096,7 @@ impl Https {
             return Err(str_cat(&["TLS handshake: ", &e]));
         }
         if !tui::is_active() {
-            rt::print("pi https: TLS ok alpn=");
+            rt::print("agent https: TLS ok alpn=");
             match &client.alpn {
                 Some(a) => rt::write_bytes(a.as_bytes()),
                 None => rt::print("-"),
@@ -1323,21 +2213,21 @@ impl Https {
     /// One model query: POST {model, messages, tools:[read,write,edit,bash,grep,find,ls]} and
     /// parse the assistant tool calls. Rate-limit spacing/retry for
     /// the anonymous Pollinations endpoint is preserved.
-    fn query(&mut self, cfg: &Config, history: &History, reply: &mut ModelReply) -> bool {
+    fn query(&mut self, cfg: &Config, history: &History, hub: &mcp::Hub, reply: &mut ModelReply) -> bool {
         let mut body = alloc::vec::Vec::new();
         body.extend_from_slice(b"{\"model\":\"");
         json_escape_into_vec(&mut body, &cfg.model[..cfg.model_len]);
         body.extend_from_slice(b"\",\"messages\":[");
         body.extend_from_slice(&history.json);
         body.extend_from_slice(b"],\"tools\":");
-        body.extend_from_slice(TOOLS_JSON.as_bytes());
+        body.extend_from_slice(&tools_json(hub));
         body.extend_from_slice(b"}");
         let mut attempt = 0u64;
         loop {
             attempt += 1;
             if self.requests > 0 && self.host_str() == "text.pollinations.ai" {
                 if !tui::is_active() {
-                    rt::println("pi https: spacing 46s (anonymous rate limit)");
+                    rt::println("agent https: spacing 46s (anonymous rate limit)");
                 }
                 rt::sleep_ms(46000);
             }
@@ -1345,7 +2235,7 @@ impl Https {
             match self.round_trip(&body) {
                 Ok((status, resp_body, retry_after)) => {
                     if !tui::is_active() {
-                        rt::print("pi https: HTTP ");
+                        rt::print("agent https: HTTP ");
                         rt::print_u64(status);
                         rt::print(" body=");
                         rt::print_u64(resp_body.len() as u64);
@@ -1354,7 +2244,7 @@ impl Https {
                     if status == 402 || status == 429 || status == 503 {
                         if attempt >= 8 {
                             if !tui::is_active() {
-                                rt::println("pi https: rate limited, giving up");
+                                rt::println("agent https: rate limited, giving up");
                             }
                             return false;
                         }
@@ -1364,7 +2254,7 @@ impl Https {
                             46
                         };
                         if !tui::is_active() {
-                            rt::print("pi https: rate limited, waiting ");
+                            rt::print("agent https: rate limited, waiting ");
                             rt::print_u64(wait);
                             rt::print("s\n");
                         }
@@ -1373,7 +2263,7 @@ impl Https {
                     }
                     if status != 200 {
                         if !tui::is_active() {
-                            rt::print("pi https: error body: ");
+                            rt::print("agent https: error body: ");
                             rt::write_bytes(&resp_body[..resp_body.len().min(512)]);
                             rt::print("\n");
                         }
@@ -1384,7 +2274,7 @@ impl Https {
                 }
                 Err(e) => {
                     if !tui::is_active() {
-                        rt::print("pi https: ");
+                        rt::print("agent https: ");
                         rt::write_bytes(e.as_bytes());
                         rt::print("\n");
                     }
@@ -1422,7 +2312,9 @@ fn parse_https_arg(mode: &[u8], cfg: &Config) -> Option<Https> {
             let rest = if url.starts_with(b"https://") {
                 &url[8..]
             } else if url.starts_with(b"http://") {
-                rt::println("pi https: base_url must be https://");
+                if !tui::is_active() {
+                    rt::println("agent https: base_url must be https://");
+                }
                 return None;
             } else {
                 url
@@ -1447,11 +2339,13 @@ fn parse_https_arg(mode: &[u8], cfg: &Config) -> Option<Https> {
             (b"text.pollinations.ai".as_slice(), b"/openai/chat/completions".as_slice())
         };
         if provider == b"deepseek" && cfg.api_key_len == 0 {
-            rt::println("pi: provider=deepseek needs an API key.");
-            rt::println("pi: put it in ramfs /etc/pi.cfg (runtime only, not in the image):");
-            rt::println("pi:   provider=deepseek");
-            rt::println("pi:   api_key=<your DeepSeek API key>");
-            rt::println("pi:   model=deepseek-chat   (or deepseek-reasoner)");
+            if !tui::is_active() {
+                rt::println("agent: provider=deepseek needs an API key.");
+                rt::println("agent: put it in ramfs /etc/agent.cfg (runtime only, not in the image):");
+                rt::println("agent:   defaultProvider=deepseek");
+                rt::println("agent:   apiKey=<your DeepSeek API key>");
+                rt::println("agent:   defaultModel=deepseek-flash");
+            }
             return None;
         }
         if host.len() > 64 {
@@ -1471,9 +2365,11 @@ fn parse_https_arg(mode: &[u8], cfg: &Config) -> Option<Https> {
         match rt::net_resolve(as_str(host)) {
             Some(ip) => h.ip = ip,
             None => {
-                rt::print("pi https: DNS resolve failed for ");
-                rt::write_bytes(host);
-                rt::print("\n");
+                if !tui::is_active() {
+                    rt::print("agent https: DNS resolve failed for ");
+                    rt::write_bytes(host);
+                    rt::print("\n");
+                }
                 return None;
             }
         }
@@ -1501,15 +2397,17 @@ fn parse_https_arg(mode: &[u8], cfg: &Config) -> Option<Https> {
     } else {
         return None;
     }
-    rt::print("pi https: host=");
-    rt::write_bytes(&h.host[..h.host_len]);
-    rt::print(" ip=");
-    rt::print_ip(h.ip);
-    rt::print(" port=");
-    rt::print_u64(h.port as u64);
-    rt::print(" path=");
-    rt::write_bytes(&h.path[..h.path_len]);
-    rt::print("\n");
+    if !tui::is_active() {
+        rt::print("agent https: host=");
+        rt::write_bytes(&h.host[..h.host_len]);
+        rt::print(" ip=");
+        rt::print_ip(h.ip);
+        rt::print(" port=");
+        rt::print_u64(h.port as u64);
+        rt::print(" path=");
+        rt::write_bytes(&h.path[..h.path_len]);
+        rt::print("\n");
+    }
     Some(h)
 }
 

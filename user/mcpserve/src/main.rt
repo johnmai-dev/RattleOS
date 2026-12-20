@@ -1,0 +1,128 @@
+// mcpserve: a tiny MCP stdio server for RattleOS.
+// Speaks newline-delimited JSON-RPC: initialize, tools/list, tools/call.
+// The echo tool returns the text argument.
+#![dialect(Rust)]
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+fn write_all(bytes: &[u8]) {
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let n = rt::write(1, &bytes[off..]);
+        if n <= 0 {
+            rt::sleep_ms(10);
+            continue;
+        }
+        off += n as usize;
+    }
+}
+
+fn reply(id: &[u8], result: &[u8]) {
+    let mut out = alloc::vec::Vec::new();
+    out.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
+    out.extend_from_slice(id);
+    out.extend_from_slice(b",\"result\":");
+    out.extend_from_slice(result);
+    out.extend_from_slice(b"}\n");
+    write_all(&out);
+}
+
+fn field_raw(line: &[u8], key: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0usize;
+    while i + key.len() + 2 < line.len() {
+        if line[i] == b'"' && &line[i + 1..i + 1 + key.len()] == key && line[i + 1 + key.len()] == b'"' {
+            let mut j = i + 2 + key.len();
+            while j < line.len() && line[j] != b':' {
+                j += 1;
+            }
+            j += 1;
+            while j < line.len() && (line[j] == b' ' || line[j] == b'\t') {
+                j += 1;
+            }
+            let start = j;
+            if j < line.len() && line[j] == b'"' {
+                j += 1;
+                while j < line.len() && line[j] != b'"' {
+                    j += 1;
+                }
+                return Some((start, j + 1));
+            }
+            while j < line.len() && line[j] != b',' && line[j] != b'}' {
+                j += 1;
+            }
+            return Some((start, j));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn handle(line: &[u8]) {
+    let method = field_raw(line, b"method");
+    let id = field_raw(line, b"id");
+    let Some((ms, me)) = method else { return; };
+    let method = &line[ms..me];
+    if method == b"\"notifications/initialized\"" || id.is_none() {
+        return;
+    }
+    let (ids, ide) = id.unwrap();
+    let id = &line[ids..ide];
+    if method == b"\"initialize\"" {
+        reply(id, b"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"rattleos-echo\",\"version\":\"0.1.0\"}}");
+    } else if method == b"\"tools/list\"" {
+        reply(id, b"{\"tools\":[{\"name\":\"echo\",\"description\":\"Return the provided text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}},{\"name\":\"ping\",\"description\":\"Return pong\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}");
+    } else if method == b"\"tools/call\"" {
+        let name = field_raw(line, b"name");
+        let mut result = alloc::vec::Vec::new();
+        result.extend_from_slice(b"{\"content\":[{\"type\":\"text\",\"text\":");
+        if let Some((ns, ne)) = name {
+            if &line[ns..ne] == b"\"ping\"" {
+                result.extend_from_slice(b"\"pong\"");
+            } else {
+                let text = field_raw(line, b"text");
+                if let Some((ts, te)) = text {
+                    result.extend_from_slice(&line[ts..te]);
+                } else {
+                    result.extend_from_slice(b"\"\"");
+                }
+            }
+        } else {
+            result.extend_from_slice(b"\"\"");
+        }
+        result.extend_from_slice(b"}],\"isError\":false}");
+        reply(id, &result);
+    } else if method == b"\"resources/list\"" {
+        reply(id, b"{\"resources\":[{\"uri\":\"rattleos://greeting\",\"name\":\"greeting\",\"mimeType\":\"text/plain\"}]}");
+    } else if method == b"\"resources/read\"" {
+        reply(id, b"{\"contents\":[{\"uri\":\"rattleos://greeting\",\"mimeType\":\"text/plain\",\"text\":\"Hello, RattleOS\"}]}");
+    } else {
+        reply(id, b"{}");
+    }
+}
+
+fn main() {
+    let mut buf = [0u8; 512];
+    let mut line = alloc::vec::Vec::new();
+    loop {
+        let n = rt::read(0, &mut buf);
+        if n == -11 {
+            rt::sleep_ms(10);
+            continue;
+        }
+        if n <= 0 {
+            break;
+        }
+        let mut i = 0usize;
+        while i < n as usize {
+            if buf[i] == b'\n' {
+                handle(&line);
+                line.clear();
+            } else if buf[i] != b'\r' {
+                line.push(buf[i]);
+            }
+            i += 1;
+        }
+    }
+    rt::exit(0);
+}

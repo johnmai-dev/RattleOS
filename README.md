@@ -18,7 +18,7 @@ RattleOS is an x86-64 operating system written in [Rattle](https://github.com/an
 
 ## Try on a Mac
 
-Download `TryRattleOS-mac.zip` from the latest release, install QEMU with `brew install qemu`, then open `TryRattleOS.app`.
+Download `TryRattleOS-mac.zip` from the latest release. Unzip it, run `xattr -c ./TryRattleOS.app`, then open `TryRattleOS.app`. QEMU is already inside the app.
 
 ## Quick start
 
@@ -37,9 +37,9 @@ Or boot a release:
 qemu-system-x86_64 -m 512 -cpu max -kernel kernel32.elf -initrd initramfs.tar -serial stdio
 ```
 
-Try `help`, `ls /bin`, `hello`, `cube`, `pi`, `nethttp`.
+Try `help`, `ls /bin`, `hello`, `cube`, `agent`, `nethttp`.
 
-`pi` reads `/etc/pi.cfg`. For DeepSeek, set `provider=deepseek`, `base_url=https://api.deepseek.com`, `model=deepseek-chat`, and `api_key`.
+`agent` reads `/etc/agent.cfg`. The default provider is DeepSeek and the default model is `deepseek-flash`. Add `apiKey=<your key>` in the running OS. The key is not in the image.
 
 ## License
 

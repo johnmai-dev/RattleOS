@@ -1,0 +1,203 @@
+// Project context files and prompt templates, following pi:
+// AGENTS.md / CLAUDE.md become project instructions, and prompts/*.md
+// become slash commands.
+#![dialect(Rust)]
+
+fn read_file(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let fd = rt::open(core::str::from_utf8(path).unwrap_or(""), rt::OPEN_READ);
+    if fd < 0 {
+        return None;
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = rt::read(fd, &mut chunk);
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n as usize]);
+        if out.len() > 16384 {
+            break;
+        }
+    }
+    rt::close(fd);
+    Some(out)
+}
+
+fn starts_with(s: &[u8], prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && &s[..prefix.len()] == prefix
+}
+
+fn ends_with(s: &[u8], suffix: &[u8]) -> bool {
+    s.len() >= suffix.len() && &s[s.len() - suffix.len()..] == suffix
+}
+
+fn append_file(path: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let Some(text) = read_file(path) else { return false; };
+    if text.is_empty() {
+        return false;
+    }
+    out.extend_from_slice(b"<project_instructions path=\"");
+    out.extend_from_slice(path);
+    out.extend_from_slice(b"\">\n");
+    out.extend_from_slice(&text);
+    if text[text.len() - 1] != b'\n' {
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"</project_instructions>\n");
+    true
+}
+
+pub fn append_prompt(out: &mut alloc::vec::Vec<u8>) {
+    let mut body = alloc::vec::Vec::new();
+    let paths: [&[u8]; 8] = [
+        b"/etc/agent/AGENTS.md",
+        b"/AGENTS.md",
+        b"/CLAUDE.md",
+        b"/work/AGENTS.md",
+        b"/work/CLAUDE.md",
+        b"AGENTS.md",
+        b"CLAUDE.md",
+        b"/work/.pi/AGENTS.md",
+    ];
+    let mut i = 0usize;
+    let mut any = false;
+    while i < paths.len() {
+        if append_file(paths[i], &mut body) {
+            any = true;
+        }
+        i += 1;
+    }
+    if any {
+        out.extend_from_slice(b"\n\nProject-specific instructions and guidelines:\n");
+        out.extend_from_slice(&body);
+    }
+    if let Some(extra) = read_file(b"/etc/agent/APPEND_SYSTEM.md") {
+        out.extend_from_slice(b"\n");
+        out.extend_from_slice(&extra);
+    }
+    if let Some(extra) = read_file(b"/work/.pi/APPEND_SYSTEM.md") {
+        out.extend_from_slice(b"\n");
+        out.extend_from_slice(&extra);
+    }
+}
+
+fn template_name(path: &[u8], out: &mut [u8]) -> usize {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < path.len() {
+        if path[i] == b'/' {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let mut end = path.len();
+    if ends_with(path, b".md") {
+        end -= 3;
+    }
+    let n = (end - start).min(out.len());
+    out[..n].copy_from_slice(&path[start..start + n]);
+    n
+}
+
+fn is_template(name: &[u8]) -> bool {
+    if !ends_with(name, b".md") {
+        return false;
+    }
+    starts_with(name, b"prompts/")
+        || starts_with(name, b"work/prompts/")
+        || starts_with(name, b".pi/prompts/")
+        || starts_with(name, b"work/.pi/prompts/")
+        || starts_with(name, b"etc/agent/prompts/")
+}
+
+pub fn expand_template(cmd: &[u8], args: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let mut index = 0u64;
+    loop {
+        let mut entry = rt::ListEntry2::new();
+        if rt::list2(index, &mut entry) < 0 {
+            break;
+        }
+        index += 1;
+        let name = entry.name_str().as_bytes();
+        if entry.kind == 2 || !is_template(name) {
+            continue;
+        }
+        let mut tname = [0u8; 64];
+        let tn = template_name(name, &mut tname);
+        if tn != cmd.len() || &tname[..tn] != cmd {
+            continue;
+        }
+        let mut abs = [0u8; 128];
+        let mut abs_len = 0usize;
+        if name.first() != Some(&b'/') {
+            abs[0] = b'/';
+            abs_len = 1;
+        }
+        let take = name.len().min(abs.len() - abs_len);
+        abs[abs_len..abs_len + take].copy_from_slice(&name[..take]);
+        abs_len += take;
+        let Some(text) = read_file(&abs[..abs_len]) else { return false; };
+        // Skip frontmatter when present.
+        let mut body = text.as_slice();
+        if starts_with(body, b"---\n") {
+            let mut i = 4usize;
+            while i + 4 <= body.len() {
+                if body[i] == b'\n' && i + 4 <= body.len() && &body[i + 1..i + 4] == b"---" {
+                    i += 4;
+                    if i < body.len() && body[i] == b'\n' {
+                        i += 1;
+                    }
+                    body = &body[i..];
+                    break;
+                }
+                i += 1;
+            }
+        }
+        let mut i = 0usize;
+        while i < body.len() {
+            if i + 1 < body.len() && body[i] == b'$' && body[i + 1] == b'@' {
+                out.extend_from_slice(args);
+                i += 2;
+                continue;
+            }
+            if i + 10 < body.len() && &body[i..i + 11] == b"$ARGUMENTS" {
+                out.extend_from_slice(args);
+                i += 11;
+                continue;
+            }
+            if i + 1 < body.len() && body[i] == b'$' && body[i + 1] >= b'1' && body[i + 1] <= b'9' {
+                // Only $1 is filled; later positions stay empty unless args has spaces.
+                if body[i + 1] == b'1' {
+                    out.extend_from_slice(args);
+                }
+                i += 2;
+                continue;
+            }
+            out.push(body[i]);
+            i += 1;
+        }
+        return true;
+    }
+    false
+}
+
+pub fn list_templates(out_lines: &mut alloc::vec::Vec<u8>) {
+    let mut index = 0u64;
+    loop {
+        let mut entry = rt::ListEntry2::new();
+        if rt::list2(index, &mut entry) < 0 {
+            break;
+        }
+        index += 1;
+        let name = entry.name_str().as_bytes();
+        if entry.kind == 2 || !is_template(name) {
+            continue;
+        }
+        let mut tname = [0u8; 64];
+        let tn = template_name(name, &mut tname);
+        out_lines.push(b'/');
+        out_lines.extend_from_slice(&tname[..tn]);
+        out_lines.push(b'\n');
+    }
+}

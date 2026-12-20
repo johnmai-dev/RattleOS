@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate user/pi/src/roots.rt from common system CA roots.
+"""Generate user/agent/src/roots.rt from common system CA roots.
 Source: /etc/ssl/certs (Debian ca-certificates bundle)."""
 import base64, os, sys
 
@@ -64,5 +64,5 @@ for name, der in ders:
     out.append("    ],")
 out.append("];")
 out.append(f"// total {total} bytes, {len(ders)} roots")
-open(os.path.join(os.path.dirname(__file__), "..", "user", "pi", "src", "roots.rt"), "w").write("\n".join(out) + "\n")
+open(os.path.join(os.path.dirname(__file__), "..", "user", "agent", "src", "roots.rt"), "w").write("\n".join(out) + "\n")
 print(f"wrote {len(ders)} roots, {total} bytes")

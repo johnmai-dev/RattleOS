@@ -1,8 +1,8 @@
 // sh: a bash-subset shell written from scratch in Rattle for
 // RattleOS (ring3, core+alloc via rattleos-rt, no std, no C).
-// It is the execution environment for the pi bash tool: each
+// It is the execution environment for the agent bash tool: each
 // tool call spawns `sh -c <command>`-equivalent (the command is
-// argv[1]) in pi's working directory; stdout+stderr are merged
+// argv[1]) in the agent's working directory; stdout+stderr are merged
 // by the kernel capture pipe and the exit code is reported.
 //
 // Supported: ; && || | pipelines, > >> < 2> 2>> 2>&1 redirections,
@@ -989,8 +989,8 @@ fn push_var(sh: &Shell, name: &[u8], buf: &mut Buf) {
 }
 
 // ---------- builtins / coreutils equivalents ----------
-const PROGRAMS: [&str; 11] = [
-    "shell", "hello", "threads", "bench", "crash", "execer", "pi", "calc",
+const PROGRAMS: [&str; 12] = [
+    "shell", "hello", "threads", "bench", "crash", "execer", "agent", "mcpserve", "calc",
     "netping", "nethttp", "sh",
 ];
 
@@ -3193,6 +3193,371 @@ fn exec_list(
     code
 }
 
+const SH_BUILTINS: [&[u8]; 32] = [
+    b"echo", b"printf", b"cat", b"ls", b"grep", b"diff", b"sed", b"head",
+    b"tail", b"wc", b"pwd", b"cd", b"mkdir", b"rm", b"cp", b"mv", b"touch",
+    b"test", b"true", b"false", b"exit", b"export", b"env", b"sleep",
+    b"seq", b"sort", b"uniq", b"cut", b"tr", b"basename", b"dirname", b"which",
+];
+
+fn sh_starts(s: &[u8], prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && &s[..prefix.len()] == prefix
+}
+
+fn sh_add_match(
+    matches: &mut [[u8; 96]; 48],
+    lens: &mut [usize; 48],
+    dirs: &mut [bool; 48],
+    n: &mut usize,
+    text: &[u8],
+    is_dir: bool,
+) {
+    if *n >= 48 || text.is_empty() || text.len() > 96 {
+        return;
+    }
+    let mut i = 0usize;
+    while i < *n {
+        if lens[i] == text.len() && &matches[i][..text.len()] == text {
+            return;
+        }
+        i += 1;
+    }
+    matches[*n][..text.len()].copy_from_slice(text);
+    lens[*n] = text.len();
+    dirs[*n] = is_dir;
+    *n += 1;
+}
+
+fn sh_child<'a>(dir: &[u8], name: &'a [u8]) -> Option<&'a [u8]> {
+    if dir.is_empty() {
+        if name.iter().any(|&b| b == b'/') {
+            None
+        } else {
+            Some(name)
+        }
+    } else if name.len() > dir.len()
+        && &name[..dir.len()] == dir
+        && name[dir.len()] == b'/'
+        && !name[dir.len() + 1..].iter().any(|&b| b == b'/')
+    {
+        Some(&name[dir.len() + 1..])
+    } else {
+        None
+    }
+}
+
+fn sh_complete(sh: &Shell, line: &mut [u8], len: &mut usize, again: bool) {
+    let mut start = *len;
+    while start > 0 && line[start - 1] != b' ' {
+        start -= 1;
+    }
+    let mut word_buf = [0u8; 96];
+    let word_len = (*len - start).min(96);
+    word_buf[..word_len].copy_from_slice(&line[start..start + word_len]);
+    let word = &word_buf[..word_len];
+    let mut first = true;
+    let mut i = 0usize;
+    while i < start {
+        if line[i] != b' ' {
+            first = false;
+            break;
+        }
+        i += 1;
+    }
+    let mut cmd = [0u8; 32];
+    let mut c0 = 0usize;
+    while c0 < start && line[c0] == b' ' {
+        c0 += 1;
+    }
+    let mut c1 = c0;
+    while c1 < start && line[c1] != b' ' {
+        c1 += 1;
+    }
+    let cmd_len = (c1 - c0).min(32);
+    cmd[..cmd_len].copy_from_slice(&line[c0..c0 + cmd_len]);
+
+    let mut matches = [[0u8; 96]; 48];
+    let mut lens = [0usize; 48];
+    let mut dirs = [false; 48];
+    let mut n = 0usize;
+    if first && !word.iter().any(|&b| b == b'/') {
+        let mut b = 0usize;
+        while b < SH_BUILTINS.len() {
+            if sh_starts(SH_BUILTINS[b], word) {
+                sh_add_match(&mut matches, &mut lens, &mut dirs, &mut n, SH_BUILTINS[b], false);
+            }
+            b += 1;
+        }
+        let mut idx = 0u64;
+        loop {
+            let mut entry = rt::ListEntry2::new();
+            if rt::list2(idx, &mut entry) < 0 {
+                break;
+            }
+            idx += 1;
+            let name = entry.name_str().as_bytes();
+            if let Some(child) = sh_child(b"bin", name) {
+                if sh_starts(child, word) {
+                    sh_add_match(&mut matches, &mut lens, &mut dirs, &mut n, child, false);
+                }
+            }
+        }
+    } else {
+        let mut slash = word.len();
+        let mut k = 0usize;
+        while k < word.len() {
+            if word[k] == b'/' {
+                slash = k;
+            }
+            k += 1;
+        }
+        let (dir_text, prefix) = if slash == word.len() {
+            (b"".as_slice(), word)
+        } else {
+            (&word[..slash + 1], &word[slash + 1..])
+        };
+        let mut dir_buf = [0u8; 128];
+        let dlen = if dir_text.is_empty() {
+            cwd_bytes(&mut dir_buf)
+        } else {
+            normalize(dir_text, &mut dir_buf)
+        };
+        let dir = &dir_buf[..dlen];
+        let dirs_only = &cmd[..cmd_len] == b"cd";
+        let mut idx = 0u64;
+        loop {
+            let mut entry = rt::ListEntry2::new();
+            if rt::list2(idx, &mut entry) < 0 {
+                break;
+            }
+            idx += 1;
+            if entry.kind == 1 {
+                continue;
+            }
+            let name = entry.name_str().as_bytes();
+            let Some(child) = sh_child(dir, name) else {
+                continue;
+            };
+            let is_dir = entry.kind == 2;
+            if dirs_only && !is_dir {
+                continue;
+            }
+            if !sh_starts(child, prefix) {
+                continue;
+            }
+            let mut text = [0u8; 96];
+            let head = dir_text.len();
+            if head + child.len() > 96 {
+                continue;
+            }
+            text[..head].copy_from_slice(dir_text);
+            text[head..head + child.len()].copy_from_slice(child);
+            sh_add_match(&mut matches, &mut lens, &mut dirs, &mut n, &text[..head + child.len()], is_dir);
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    let mut shared = lens[0];
+    let mut m = 1usize;
+    while m < n {
+        let mut k = 0usize;
+        while k < shared && k < lens[m] && matches[0][k] == matches[m][k] {
+            k += 1;
+        }
+        shared = k;
+        m += 1;
+    }
+    if shared > word.len() {
+        let mut extra_i = word.len();
+        while extra_i < shared && *len < line.len() {
+            line[*len] = matches[0][extra_i];
+            *len += 1;
+            rt::write_bytes(&matches[0][extra_i..extra_i + 1]);
+            extra_i += 1;
+        }
+    }
+    if n == 1 {
+        if dirs[0] {
+            if *len < line.len() && (*len == 0 || line[*len - 1] != b'/') {
+                line[*len] = b'/';
+                *len += 1;
+                rt::print("/");
+            }
+        } else if *len < line.len() {
+            line[*len] = b' ';
+            *len += 1;
+            rt::print(" ");
+        }
+        return;
+    }
+    if again && shared <= word.len() {
+        rt::print("\n");
+        let mut p = 0usize;
+        while p < n {
+            rt::write_bytes(&matches[p][..lens[p]]);
+            if dirs[p] {
+                rt::print("/");
+            }
+            rt::print("  ");
+            p += 1;
+        }
+        rt::print("\n");
+        print_prompt(sh);
+        rt::write_bytes(&line[..*len]);
+    }
+}
+
+const HIST_MAX: usize = 24;
+const HIST_LEN: usize = 240;
+
+struct History {
+    items: [[u8; HIST_LEN]; HIST_MAX],
+    lens: [usize; HIST_MAX],
+    n: usize,
+}
+
+impl History {
+    fn new() -> History {
+        History {
+            items: [[0; HIST_LEN]; HIST_MAX],
+            lens: [0; HIST_MAX],
+            n: 0,
+        }
+    }
+
+    fn push(&mut self, line: &[u8]) {
+        if line.is_empty() {
+            return;
+        }
+        if self.n > 0 {
+            let last = self.n - 1;
+            if self.lens[last] == line.len() && &self.items[last][..line.len()] == line {
+                return;
+            }
+        }
+        if self.n == HIST_MAX {
+            let mut i = 1usize;
+            while i < HIST_MAX {
+                self.items[i - 1] = self.items[i];
+                self.lens[i - 1] = self.lens[i];
+                i += 1;
+            }
+            self.n -= 1;
+        }
+        let n = line.len().min(HIST_LEN);
+        self.items[self.n][..n].copy_from_slice(&line[..n]);
+        self.lens[self.n] = n;
+        self.n += 1;
+    }
+}
+
+fn replace_line(line: &mut [u8], len: &mut usize, text: &[u8]) {
+    while *len > 0 {
+        rt::print("\x08 \x08");
+        *len -= 1;
+    }
+    let n = text.len().min(line.len());
+    line[..n].copy_from_slice(&text[..n]);
+    *len = n;
+    rt::write_bytes(&line[..n]);
+}
+
+fn read_escape() -> u8 {
+    rt::sleep_ms(30);
+    let mut one = [0u8; 1];
+    if !rt::poll_key(&mut one) || one[0] != b'[' {
+        return 0;
+    }
+    if !rt::poll_key(&mut one) {
+        return 0;
+    }
+    one[0]
+}
+
+fn read_line_complete(sh: &Shell, buf: &mut [u8], hist: &mut History) -> i64 {
+    rt::raw_mode(true);
+    let mut line = [0u8; 512];
+    let mut len = 0usize;
+    let mut tab_pending = false;
+    let mut draft = [0u8; 512];
+    let mut draft_len = 0usize;
+    let mut browse = hist.n;
+    loop {
+        let mut b = [0u8; 1];
+        if rt::read_raw(&mut b) <= 0 {
+            rt::raw_mode(false);
+            return 0;
+        }
+        match b[0] {
+            b'\n' | b'\r' => {
+                rt::print("\n");
+                let n = len.min(buf.len().saturating_sub(1));
+                buf[..n].copy_from_slice(&line[..n]);
+                buf[n] = b'\n';
+                hist.push(&line[..len]);
+                rt::raw_mode(false);
+                return (n + 1) as i64;
+            }
+            0x1b => {
+                match read_escape() {
+                    b'A' => {
+                        if hist.n > 0 {
+                            if browse == hist.n {
+                                draft_len = len;
+                                draft[..len].copy_from_slice(&line[..len]);
+                                browse = hist.n - 1;
+                                replace_line(&mut line, &mut len, &hist.items[browse][..hist.lens[browse]]);
+                            } else if browse > 0 {
+                                browse -= 1;
+                                replace_line(&mut line, &mut len, &hist.items[browse][..hist.lens[browse]]);
+                            }
+                        }
+                    }
+                    b'B' => {
+                        if browse < hist.n {
+                            if browse + 1 < hist.n {
+                                browse += 1;
+                                replace_line(&mut line, &mut len, &hist.items[browse][..hist.lens[browse]]);
+                            } else {
+                                browse = hist.n;
+                                replace_line(&mut line, &mut len, &draft[..draft_len]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                tab_pending = false;
+            }
+            0x7f | 0x08 => {
+                if len > 0 {
+                    len -= 1;
+                    rt::print("\x08 \x08");
+                }
+                tab_pending = false;
+            }
+            0x03 => {
+                rt::print("^C\n");
+                rt::raw_mode(false);
+                return -4;
+            }
+            0x09 => {
+                sh_complete(sh, &mut line, &mut len, tab_pending);
+                tab_pending = true;
+            }
+            ch if (0x20..=0x7e).contains(&ch) => {
+                if len < line.len() {
+                    line[len] = ch;
+                    len += 1;
+                    rt::write_bytes(&[ch]);
+                }
+                tab_pending = false;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Expand and print PS1 like bash: \\u \\h \\w \\W \\$
 /// \\\\ and \\[ \\] (ignored), \\e escape. NO_COLOR strips
 /// ANSI sequences from the prompt.
@@ -3312,12 +3677,20 @@ fn main() {
     // bash-style PS1 prompt, piped/captured stdin gets none.
     let interactive = rt::isatty(0);
     let mut line = [0u8; 2048];
+    let mut hist = History::new();
     loop {
         if interactive {
             print_prompt(&sh);
         }
-        let n = rt::read_line(&mut line);
+        let n = if interactive {
+            read_line_complete(&sh, &mut line, &mut hist)
+        } else {
+            rt::read_line(&mut line)
+        };
         if n <= 0 {
+            if interactive && n < 0 {
+                continue;
+            }
             break;
         }
         let stdin = Buf::new();

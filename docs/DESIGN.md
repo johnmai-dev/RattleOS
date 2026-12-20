@@ -70,7 +70,7 @@ ABI; each program's asm stub only does entry, the `syscall`
 instruction, and foreign-to-native forwarding.
 
 Programs: `shell` (login shell + cube), `sh` (bash subset +
-coreutils equivalents), `pi` (interactive coding agent + TLS 1.3),
+coreutils equivalents), `agent` (interactive coding agent + TLS 1.3),
 `calc`, `hello`, `threads`, `bench`, `crash`, `execer`,
 `netping`, `nethttp` — all Rattle. They are not embedded in the
 kernel: `tools/mkinitramfs.py` packs them as `bin/<prog>` into a
@@ -94,7 +94,7 @@ Defined in `kernel/src/abi.rt`, mirrored in `user/rt/src/lib.rt`.
 
 `spawn_capture` merges child stdout+stderr into a kernel capture
 pipe (grandchildren inherit; 4 concurrent × 64 KiB) — this is
-what lets pi observe command output for its bash tool.
+what lets agent observe command output for its bash tool.
 `isatty` drives `--color=auto`, so captured
 output stays plain text.
 
@@ -108,7 +108,7 @@ return -38); runtime foreign symbols `exit`/`mprotect`/
 `pthread_*`; the argv/envp stack layout fabricated by the stubs;
 early-boot asm answering those slots before `main`.
 
-## pi, shell, TLS
+## agent, shell, TLS
 
 - `bin/sh` (~2,900 lines): `; && ||`, pipes, redirection,
   heredoc, quoting, `$VAR`/`${VAR}`/`$?`, `$(...)`, glob, and
@@ -118,23 +118,23 @@ early-boot asm answering those slots before `main`.
   capture. Unsupported syntax exits 2, unknown commands 127 —
   it does not pretend to be full bash (grep/sed patterns are
   literal, no control flow/functions/background).
-- `pi` reimplements the core of earendil-works/pi from scratch:
+- `agent` replicates the TUI and functional logic of [pi](https://github.com/earendil-works/pi):
   read/write/edit/bash plus grep/find/ls tools, a short system
   prompt (role, tools, guidelines, cwd), and the loop that runs
   tool calls and appends text tool results until a reply has no
-  tool calls. Sessions append to `pi-session.jsonl` (id/parentId
-  JSONL). Bare `pi` starts an interactive session and opens a
+  tool calls. Sessions append to `agent-session.jsonl` (id/parentId
+  JSONL). Bare `agent` starts an interactive session and opens a
   full-screen TUI (startup header, transcript, editor, footer).
-  That TUI is an in-progress Rattle port, not a finished upstream
-  pi interface. `pi <task>` runs one-shot. Mock and HTTPS
+  That TUI is an in-progress Rattle replica of the pi interface.
+  `agent <task>` runs one-shot. Mock and HTTPS
   (OpenAI-compatible) modes remain. Not implemented: extensions,
   compaction, session branching UI, multi-provider/streaming
   support.
-- TLS 1.3 client in the pi crate: single suite
+- TLS 1.3 client in the agent crate: single suite
   `TLS_CHACHA20_POLY1305_SHA256` + X25519 + HKDF-SHA256, all
   primitives from scratch, X.509 chain verification to 30 built-in
   roots (incl. GTS R1/R3/R4), no insecure mode (a ramfs `ca.pem` only adds a trust
-  anchor). It lives in the pi crate, not `rt`, because without
+  anchor). It lives in the agent crate, not `rt`, because without
   `std` there is no `String` and `Vec<Drop>` fails to link in
   `rt`; a minimal shim plus fixed-capacity lists are used.
 
@@ -146,7 +146,7 @@ in the initramfs. The current `shell` and `hello` are unproved;
 the previous proved ELFs remain in `proved/`. The kernel is unproved (67 open goals:
 raw-pointer/cast goals, 9 `UnsafeCell` statics needing
 hand-written separation-logic models, 22 unanswered function
-goals). Everything else (network, TLS, pi, sh, console) is
+goals). Everything else (network, TLS, agent, sh, console) is
 unproved. Re-running the pipeline (`tools/proved/`) needs a
 large-memory host — core theorem peaked at ~5.3 GiB RSS.
 
@@ -158,7 +158,7 @@ stub/         kernel asm machine boundary
 user/rt/      rattleos-rt user runtime (core+alloc)
 user/shell/   login shell and cube
 user/sh/      bash-subset shell
-user/pi/      coding agent and TLS 1.3
+user/agent/   coding agent and TLS 1.3
 user/*/       hello, bench, calc, and the other user programs
 proved/       proved ELFs and axioms
 licenses/     JetBrains Mono license (OFL)

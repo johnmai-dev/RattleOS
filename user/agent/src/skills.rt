@@ -1,0 +1,271 @@
+// Skill discovery for the RattleOS agent. Follows pi / Agent Skills:
+// a directory with SKILL.md, frontmatter name and description, and the
+// full instructions loaded only when the skill is used.
+#![dialect(Rust)]
+
+pub struct Skill {
+    pub name: [u8; 64],
+    pub name_len: usize,
+    pub desc: [u8; 240],
+    pub desc_len: usize,
+    pub path: [u8; 128],
+    pub path_len: usize,
+    pub hidden: bool,
+}
+
+pub struct Catalog {
+    pub items: [Skill; 8],
+    pub n: usize,
+}
+
+fn empty_skill() -> Skill {
+    Skill {
+        name: [0; 64],
+        name_len: 0,
+        desc: [0; 240],
+        desc_len: 0,
+        path: [0; 128],
+        path_len: 0,
+        hidden: false,
+    }
+}
+
+impl Catalog {
+    pub fn new() -> Catalog {
+        Catalog {
+            items: [
+                empty_skill(), empty_skill(), empty_skill(), empty_skill(),
+                empty_skill(), empty_skill(), empty_skill(), empty_skill(),
+            ],
+            n: 0,
+        }
+    }
+}
+
+fn read_file(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let fd = rt::open(as_str(path), rt::OPEN_READ);
+    if fd < 0 {
+        return None;
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = rt::read(fd, &mut chunk);
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n as usize]);
+        if out.len() > 16384 {
+            break;
+        }
+    }
+    rt::close(fd);
+    Some(out)
+}
+
+fn as_str(b: &[u8]) -> &str {
+    core::str::from_utf8(b).unwrap_or("")
+}
+
+fn starts_with(s: &[u8], prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && &s[..prefix.len()] == prefix
+}
+
+fn ends_with(s: &[u8], suffix: &[u8]) -> bool {
+    s.len() >= suffix.len() && &s[s.len() - suffix.len()..] == suffix
+}
+
+fn contains_dir(name: &[u8], dir: &[u8]) -> bool {
+    if starts_with(name, dir) {
+        return true;
+    }
+    let mut i = 0usize;
+    while i + dir.len() < name.len() {
+        if name[i] == b'/' && &name[i + 1..i + 1 + dir.len()] == dir {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn skill_path(name: &[u8]) -> bool {
+    if !ends_with(name, b"/SKILL.md") && name != b"SKILL.md" {
+        return false;
+    }
+    contains_dir(name, b"skills/")
+        || contains_dir(name, b".agents/skills/")
+        || contains_dir(name, b".pi/skills/")
+}
+
+fn trim(s: &[u8]) -> &[u8] {
+    let mut a = 0usize;
+    let mut b = s.len();
+    while a < b && (s[a] == b' ' || s[a] == b'\t' || s[a] == b'\r') {
+        a += 1;
+    }
+    while b > a && (s[b - 1] == b' ' || s[b - 1] == b'\t' || s[b - 1] == b'\r') {
+        b -= 1;
+    }
+    &s[a..b]
+}
+
+fn frontmatter_field(text: &[u8], key: &[u8], out: &mut [u8]) -> usize {
+    if !starts_with(text, b"---\n") && !starts_with(text, b"---\r\n") {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut line_start = 0usize;
+    let mut seen_open = false;
+    while i <= text.len() {
+        if i == text.len() || text[i] == b'\n' {
+            let line = trim(&text[line_start..i]);
+            if !seen_open {
+                if line == b"---" {
+                    seen_open = true;
+                }
+            } else if line == b"---" {
+                break;
+            } else if line.len() > key.len() && &line[..key.len()] == key && line[key.len()] == b':' {
+                let val = trim(&line[key.len() + 1..]);
+                let n = val.len().min(out.len());
+                out[..n].copy_from_slice(&val[..n]);
+                return n;
+            }
+            line_start = i + 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn already(cat: &Catalog, name: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < cat.n {
+        if cat.items[i].name_len == name.len() && &cat.items[i].name[..name.len()] == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn escape_xml(src: &[u8], out: &mut alloc::vec::Vec<u8>) {
+    let mut i = 0usize;
+    while i < src.len() {
+        match src[i] {
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'"' => out.extend_from_slice(b"&quot;"),
+            b'\'' => out.extend_from_slice(b"&apos;"),
+            ch => out.push(ch),
+        }
+        i += 1;
+    }
+}
+
+pub fn discover() -> Catalog {
+    let mut cat = Catalog::new();
+    let mut index = 0u64;
+    loop {
+        let mut entry = rt::ListEntry2::new();
+        if rt::list2(index, &mut entry) < 0 {
+            break;
+        }
+        index += 1;
+        let name = entry.name_str().as_bytes();
+        if entry.kind == 2 || !skill_path(name) {
+            continue;
+        }
+        let mut abs = [0u8; 128];
+        let mut abs_len = 0usize;
+        if name.first() != Some(&b'/') {
+            abs[0] = b'/';
+            abs_len = 1;
+        }
+        let take_name = name.len().min(abs.len() - abs_len);
+        abs[abs_len..abs_len + take_name].copy_from_slice(&name[..take_name]);
+        abs_len += take_name;
+        let Some(text) = read_file(&abs[..abs_len]) else { continue; };
+        let mut skill = empty_skill();
+        skill.name_len = frontmatter_field(&text, b"name", &mut skill.name);
+        skill.desc_len = frontmatter_field(&text, b"description", &mut skill.desc);
+        if skill.name_len == 0 || skill.desc_len == 0 {
+            continue;
+        }
+        let mut flag = [0u8; 16];
+        let fl = frontmatter_field(&text, b"disable-model-invocation", &mut flag);
+        skill.hidden = fl > 0 && (&flag[..fl] == b"true" || &flag[..fl] == b"yes");
+        if already(&cat, &skill.name[..skill.name_len]) {
+            continue;
+        }
+        let mut n = 0usize;
+        if name.first() != Some(&b'/') {
+            skill.path[0] = b'/';
+            n = 1;
+        }
+        let take = name.len().min(skill.path.len() - n);
+        skill.path[n..n + take].copy_from_slice(&name[..take]);
+        skill.path_len = n + take;
+        if cat.n < cat.items.len() {
+            cat.items[cat.n] = skill;
+            cat.n += 1;
+        }
+    }
+    cat
+}
+
+pub fn append_prompt(cat: &Catalog, out: &mut alloc::vec::Vec<u8>) {
+    let mut visible = 0usize;
+    let mut i = 0usize;
+    while i < cat.n {
+        if !cat.items[i].hidden {
+            visible += 1;
+        }
+        i += 1;
+    }
+    if visible == 0 {
+        return;
+    }
+    out.extend_from_slice(b"\n\nThe following skills provide specialized instructions for specific tasks.\n");
+    out.extend_from_slice(b"Use the read tool to load a skill's file when the task matches its description.\n");
+    out.extend_from_slice(b"Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n");
+    out.extend_from_slice(b"<available_skills>\n");
+    i = 0;
+    while i < cat.n {
+        let s = &cat.items[i];
+        if !s.hidden {
+            out.extend_from_slice(b"  <skill>\n    <name>");
+            escape_xml(&s.name[..s.name_len], out);
+            out.extend_from_slice(b"</name>\n    <description>");
+            escape_xml(&s.desc[..s.desc_len], out);
+            out.extend_from_slice(b"</description>\n    <location>");
+            escape_xml(&s.path[..s.path_len], out);
+            out.extend_from_slice(b"</location>\n  </skill>\n");
+        }
+        i += 1;
+    }
+    out.extend_from_slice(b"</available_skills>");
+}
+
+pub fn load(cat: &Catalog, name: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let mut i = 0usize;
+    while i < cat.n {
+        let s = &cat.items[i];
+        if s.name_len == name.len() && &s.name[..name.len()] == name {
+            if let Some(text) = read_file(&s.path[..s.path_len]) {
+                out.extend_from_slice(b"Skill ");
+                out.extend_from_slice(name);
+                out.extend_from_slice(b" from ");
+                out.extend_from_slice(&s.path[..s.path_len]);
+                out.extend_from_slice(b":\n");
+                out.extend_from_slice(&text);
+                return true;
+            }
+            return false;
+        }
+        i += 1;
+    }
+    false
+}

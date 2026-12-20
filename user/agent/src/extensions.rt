@@ -1,0 +1,171 @@
+// Extension registry for the RattleOS agent. JavaScript extension files
+// call registerCommand() and registerTool() while they load, matching
+// the pi extension entry points that add slash commands and tools.
+#![dialect(Rust)]
+
+fn db_path() -> &'static str {
+    "extensions.db"
+}
+
+fn read_db() -> alloc::vec::Vec<u8> {
+    let fd = rt::open(db_path(), rt::OPEN_READ);
+    if fd < 0 {
+        return alloc::vec::Vec::new();
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = rt::read(fd, &mut chunk);
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n as usize]);
+    }
+    rt::close(fd);
+    out
+}
+
+fn append_db(kind: &[u8], name: &[u8], body: &[u8]) {
+    let mut data = read_db();
+    data.extend_from_slice(kind);
+    data.push(b' ');
+    data.extend_from_slice(name);
+    data.push(b' ');
+    data.extend_from_slice(body);
+    data.push(b'\n');
+    let fd = rt::open(db_path(), rt::OPEN_WRITE);
+    if fd >= 0 {
+        let _ = rt::write(fd, &data);
+        rt::close(fd);
+    }
+}
+
+fn lookup(kind: &[u8], name: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let data = read_db();
+    let mut i = 0usize;
+    let mut found = false;
+    while i < data.len() {
+        let start = i;
+        while i < data.len() && data[i] != b'\n' {
+            i += 1;
+        }
+        let line = &data[start..i];
+        if line.len() > kind.len() + 1 + name.len()
+            && &line[..kind.len()] == kind
+            && line[kind.len()] == b' '
+            && &line[kind.len() + 1..kind.len() + 1 + name.len()] == name
+            && line[kind.len() + 1 + name.len()] == b' '
+        {
+            out.clear();
+            out.extend_from_slice(&line[kind.len() + 2 + name.len()..]);
+            found = true;
+        }
+        if i < data.len() {
+            i += 1;
+        }
+    }
+    found
+}
+
+pub fn add_command(name: &[u8], body: &[u8]) {
+    append_db(b"cmd", name, body);
+}
+
+pub fn add_tool(name: &[u8], body: &[u8]) {
+    append_db(b"tool", name, body);
+}
+
+pub fn command_body(name: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    lookup(b"cmd", name, out)
+}
+
+pub fn tool_body(name: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    lookup(b"tool", name, out)
+}
+
+pub fn append_tools_json(out: &mut alloc::vec::Vec<u8>) {
+    let data = read_db();
+    let mut i = 0usize;
+    while i < data.len() {
+        let start = i;
+        while i < data.len() && data[i] != b'\n' {
+            i += 1;
+        }
+        let line = &data[start..i];
+        if line.len() > 5 && &line[..5] == b"tool " {
+            let mut n = 5usize;
+            while n < line.len() && line[n] != b' ' {
+                n += 1;
+            }
+            out.extend_from_slice(b",{\"type\":\"function\",\"function\":{\"name\":\"");
+            out.extend_from_slice(&line[5..n]);
+            out.extend_from_slice(b"\",\"description\":\"Extension tool\",\"parameters\":{\"type\":\"object\"}}}");
+        }
+        if i < data.len() {
+            i += 1;
+        }
+    }
+}
+
+fn read_file(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let fd = rt::open(core::str::from_utf8(path).unwrap_or(""), rt::OPEN_READ);
+    if fd < 0 {
+        return None;
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = rt::read(fd, &mut chunk);
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n as usize]);
+        if out.len() > 8192 {
+            break;
+        }
+    }
+    rt::close(fd);
+    Some(out)
+}
+
+fn is_extension(name: &[u8]) -> bool {
+    let js = name.len() >= 3 && &name[name.len() - 3..] == b".js";
+    if !js {
+        return false;
+    }
+    name.starts_with(b"extensions/")
+        || name.starts_with(b"work/extensions/")
+        || name.starts_with(b".pi/extensions/")
+        || name.starts_with(b"work/.pi/extensions/")
+}
+
+pub fn load_all(cfg: &crate::Config, hub: &mut crate::mcp::Hub) {
+    let fd = rt::open(db_path(), rt::OPEN_WRITE);
+    if fd >= 0 {
+        rt::close(fd);
+    }
+    let mut index = 0u64;
+    loop {
+        let mut entry = rt::ListEntry2::new();
+        if rt::list2(index, &mut entry) < 0 {
+            break;
+        }
+        index += 1;
+        let name = entry.name_str().as_bytes();
+        if entry.kind == 2 || !is_extension(name) {
+            continue;
+        }
+        let mut abs = [0u8; 128];
+        let mut n = 0usize;
+        if name.first() != Some(&b'/') {
+            abs[0] = b'/';
+            n = 1;
+        }
+        let take = name.len().min(abs.len() - n);
+        abs[n..n + take].copy_from_slice(&name[..take]);
+        n += take;
+        if let Some(src) = read_file(&abs[..n]) {
+            let _ = crate::codemode::run(cfg, hub, &src);
+        }
+    }
+}

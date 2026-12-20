@@ -15,6 +15,9 @@ __pycache__/
 tests/*.log
 tests/*.ppm
 
+# downloaded Homebrew bottles used to pack the Mac app
+macos/.qemu-bottles/
+
 # local handoff records (not part of the public repo)
 HANDOFF.md
 PROGRESS.md

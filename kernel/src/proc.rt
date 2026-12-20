@@ -40,7 +40,7 @@ struct Mapping {
 
 #[derive(Clone, Copy)]
 pub struct Fd {
-    pub kind: u8, // 0 none, 1 console, 2 file, 3 capture pipe (file_idx = capture id)
+    pub kind: u8, // 0 none, 1 console, 2 file, 3 capture pipe, 4 byte pipe
     pub file_idx: i32,
     pub pos: u64,
     pub writable: bool,
@@ -115,7 +115,7 @@ pub fn find_by_pid(pid: i32) -> Option<usize> {
 
 // ---------------- program files ----------------
 // User programs are real files in the ramfs (unpacked from the
-// initramfs module at boot): /bin/hello, /bin/pi, ... Spawn/exec
+// initramfs module at boot): /bin/hello, /bin/agent, ... Spawn/exec
 // resolve a name like a shell: a name containing '/' is a path
 // (absolute or relative to the caller's cwd); a bare name is
 // looked up in /bin (PATH).
@@ -698,6 +698,7 @@ pub fn exit_process(pid: i32, code: i32) {
         }
         procs()[idx].state = ProcState::Zombie;
         procs()[idx].exit_code = code;
+        pipe_close_all(idx);
     }
     sched::kill_process_tasks(pid, code);
 }
@@ -760,6 +761,7 @@ pub fn collect_child(ppid: i32, pid: i32) -> Option<i32> {
     // If we are running under the child's CR3 (should not happen:
     // the waiter is the parent), switch back first.
     free_all_mappings(&mut procs()[idx]);
+    pipe_close_all(idx);
     procs()[idx] = Process::new();
     Some(code)
 }
@@ -802,14 +804,28 @@ pub fn fd_set_pos(idx: usize, fd: i64, pos: u64) {
 }
 
 pub fn fd_close(idx: usize, fd: i64) -> bool {
-    if fd < 3 || fd as usize >= MAX_FD {
+    if fd < 0 || fd as usize >= MAX_FD {
+        return false;
+    }
+    if fd < 3 && procs()[idx].fds[fd as usize].kind != 4 {
         return false;
     }
     if procs()[idx].fds[fd as usize].kind == 0 {
         return false;
     }
+    let closed = procs()[idx].fds[fd as usize];
     procs()[idx].fds[fd as usize].kind = 0;
+    if closed.kind == 4 {
+        pipe_drop(closed.file_idx, closed.writable);
+    }
     true
+}
+
+pub fn fd_kind(idx: usize, fd: i64) -> u8 {
+    if fd < 0 || fd as usize >= MAX_FD {
+        return 0;
+    }
+    procs()[idx].fds[fd as usize].kind
 }
 
 // ---------------- keys ----------------
@@ -843,7 +859,7 @@ pub fn proc_name(idx: usize) -> [u8; 24] {
 // ---------------- capture pipes ----------------
 // Kernel buffers holding a captured child's merged stdout+stderr.
 // Four concurrent captures, 64 KiB each; writes beyond the cap are
-// counted in `total` but dropped (the pi tool-result template
+// counted in `total` but dropped (the agent tool-result template
 // elides long output anyway).
 pub const MAX_CAPTURES: usize = 4;
 pub const CAPTURE_CAP: usize = 65536;
@@ -967,4 +983,149 @@ pub fn set_cwd(idx: usize, cwd: &[u8]) {
     let n = cwd.len().min(127);
     p.cwd[..n].copy_from_slice(&cwd[..n]);
     p.cwd_len = n;
+}
+
+// ---------------- byte pipes ----------------
+const MAX_PIPES: usize = 8;
+const PIPE_CAP: usize = 8192;
+
+#[derive(Clone, Copy)]
+struct Pipe {
+    used: bool,
+    readers: u8,
+    writers: u8,
+    len: usize,
+    data: [u8; PIPE_CAP],
+}
+impl Pipe {
+    const fn new() -> Pipe {
+        Pipe { used: false, readers: 0, writers: 0, len: 0, data: [0; PIPE_CAP] }
+    }
+}
+struct PipeCell(UnsafeCell<[Pipe; MAX_PIPES]>);
+unsafe impl Sync for PipeCell {}
+static PIPES: PipeCell = PipeCell(UnsafeCell::new([Pipe::new(); MAX_PIPES]));
+
+fn pipes() -> &'static mut [Pipe; MAX_PIPES] {
+    unsafe { &mut *PIPES.0.get() }
+}
+
+fn pipe_drop(id: i32, writable: bool) {
+    if id < 0 || id as usize >= MAX_PIPES {
+        return;
+    }
+    let p = &mut pipes()[id as usize];
+    if !p.used {
+        return;
+    }
+    if writable {
+        p.writers = p.writers.saturating_sub(1);
+    } else {
+        p.readers = p.readers.saturating_sub(1);
+    }
+    if p.readers == 0 && p.writers == 0 {
+        *p = Pipe::new();
+    }
+}
+
+fn pipe_close_all(idx: usize) {
+    let mut fd = 0usize;
+    while fd < MAX_FD {
+        if procs()[idx].fds[fd].kind == 4 {
+            let closed = procs()[idx].fds[fd];
+            procs()[idx].fds[fd].kind = 0;
+            pipe_drop(closed.file_idx, closed.writable);
+        }
+        fd += 1;
+    }
+}
+
+fn fd_slot(idx: usize) -> Option<usize> {
+    let p = &procs()[idx];
+    let mut i = 3usize;
+    while i < MAX_FD {
+        if p.fds[i].kind == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn pipe_create(idx: usize) -> Option<(i64, i64)> {
+    let mut id = None;
+    let mut i = 0usize;
+    while i < MAX_PIPES {
+        if !pipes()[i].used {
+            id = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let id = id?;
+    let rfd = fd_slot(idx)?;
+    procs()[idx].fds[rfd] = Fd { kind: 4, file_idx: id as i32, pos: 0, writable: false };
+    let wfd = fd_slot(idx)?;
+    procs()[idx].fds[wfd] = Fd { kind: 4, file_idx: id as i32, pos: 0, writable: true };
+    pipes()[id].used = true;
+    pipes()[id].readers = 1;
+    pipes()[id].writers = 1;
+    pipes()[id].len = 0;
+    Some((rfd as i64, wfd as i64))
+}
+
+pub fn pipe_read(id: i32, out: &mut [u8]) -> i64 {
+    if id < 0 || id as usize >= MAX_PIPES || !pipes()[id as usize].used {
+        return -9;
+    }
+    let p = &mut pipes()[id as usize];
+    if p.len == 0 {
+        return if p.writers == 0 { 0 } else { -11 };
+    }
+    let n = out.len().min(p.len);
+    out[..n].copy_from_slice(&p.data[..n]);
+    let mut i = 0usize;
+    while i + n < p.len {
+        p.data[i] = p.data[i + n];
+        i += 1;
+    }
+    p.len -= n;
+    n as i64
+}
+
+pub fn pipe_write(id: i32, bytes: &[u8]) -> i64 {
+    if id < 0 || id as usize >= MAX_PIPES || !pipes()[id as usize].used {
+        return -9;
+    }
+    let p = &mut pipes()[id as usize];
+    if p.readers == 0 {
+        return -9;
+    }
+    let room = PIPE_CAP - p.len;
+    if room == 0 {
+        return -11;
+    }
+    let n = bytes.len().min(room);
+    p.data[p.len..p.len + n].copy_from_slice(&bytes[..n]);
+    p.len += n;
+    n as i64
+}
+
+pub fn spawn_io(name: &[u8], arg: &[u8], ppid: i32, stdin_fd: i64, stdout_fd: i64) -> Option<i32> {
+    let parent = find_by_pid(ppid)?;
+    // stdin_fd is the parent's write end; the child reads that pipe.
+    // stdout_fd is the parent's read end; the child writes that pipe.
+    let inn = fd_get(parent, stdin_fd)?;
+    let out = fd_get(parent, stdout_fd)?;
+    if inn.kind != 4 || out.kind != 4 || !inn.writable || out.writable {
+        return None;
+    }
+    let pid = spawn(name, arg, ppid)?;
+    let child = find_by_pid(pid)?;
+    procs()[child].fds[0] = Fd { kind: 4, file_idx: inn.file_idx, pos: 0, writable: false };
+    procs()[child].fds[1] = Fd { kind: 4, file_idx: out.file_idx, pos: 0, writable: true };
+    procs()[child].fds[2] = Fd { kind: 4, file_idx: out.file_idx, pos: 0, writable: true };
+    pipes()[inn.file_idx as usize].readers += 1;
+    pipes()[out.file_idx as usize].writers += 2;
+    Some(pid)
 }

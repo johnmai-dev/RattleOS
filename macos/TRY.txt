@@ -1,13 +1,12 @@
 TryRattleOS
 
-1. Install QEMU if needed:
-   brew install qemu
-2. Unzip TryRattleOS-mac.zip.
+1. Unzip TryRattleOS-mac.zip.
+2. In Terminal, enter the unzipped folder and clear the download quarantine:
+   xattr -c ./TryRattleOS.app
 3. Open TryRattleOS.app.
-   If macOS blocks it, right-click the app and choose Open.
 4. A QEMU window opens and boots RattleOS.
 
-RattleOS is x86-64. Apple Silicon Macs run it through QEMU emulation.
-Intel Macs use the same app.
+QEMU is already inside the app. Apple Silicon Macs with macOS 15 or newer can open it directly.
+RattleOS is x86-64, so the Mac runs it through QEMU emulation.
 
 This download does not contain a DeepSeek API key.
