@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 python3 tools/wrap32.py build/kernel.elf build/kernel32.elf
 exec qemu-system-x86_64 -m 512 -cpu max \
-  -vga none -device VGA,rombar=0 \
+  -vga std \
   -kernel build/kernel32.elf -initrd build/initramfs.tar \
   -serial stdio \
   -netdev user,id=n0 -device e1000,netdev=n0 \

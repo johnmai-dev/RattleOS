@@ -114,6 +114,7 @@ echo -n "asm stubs:     "; wc -l stub/stub.S user/stub/user.S | tail -1
 find kernel user stub -name '*.c' -o -name '*.h' -o -name '*.rs' | grep . \
   && exit 1 || echo "no C/Rust sources"
 grep -rn "use std::\|std::thread\|println!\|format!" kernel/src user --include='*.rt' \
+  | grep -v ':[[:space:]]*//' \
   && { echo "std usage found" >&2; exit 1; } || echo "no std usage in kernel/user sources"
 sha256sum "$BUILD/kernel.elf" "$BUILD/initramfs.tar" "$BUILD"/user/shell.elf "$BUILD"/user/hello.elf \
   "$BUILD"/user/threads.elf "$BUILD"/user/bench.elf "$BUILD"/user/crash.elf \

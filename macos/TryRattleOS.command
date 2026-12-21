@@ -3,7 +3,9 @@
 # then falls back to kernel images in the same folder.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-if [[ -x "$here/TryRattleOS.app/Contents/MacOS/TryRattleOS" ]]; then
-  exec "$here/TryRattleOS.app/Contents/MacOS/TryRattleOS"
-fi
+for app in "$here"/*.app; do
+  if [[ -x "$app/Contents/MacOS/TryRattleOS" ]]; then
+    exec "$app/Contents/MacOS/TryRattleOS"
+  fi
+done
 exec "$here/TryRattleOS"

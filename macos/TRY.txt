@@ -1,10 +1,15 @@
 TryRattleOS
 
-1. Unzip TryRattleOS-mac.zip.
+There are two downloads: the server version and the desktop version.
+
+1. Unzip the download.
 2. In Terminal, enter the unzipped folder and clear the download quarantine:
-   xattr -cr ./TryRattleOS.app
-3. Open TryRattleOS.app.
+   xattr -cr ./*.app
+3. Open the app.
 4. A QEMU window opens and boots RattleOS.
+
+The server version opens the console shell.
+The desktop version opens the graphical desktop.
 
 Apple Silicon Macs with macOS 15 or newer can open it directly.
 RattleOS is x86-64, so the Mac runs it through QEMU emulation.

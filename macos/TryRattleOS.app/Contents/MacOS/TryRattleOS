@@ -61,16 +61,33 @@ if ! "$qemu" -display help 2>/dev/null | grep -q cocoa; then
   display_args=(-display default)
 fi
 
+mode=server
+if [[ -f "$resources/mode" ]]; then
+  mode="$(tr -d '[:space:]' < "$resources/mode")"
+fi
+boot_args=()
+guest_name=TryRattleOS
+if [[ "$mode" == desktop ]]; then
+  boot_args+=(-append desktop)
+  guest_name="TryRattleOS Desktop"
+elif [[ "$mode" == server ]]; then
+  guest_name="TryRattleOS Server"
+else
+  alert "This TryRattleOS download has an unknown mode."
+  exit 1
+fi
+
 # RattleOS is x86-64. Apple Silicon Macs run it through QEMU emulation.
+# Server keeps the console shell. Desktop passes -append desktop.
 exec "$qemu" \
-  -name TryRattleOS \
+  -name "$guest_name" \
   "${qemu_args[@]}" \
   -m 512 \
   -cpu max \
-  -vga none \
-  -device VGA,rombar=0 \
+  -vga std \
   -kernel "$kernel" \
   -initrd "$initrd" \
+  "${boot_args[@]}" \
   "${display_args[@]}" \
   -netdev user,id=n0 \
   -device e1000,netdev=n0

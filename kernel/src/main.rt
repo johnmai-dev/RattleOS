@@ -28,6 +28,47 @@ mod shm;
 #[global_allocator]
 static HEAP: heap::Heap = heap::Heap;
 
+fn want_desktop() -> bool {
+    let info = prim::mb_info();
+    if info == 0 || prim::mb_magic() != 0x2badb002 {
+        return false;
+    }
+    unsafe {
+        let flags = prim::mmio_read32(info);
+        if flags & 4 == 0 {
+            return false;
+        }
+        let ptr = prim::mmio_read32(info + 16) as u64;
+        if ptr == 0 {
+            return false;
+        }
+        let mut i = 0u64;
+        while i < 256 {
+            let b = prim::mmio_read8(ptr + i);
+            if b == 0 {
+                break;
+            }
+            let start = i == 0 || prim::mmio_read8(ptr + i - 1) == b' ';
+            if start
+                && prim::mmio_read8(ptr + i) == b'd'
+                && prim::mmio_read8(ptr + i + 1) == b'e'
+                && prim::mmio_read8(ptr + i + 2) == b's'
+                && prim::mmio_read8(ptr + i + 3) == b'k'
+                && prim::mmio_read8(ptr + i + 4) == b't'
+                && prim::mmio_read8(ptr + i + 5) == b'o'
+                && prim::mmio_read8(ptr + i + 6) == b'p'
+            {
+                let end = prim::mmio_read8(ptr + i + 7);
+                if end == 0 || end == b' ' {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
 fn main() {
     // Interrupts are off and no IDT exists until here. The runtime has
     // already made compatibility-slot syscalls and pthread_key calls
@@ -61,10 +102,16 @@ fn main() {
     if !gfx::gpu_ready() {
         console::boot_animation();
     }
-    // Graphical boot enters the desktop. A machine with no display
-    // still gets the serial shell.
+    // Server boot keeps the console shell. Desktop boot is explicit:
+    // QEMU -append desktop, and only when a display is present.
     // ppid 1 = kernel main.
-    let init = if gfx::gpu_ready() || gfx::vbe_present() {
+    let desktop = want_desktop() && (gfx::gpu_ready() || gfx::vbe_present());
+    if desktop {
+        console::kprint("RattleOS: boot desktop\n");
+    } else {
+        console::kprint("RattleOS: boot server\n");
+    }
+    let init = if desktop {
         b"/bin/desktop" as &[u8]
     } else {
         b"/bin/shell" as &[u8]

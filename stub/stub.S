@@ -33,8 +33,8 @@
     .section .multiboot, "a"
     .balign 4
     .long 0x1BADB002          /* magic */
-    .long 0x00000003          /* flags: page-align modules, memory info */
-    .long -(0x1BADB002 + 0x3) /* checksum */
+    .long 0x00000007          /* flags: page-align modules, memory info, cmdline */
+    .long -(0x1BADB002 + 0x7) /* checksum */
 
 /* ---------------- 32-bit entry ---------------- */
     .section .text32, "ax"

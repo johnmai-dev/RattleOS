@@ -12,18 +12,31 @@ A from-scratch operating system, written in Rattle.
 
 > <small>Research preview. Contributions of any kind are welcome.</small>
 
+![RattleOS server](tests/screenshot.png)
+
 ![RattleOS desktop](tests/desktop.png)
 
 RattleOS is an x86-64 operating system written in [Rattle](https://github.com/anthropics/rattle). It boots in QEMU with an initramfs. Research preview.
 
 ## Quick start
 
-Download `TryRattleOS-mac.zip` from the [v0.1.1 release](https://github.com/johnmai-dev/RattleOS/releases/tag/v0.1.1). Unzip it, run `xattr -cr ./TryRattleOS.app`, then open `TryRattleOS.app`.
+The [v0.1.2 release](https://github.com/johnmai-dev/RattleOS/releases/tag/v0.1.2) has two Mac downloads. The server version opens the console shell. The desktop version opens the graphical desktop.
 
-You can also boot with QEMU:
+- Server: `TryRattleOS-server-mac.zip`
+- Desktop: `TryRattleOS-desktop-mac.zip`
+
+Unzip one of them, run `xattr -cr ./*.app`, then open the app.
+
+You can also boot with QEMU. Server:
 
 ```bash
-qemu-system-x86_64 -m 512 -cpu max -vga none -device VGA,rombar=0 -kernel kernel32.elf -initrd initramfs.tar -serial stdio
+qemu-system-x86_64 -m 512 -cpu max -vga std -kernel kernel32.elf -initrd initramfs.tar -serial stdio
+```
+
+Desktop:
+
+```bash
+qemu-system-x86_64 -m 512 -cpu max -vga std -kernel kernel32.elf -initrd initramfs.tar -append desktop
 ```
 
 Try `help`, `ls /bin`, `hello`, `cube`, `agent`, `ping`, `curl`.
