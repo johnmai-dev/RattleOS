@@ -1,0 +1,249 @@
+// calculator: RattleOS four-function calculator.
+#![dialect(Rust)]
+
+mod ui;
+mod draw;
+mod big;
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+struct Calc {
+    acc: i64,
+    cur: i64,
+    op: u8,
+    fresh: bool,
+    shown: [u8; 20],
+    shown_len: usize,
+}
+
+fn show(c: &mut Calc, v: i64) {
+    let mut n = v;
+    let neg = n < 0;
+    if neg {
+        n = -n;
+    }
+    let mut tmp = [0u8; 20];
+    let mut t = 0usize;
+    if n == 0 {
+        tmp[0] = b'0';
+        t = 1;
+    } else {
+        while n > 0 && t < 18 {
+            tmp[t] = b'0' + (n % 10) as u8;
+            n /= 10;
+            t += 1;
+        }
+    }
+    c.shown_len = 0;
+    if neg {
+        c.shown[0] = b'-';
+        c.shown_len = 1;
+    }
+    while t > 0 {
+        t -= 1;
+        c.shown[c.shown_len] = tmp[t];
+        c.shown_len += 1;
+    }
+}
+
+fn apply(c: &mut Calc) {
+    let r = match c.op {
+        b'+' => c.acc + c.cur,
+        b'-' => c.acc - c.cur,
+        b'*' => c.acc * c.cur,
+        b'/' => {
+            if c.cur == 0 {
+                0
+            } else {
+                c.acc / c.cur
+            }
+        }
+        _ => c.cur,
+    };
+    c.acc = r;
+    c.cur = r;
+    c.op = 0;
+    c.fresh = true;
+    show(c, r);
+}
+
+fn digit(c: &mut Calc, d: i64) {
+    if c.fresh {
+        c.cur = 0;
+        c.fresh = false;
+    }
+    if c.cur < 100_000_000 {
+        c.cur = c.cur * 10 + d;
+    }
+    show(c, c.cur);
+}
+
+fn press(c: &mut Calc, key: u8) {
+    if key >= b'0' && key <= b'9' {
+        digit(c, (key - b'0') as i64);
+    } else if key == b'C' || key == b'c' {
+        c.acc = 0;
+        c.cur = 0;
+        c.op = 0;
+        c.fresh = true;
+        show(c, 0);
+    } else if key == b'=' || key == b'\n' {
+        apply(c);
+    } else if key == b'+' || key == b'-' || key == b'*' || key == b'/' {
+        if c.op != 0 && !c.fresh {
+            apply(c);
+        } else {
+            c.acc = c.cur;
+        }
+        c.op = key;
+        c.fresh = true;
+    }
+}
+
+const KEYS: [&[u8]; 16] = [
+    b"7", b"8", b"9", b"/",
+    b"4", b"5", b"6", b"*",
+    b"1", b"2", b"3", b"-",
+    b"C", b"0", b"=", b"+",
+];
+
+fn key_geom(i: usize) -> (i32, i32, i32, i32) {
+    let col = (i % 4) as i32;
+    let row = (i / 4) as i32;
+    (16 + col * 68, 96 + row * 58, 60, 50)
+}
+
+fn key_at(x: i32, y: i32) -> Option<u8> {
+    let mut i = 0usize;
+    while i < 16 {
+        let (kx, ky, kw, kh) = key_geom(i);
+        if draw::hit(x, y, kx, ky, kw, kh) {
+            return Some(KEYS[i][0]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn big_index(ch: u8) -> Option<usize> {
+    let mut i = 0usize;
+    while i < big::N {
+        if big::CH[i] == ch {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn big_width(bytes: &[u8]) -> i32 {
+    let mut w = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(g) = big_index(bytes[i]) {
+            w += big::ADV[g] as i32;
+        } else if bytes[i] == b'-' {
+            w += 16;
+        }
+        i += 1;
+    }
+    w
+}
+
+fn big_text(s: &draw::Surf, x: i32, y: i32, bytes: &[u8], color: u32) {
+    let mut cx = x;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'-' {
+            draw::fill(s, cx + 2, y + 22, 12, 3, color);
+            cx += 16;
+        } else if let Some(g) = big_index(bytes[i]) {
+            let gw = big::GW[g] as i32;
+            let gh = big::GH[g] as i32;
+            let ox = big::OX[g] as i32;
+            let oy = big::OY[g] as i32;
+            let off = big::OFF[g] as usize;
+            let mut row = 0i32;
+            while row < gh {
+                let mut col = 0i32;
+                while col < gw {
+                    let a = big::BITS[off + (row * gw + col) as usize] as u32;
+                    if a != 0 {
+                        draw::pixel(s, cx + ox + col, y + oy + row, color);
+                    }
+                    col += 1;
+                }
+                row += 1;
+            }
+            cx += big::ADV[g] as i32;
+        }
+        i += 1;
+    }
+}
+
+fn draw_calc(c: &Calc, s: &draw::Surf) {
+    draw::fill(s, 0, 0, s.w, s.h, draw::BG);
+    draw::fill_round(s, 16, 16, s.w - 32, 64, 12, draw::INSET);
+    draw::stroke_round(s, 16, 16, s.w - 32, 64, 12, draw::LINE);
+    let tw = big_width(&c.shown[..c.shown_len]);
+    big_text(s, s.w - 28 - tw, 24, &c.shown[..c.shown_len], draw::CREAM);
+    let mut i = 0usize;
+    while i < 16 {
+        let (kx, ky, kw, kh) = key_geom(i);
+        let label = KEYS[i];
+        let op = label[0] == b'+' || label[0] == b'-' || label[0] == b'*' || label[0] == b'/' || label[0] == b'=' || label[0] == b'C';
+        let bg = if label[0] == b'=' {
+            draw::CLAY
+        } else if op {
+            draw::SELECT
+        } else {
+            draw::CARD
+        };
+        draw::fill_round(s, kx, ky, kw, kh, 10, bg);
+        let lw = draw::width(label);
+        let fg = if label[0] == b'=' { draw::BG } else { draw::CREAM };
+        // Digits sit on the key center; * and - have a different ink box.
+        let mut ly = ky + 17;
+        if label[0] == b'*' {
+            ly += 3;
+        } else if label[0] == b'-' {
+            ly -= 2;
+        }
+        draw::text(s, kx + (kw - lw) / 2, ly, label, fg);
+        i += 1;
+    }
+}
+
+fn main() {
+    let mut c = Calc {
+        acc: 0,
+        cur: 0,
+        op: 0,
+        fresh: true,
+        shown: [0; 20],
+        shown_len: 1,
+    };
+    show(&mut c, 0);
+    let Some(win) = rt::win_create("Calculator", 300, 336) else {
+        rt::exit(1);
+    };
+    let surf = draw::Surf { addr: win.pixels, pitch: win.pitch, w: win.w as i32, h: win.h as i32 };
+    loop {
+        while let Some(ev) = rt::win_event(win.id) {
+            if ev.kind == 5 {
+                rt::win_close(win.id);
+                rt::exit(0);
+            } else if ev.kind == 3 {
+                if let Some(k) = key_at(ev.a, ev.b) {
+                    press(&mut c, k);
+                }
+            } else if ev.kind == 1 {
+                press(&mut c, ev.a as u8);
+            }
+        }
+        draw_calc(&c, &surf);
+        rt::win_present(win.id);
+        rt::sleep_ms(16);
+    }
+}

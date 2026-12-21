@@ -286,6 +286,7 @@ pub fn show_rgb(w: usize, h: usize, rgb: &[u8]) {
         }
         y += 1;
     }
+    rt::fb_present();
     rt::raw_mode(true);
     let start = rt::time_ms();
     let mut key = [0u8; 1];

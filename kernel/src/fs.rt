@@ -11,9 +11,9 @@ use core::cell::UnsafeCell;
 
 use crate::prim;
 
-pub const MAX_FILES: usize = 64;
+pub const MAX_FILES: usize = 2048;
 pub const MAX_NAME: usize = 127;
-pub const MAX_FILE_LEN: usize = 2 * 1024 * 1024;
+pub const MAX_FILE_LEN: usize = 16 * 1024 * 1024;
 
 pub const KIND_FILE: u8 = 0;
 pub const KIND_DIR: u8 = 1;

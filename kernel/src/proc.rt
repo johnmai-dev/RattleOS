@@ -21,7 +21,7 @@ const PAGE: u64 = 4096;
 pub const MAX_PROC: usize = 32;
 const MAX_MAPPINGS: usize = 256;
 const MAX_FREE_VA: usize = 128;
-const MAX_FD: usize = 16;
+const MAX_FD: usize = 64;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum ProcState {
@@ -416,10 +416,39 @@ pub fn map_fixed(idx: usize, va: u64, len: u64) -> Option<u64> {
 }
 
 pub fn map_device(idx: usize, va: u64, phys: u64, len: u64) -> Option<()> {
+    map_shared(idx, va, phys, len, 0x10) // PCD: device framebuffer
+}
+
+/// Map guest RAM that the GPU also owns. Cached, and not freed with the process mapping.
+pub fn map_ram(idx: usize, va: u64, phys: u64, len: u64) -> Option<()> {
+    map_shared(idx, va, phys, len, 0)
+}
+
+/// Map kernel-owned pages into a process at a fresh user VA.
+pub fn map_shared_alloc(idx: usize, phys: u64, len: u64) -> Option<u64> {
+    let need = (len + PAGE - 1) / PAGE * PAGE;
+    let va = {
+        let p = &mut procs()[idx];
+        va_take(p, need)?
+    };
+    if map_ram(idx, va, phys, need).is_none() {
+        let p = &mut procs()[idx];
+        va_give(p, va, need);
+        return None;
+    }
+    Some(va)
+}
+
+/// Unmap a shared window buffer. The physical pages stay allocated.
+pub fn unmap_shared(idx: usize, va: u64, len: u64) {
+    free_mapping(idx, va, len);
+}
+
+fn map_shared(idx: usize, va: u64, phys: u64, len: u64, extra: u64) -> Option<()> {
     let pages = (len + PAGE - 1) / PAGE;
     let p = &mut procs()[idx];
     for i in 0..pages {
-        map_page(p, va + i * PAGE, phys + i * PAGE, 0x10)?; // PCD
+        map_page(p, va + i * PAGE, phys + i * PAGE, extra)?;
     }
     if record_mapping(p, va, phys, pages, false) {
         Some(())
@@ -816,6 +845,7 @@ pub fn exit_process(pid: i32, code: i32) {
         procs()[idx].state = ProcState::Zombie;
         procs()[idx].exit_code = code;
         pipe_close_all(idx);
+        crate::win::owner_exit(pid);
     }
     sched::kill_process_tasks(pid, code);
 }
@@ -1116,7 +1146,7 @@ pub fn set_cwd(idx: usize, cwd: &[u8]) {
 }
 
 // ---------------- byte pipes ----------------
-const MAX_PIPES: usize = 8;
+const MAX_PIPES: usize = 32;
 const PIPE_CAP: usize = 8192;
 
 #[derive(Clone, Copy)]
@@ -1221,6 +1251,22 @@ pub fn pipe_read(id: i32, out: &mut [u8]) -> i64 {
     }
     p.len -= n;
     n as i64
+}
+
+pub fn pipe_readable(id: i32) -> bool {
+    if id < 0 || id as usize >= MAX_PIPES || !pipes()[id as usize].used {
+        return false;
+    }
+    let p = &pipes()[id as usize];
+    p.len > 0 || p.writers == 0
+}
+
+pub fn pipe_writable(id: i32) -> bool {
+    if id < 0 || id as usize >= MAX_PIPES || !pipes()[id as usize].used {
+        return false;
+    }
+    let p = &pipes()[id as usize];
+    p.readers > 0 && p.len < PIPE_CAP
 }
 
 pub fn pipe_write(id: i32, bytes: &[u8]) -> i64 {

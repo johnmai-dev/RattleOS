@@ -1,0 +1,221 @@
+// Shared drawing helpers for RattleOS GUI programs.
+// Pixel format matches the desktop framebuffer: 0x00RRGGBB.
+
+pub const CREAM: u32 = 0x00f0_eee6;
+pub const CLAY: u32 = 0x00d9_7757;
+pub const MUTED: u32 = 0x00a3_9e93;
+pub const BG: u32 = 0x0022_201e;
+pub const INSET: u32 = 0x0012_110f;
+pub const LINE: u32 = 0x003a_3631;
+pub const SELECT: u32 = 0x0034_2c26;
+pub const HOVER: u32 = 0x002a_2622;
+pub const SIDE: u32 = 0x001c_1a18;
+pub const CARD: u32 = 0x0028_2522;
+pub const WHITE: u32 = 0x00fa_f9f5;
+
+pub struct Surf {
+    pub addr: u64,
+    pub pitch: u64,
+    pub w: i32,
+    pub h: i32,
+}
+
+fn blend(fg: u32, bg: u32, a: u32) -> u32 {
+    if a >= 255 {
+        return fg;
+    }
+    if a == 0 {
+        return bg;
+    }
+    let inv = 255 - a;
+    let r = (((fg >> 16) & 255) * a + ((bg >> 16) & 255) * inv) / 255;
+    let g = (((fg >> 8) & 255) * a + ((bg >> 8) & 255) * inv) / 255;
+    let b = ((fg & 255) * a + (bg & 255) * inv) / 255;
+    (r << 16) | (g << 8) | b
+}
+
+pub fn pixel(s: &Surf, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 || x >= s.w || y >= s.h {
+        return;
+    }
+    rt::poke32(s.addr + (y as u64) * s.pitch + (x as u64) * 4, color);
+}
+
+fn pixel_get(s: &Surf, x: i32, y: i32) -> u32 {
+    if x < 0 || y < 0 || x >= s.w || y >= s.h {
+        return BG;
+    }
+    unsafe { *((s.addr + (y as u64) * s.pitch + (x as u64) * 4) as *const u32) }
+}
+
+pub fn fill(s: &Surf, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    let mut yy = y;
+    while yy < y + h {
+        let mut xx = x;
+        while xx < x + w {
+            pixel(s, xx, yy, color);
+            xx += 1;
+        }
+        yy += 1;
+    }
+}
+
+pub fn rect(s: &Surf, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    fill(s, x, y, w, 1, color);
+    fill(s, x, y + h - 1, w, 1, color);
+    fill(s, x, y, 1, h, color);
+    fill(s, x + w - 1, y, 1, h, color);
+}
+
+fn round_inset(row: i32, h: i32, r: i32) -> i32 {
+    if r <= 0 {
+        return 0;
+    }
+    let mut dy = -1;
+    if row < r {
+        dy = r - 1 - row;
+    } else if row >= h - r {
+        dy = row - (h - r);
+    }
+    if dy < 0 {
+        return 0;
+    }
+    let mut dx = 0;
+    while dx < r {
+        let ox = r - 1 - dx;
+        if ox * ox + dy * dy <= r * r {
+            return dx;
+        }
+        dx += 1;
+    }
+    r
+}
+
+pub fn fill_round(s: &Surf, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+    let mut row = 0;
+    while row < h {
+        let inset = round_inset(row, h, r);
+        fill(s, x + inset, y + row, w - inset * 2, 1, color);
+        row += 1;
+    }
+}
+
+pub fn stroke_round(s: &Surf, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+    let mut row = 0;
+    while row < h {
+        let inset = round_inset(row, h, r);
+        pixel(s, x + inset, y + row, color);
+        pixel(s, x + w - 1 - inset, y + row, color);
+        if row == 0 || row == h - 1 {
+            fill(s, x + inset, y + row, w - inset * 2, 1, color);
+        }
+        row += 1;
+    }
+}
+
+pub fn fill_circle(s: &Surf, cx: i32, cy: i32, r: i32, color: u32) {
+    let mut y = -r;
+    while y <= r {
+        let mut x = -r;
+        while x <= r {
+            if x * x + y * y <= r * r {
+                pixel(s, cx + x, cy + y, color);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+pub fn line(s: &Surf, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: u32) {
+    let dx = if x1 > x0 { x1 - x0 } else { x0 - x1 };
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = if y1 > y0 { y0 - y1 } else { y1 - y0 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        pixel(s, x0, y0, color);
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = err * 2;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+fn glyph(s: &Surf, x: i32, y: i32, ch: u8, color: u32) -> i32 {
+    if ch < 32 || ch > 126 {
+        return 0;
+    }
+    let i = (ch - 32) as usize;
+    let gw = crate::ui::GW[i] as i32;
+    let gh = crate::ui::GH[i] as i32;
+    let ox = crate::ui::OX[i] as i32;
+    let oy = crate::ui::OY[i] as i32;
+    let off = crate::ui::OFF[i] as usize;
+    let mut row = 0i32;
+    while row < gh {
+        let mut col = 0i32;
+        while col < gw {
+            let a = crate::ui::BITS[off + (row * gw + col) as usize] as u32;
+            if a != 0 {
+                let px = x + ox + col;
+                let py = y + oy + row;
+                pixel(s, px, py, blend(color, pixel_get(s, px, py), a));
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+    crate::ui::ADV[i] as i32
+}
+
+pub fn text(s: &Surf, x: i32, y: i32, bytes: &[u8], color: u32) -> i32 {
+    let mut cx = x;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        cx += glyph(s, cx, y, bytes[i], color);
+        i += 1;
+    }
+    cx - x
+}
+
+pub fn text_clip(s: &Surf, x: i32, y: i32, bytes: &[u8], max_w: i32, color: u32) {
+    let mut cx = x;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] < 32 || bytes[i] > 126 {
+            i += 1;
+            continue;
+        }
+        let adv = crate::ui::ADV[(bytes[i] - 32) as usize] as i32;
+        if cx + adv > x + max_w {
+            break;
+        }
+        cx += glyph(s, cx, y, bytes[i], color);
+        i += 1;
+    }
+}
+
+pub fn width(bytes: &[u8]) -> i32 {
+    let mut w = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] >= 32 && bytes[i] <= 126 {
+            w += crate::ui::ADV[(bytes[i] - 32) as usize] as i32;
+        }
+        i += 1;
+    }
+    w
+}
+
+pub fn hit(mx: i32, my: i32, x: i32, y: i32, w: i32, h: i32) -> bool {
+    mx >= x && my >= y && mx < x + w && my < y + h
+}

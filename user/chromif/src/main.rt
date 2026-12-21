@@ -1,0 +1,82 @@
+// chromif: exercise the RattleOS interfaces a Chromium port needs.
+// Pure Rattle, native syscalls, no Linux ABI.
+#![dialect(Rust)]
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+fn fail(msg: &str) {
+    rt::print("chromif: FAIL ");
+    rt::println(msg);
+    rt::exit(1);
+}
+
+fn main() {
+    // Filesystem capacity: the old ramfs stopped at 64 entries.
+    let mut i = 0usize;
+    while i < 80 {
+        let mut name = [0u8; 16];
+        name[0] = b't';
+        name[1] = b'm';
+        name[2] = b'p';
+        name[3] = b'/';
+        name[4] = b'f';
+        name[5] = b'0' + ((i / 10) as u8);
+        name[6] = b'0' + ((i % 10) as u8);
+        let path = core::str::from_utf8(&name[..7]).unwrap_or("tmp/f");
+        let fd = rt::open(path, rt::OPEN_WRITE);
+        if fd < 0 {
+            fail("create file");
+        }
+        rt::write(fd, b"ok");
+        rt::close(fd);
+        i += 1;
+    }
+
+    let fd = rt::open("tmp/f00", rt::OPEN_READ);
+    if fd < 0 {
+        fail("reopen");
+    }
+    let st = rt::fstat(fd);
+    if st.is_none() {
+        fail("fstat");
+    }
+    let size = st.unwrap().1;
+    if size != 2 {
+        fail("fstat size");
+    }
+    if rt::seek(fd, 1, 0) != 1 {
+        fail("seek");
+    }
+    let mut b = [0u8; 1];
+    if rt::read(fd, &mut b) != 1 || b[0] != b'k' {
+        fail("seek read");
+    }
+    rt::close(fd);
+
+    let id = rt::shm_create(4096);
+    if id < 0 {
+        fail("shm create");
+    }
+    let mapped = rt::shm_map(id);
+    if mapped.is_none() {
+        fail("shm map");
+    }
+    let (va, len) = mapped.unwrap();
+    if len < 4096 {
+        fail("shm len");
+    }
+    rt::poke32(va, 0x1234_5678);
+    let got = unsafe { *(va as *const u32) };
+    if got != 0x1234_5678 {
+        fail("shm data");
+    }
+
+    let (w, h) = rt::screen();
+    if w == 0 || h == 0 {
+        fail("screen");
+    }
+
+    rt::println("chromif: PASS");
+    rt::exit(0);
+}

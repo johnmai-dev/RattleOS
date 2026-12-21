@@ -1,0 +1,189 @@
+// view: RattleOS image viewer for binary PPM (P6) files.
+#![dialect(Rust)]
+
+mod ui;
+mod draw;
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+struct Pic {
+    w: usize,
+    h: usize,
+    rgb: [u8; 240 * 180 * 3],
+    ok: bool,
+    path: [u8; 64],
+    path_len: usize,
+}
+
+fn skip_ws(data: &[u8], mut i: usize) -> usize {
+    while i < data.len() && (data[i] == b' ' || data[i] == b'\n' || data[i] == b'\r' || data[i] == b'\t') {
+        i += 1;
+    }
+    i
+}
+
+fn parse_u(data: &[u8], mut i: usize) -> (usize, usize) {
+    i = skip_ws(data, i);
+    let mut v = 0usize;
+    while i < data.len() && data[i] >= b'0' && data[i] <= b'9' {
+        v = v * 10 + (data[i] - b'0') as usize;
+        i += 1;
+    }
+    (v, i)
+}
+
+fn load(pic: &mut Pic) {
+    pic.ok = false;
+    let path = core::str::from_utf8(&pic.path[..pic.path_len]).unwrap_or("work/moose.ppm");
+    let fd = rt::open(path, rt::OPEN_READ);
+    if fd < 0 {
+        return;
+    }
+    let mut data = [0u8; 240 * 180 * 3 + 64];
+    let mut n = 0usize;
+    loop {
+        if n >= data.len() {
+            break;
+        }
+        let got = rt::read(fd, &mut data[n..]);
+        if got <= 0 {
+            break;
+        }
+        n += got as usize;
+    }
+    rt::close(fd);
+    if n < 8 || data[0] != b'P' || data[1] != b'6' {
+        return;
+    }
+    let (w, i1) = parse_u(&data[..n], 2);
+    let (h, i2) = parse_u(&data[..n], i1);
+    let (_max, i3) = parse_u(&data[..n], i2);
+    let start = skip_ws(&data[..n], i3);
+    // One whitespace byte separates the header from the pixels.
+    let pix = if start < n { start } else { n };
+    if w == 0 || h == 0 || w > 240 || h > 180 {
+        return;
+    }
+    let need = w * h * 3;
+    if pix + need > n {
+        return;
+    }
+    pic.w = w;
+    pic.h = h;
+    pic.rgb[..need].copy_from_slice(&data[pix..pix + need]);
+    pic.ok = true;
+}
+
+fn put_u(s: &draw::Surf, x: i32, y: i32, mut v: usize, color: u32) -> i32 {
+    let mut tmp = [0u8; 8];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        let mut rev = [0u8; 8];
+        let mut t = 0usize;
+        while v > 0 {
+            rev[t] = b'0' + (v % 10) as u8;
+            v /= 10;
+            t += 1;
+        }
+        while t > 0 {
+            t -= 1;
+            tmp[n] = rev[t];
+            n += 1;
+        }
+    }
+    draw::text(s, x, y, &tmp[..n], color)
+}
+
+fn draw_pic(pic: &Pic, s: &draw::Surf) {
+    draw::fill(s, 0, 0, s.w, s.h, draw::BG);
+    draw::fill(s, 0, 0, s.w, 36, draw::SIDE);
+    draw::fill(s, 0, 35, s.w, 1, draw::LINE);
+    draw::text_clip(s, 14, 10, &pic.path[..pic.path_len], s.w - 28, draw::CREAM);
+    if !pic.ok {
+        draw::text(s, 16, 56, b"cannot open image", draw::CLAY);
+        return;
+    }
+    let avail_w = s.w - 48;
+    let avail_h = s.h - 96;
+    let mut scale = 1i32;
+    while scale < 4
+        && (scale + 1) * pic.w as i32 <= avail_w
+        && (scale + 1) * pic.h as i32 <= avail_h
+    {
+        scale += 1;
+    }
+    let frame_w = pic.w as i32 * scale + 16;
+    let frame_h = pic.h as i32 * scale + 16;
+    let fx = (s.w - frame_w) / 2;
+    let fy = 48 + (s.h - 84 - frame_h) / 2;
+    draw::fill_round(s, fx, fy, frame_w, frame_h, 10, draw::CARD);
+    draw::stroke_round(s, fx, fy, frame_w, frame_h, 10, draw::LINE);
+    let ox = fx + 8;
+    let oy = fy + 8;
+    let mut y = 0usize;
+    while y < pic.h {
+        let mut x = 0usize;
+        while x < pic.w {
+            let i = (y * pic.w + x) * 3;
+            let color = ((pic.rgb[i] as u32) << 16) | ((pic.rgb[i + 1] as u32) << 8) | pic.rgb[i + 2] as u32;
+            let mut sy = 0i32;
+            while sy < scale {
+                let mut sx = 0i32;
+                while sx < scale {
+                    draw::pixel(s, ox + x as i32 * scale + sx, oy + y as i32 * scale + sy, color);
+                    sx += 1;
+                }
+                sy += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    draw::fill(s, 0, s.h - 26, s.w, 26, draw::SIDE);
+    draw::fill(s, 0, s.h - 26, s.w, 1, draw::LINE);
+    let mut x = 14;
+    x += put_u(s, x, s.h - 20, pic.w, draw::MUTED);
+    x += draw::text(s, x, s.h - 20, b" x ", draw::MUTED);
+    x += put_u(s, x, s.h - 20, pic.h, draw::MUTED);
+    draw::text(s, x + 8, s.h - 20, b"PPM", draw::MUTED);
+}
+
+fn main() {
+    let mut pic = Pic {
+        w: 0,
+        h: 0,
+        rgb: [0; 240 * 180 * 3],
+        ok: false,
+        path: [0; 64],
+        path_len: 0,
+    };
+    let mut arg = [0u8; 64];
+    let n = if rt::argc() > 1 { rt::arg_copy(1, &mut arg) } else { 0 };
+    if n > 0 {
+        pic.path[..n].copy_from_slice(&arg[..n]);
+        pic.path_len = n;
+    } else {
+        pic.path[..14].copy_from_slice(b"work/moose.ppm");
+        pic.path_len = 14;
+    }
+    load(&mut pic);
+    let Some(win) = rt::win_create("Viewer", 640, 460) else {
+        rt::exit(1);
+    };
+    let surf = draw::Surf { addr: win.pixels, pitch: win.pitch, w: win.w as i32, h: win.h as i32 };
+    loop {
+        while let Some(ev) = rt::win_event(win.id) {
+            if ev.kind == 5 {
+                rt::win_close(win.id);
+                rt::exit(0);
+            }
+        }
+        draw_pic(&pic, &surf);
+        rt::win_present(win.id);
+        rt::sleep_ms(30);
+    }
+}

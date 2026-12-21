@@ -1,10 +1,9 @@
-// Graphics driver: Bochs VBE (dispi) framebuffer via port IO and a
-// PCI scan for the linear framebuffer BAR. The cube renderer itself
-// runs in the user shell (user/shell), mapping the framebuffer
-// through SYS_FB_ACQUIRE; the kernel only owns mode setting.
+// Graphics: virtio-gpu when the device is present, otherwise Bochs VBE.
+// The cube and desktop map the active framebuffer through SYS_FB_ACQUIRE.
 #![dialect(Rust)]
 
 use crate::prim;
+use crate::gpu;
 
 const DISPI_INDEX: u16 = 0x1ce;
 const DISPI_DATA: u16 = 0x1cf;
@@ -51,6 +50,7 @@ pub struct Framebuffer {
     pub width: usize,
     pub height: usize,
     pub pitch: usize, // bytes per row
+    pub device: bool, // true for VBE MMIO, false for GPU guest RAM
 }
 
 pub fn vbe_init(width: u16, height: u16) -> Option<Framebuffer> {
@@ -74,6 +74,7 @@ pub fn vbe_init(width: u16, height: u16) -> Option<Framebuffer> {
         width: width as usize,
         height: height as usize,
         pitch: width as usize * 4,
+        device: true,
     })
 }
 
@@ -81,3 +82,48 @@ pub fn vbe_disable() {
     dispi_write(4, 0);
 }
 
+/// Bring up virtio-gpu. Call before the console claims a VBE mode.
+pub fn init() {
+    let _ = gpu::init();
+}
+
+pub fn gpu_ready() -> bool {
+    gpu::ready()
+}
+
+pub fn vbe_present() -> bool {
+    let id = dispi_read(0);
+    (0xb0c0..=0xb0c5).contains(&id) && find_fb_bar().is_some()
+}
+
+/// Framebuffer the desktop and graphical clients draw into.
+pub fn user_fb() -> Option<Framebuffer> {
+    if gpu::ready() {
+        return Some(Framebuffer {
+            addr: gpu::framebuffer(),
+            width: gpu::WIDTH,
+            height: gpu::HEIGHT,
+            pitch: gpu::pitch(),
+            device: false,
+        });
+    }
+    vbe_init(1280, 800)
+}
+
+pub fn pointer_bounds() -> (i32, i32) {
+    if gpu::ready() {
+        (gpu::WIDTH as i32 - 1, gpu::HEIGHT as i32 - 1)
+    } else {
+        (1279, 799)
+    }
+}
+
+pub fn present() {
+    if gpu::ready() {
+        let _ = gpu::present();
+    }
+}
+
+pub fn cursor_move(x: i32, y: i32) {
+    gpu::cursor_move(x, y);
+}

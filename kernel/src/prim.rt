@@ -34,6 +34,8 @@ unsafe extern "C" {
     #[unconfined]
     safe fn asm_pause();
     #[unconfined]
+    safe fn asm_mfence();
+    #[unconfined]
     safe fn asm_int81();
     #[unconfined]
     safe fn asm_irq_save() -> u64;
@@ -143,6 +145,7 @@ pub fn cli() { unsafe { asm_cli() } }
 pub fn sti() { unsafe { asm_sti() } }
 pub fn hlt() { unsafe { asm_hlt() } }
 pub fn pause() { unsafe { asm_pause() } }
+pub fn mfence() { unsafe { asm_mfence() } }
 pub fn int81() { unsafe { asm_int81() } }
 pub fn irq_save() -> u64 { unsafe { asm_irq_save() } }
 pub fn irq_restore(flags: u64) { unsafe { asm_irq_restore(flags) } }
@@ -192,6 +195,9 @@ pub fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
 /// Read a byte/word/dword/qword from physical memory (identity mapped).
 pub unsafe fn mmio_read8(addr: u64) -> u8 {
     unsafe { *(addr as *const u8) }
+}
+pub unsafe fn mmio_read16(addr: u64) -> u16 {
+    unsafe { *(addr as *const u16) }
 }
 pub unsafe fn mmio_read32(addr: u64) -> u32 {
     unsafe { *(addr as *const u32) }

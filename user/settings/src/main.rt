@@ -1,0 +1,110 @@
+// settings: RattleOS system settings overview.
+#![dialect(Rust)]
+
+mod ui;
+mod draw;
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+fn put_u64(s: &draw::Surf, x: i32, y: i32, mut v: u64, color: u32) -> i32 {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        let mut rev = [0u8; 20];
+        let mut t = 0usize;
+        while v > 0 {
+            rev[t] = b'0' + (v % 10) as u8;
+            v /= 10;
+            t += 1;
+        }
+        while t > 0 {
+            t -= 1;
+            tmp[n] = rev[t];
+            n += 1;
+        }
+    }
+    draw::text(s, x, y, &tmp[..n], color)
+}
+
+fn row(s: &draw::Surf, y: i32, label: &[u8]) {
+    draw::fill_round(s, 16, y, s.w - 32, 40, 10, draw::CARD);
+    draw::text(s, 30, y + 12, label, draw::MUTED);
+}
+
+fn draw_set(s: &draw::Surf) {
+    draw::fill(s, 0, 0, s.w, s.h, draw::BG);
+    draw::text(s, 18, 16, b"System", draw::CREAM);
+    draw::text(s, 18, 36, b"Hardware and session", draw::MUTED);
+    let info = rt::sysinfo();
+    let gpu = rt::gpu_info();
+    let date = rt::date();
+
+    row(s, 64, b"Display");
+    if gpu.flags & 2 != 0 {
+        draw::text(s, 150, 76, b"virtio-gpu virgl", draw::CLAY);
+    } else if gpu.flags & 1 != 0 {
+        draw::text(s, 150, 76, b"virtio-gpu", draw::CREAM);
+    } else {
+        draw::text(s, 150, 76, b"VGA framebuffer", draw::CREAM);
+    }
+
+    row(s, 112, b"Memory");
+    let x = 150 + put_u64(s, 150, 124, info.ram / (1024 * 1024), draw::CREAM);
+    draw::text(s, x + 6, 124, b"MiB", draw::MUTED);
+
+    row(s, 160, b"Processor");
+    let mut start = 0usize;
+    while start < info.brand.len() && (info.brand[start] == 0 || info.brand[start] == b' ') {
+        start += 1;
+    }
+    let mut n = start;
+    while n < info.brand.len() && info.brand[n] != 0 {
+        n += 1;
+    }
+    while n > start && info.brand[n - 1] == b' ' {
+        n -= 1;
+    }
+    if n > start {
+        draw::text_clip(s, 150, 172, &info.brand[start..n], s.w - 176, draw::CREAM);
+    } else {
+        draw::text(s, 150, 172, b"x86_64", draw::CREAM);
+    }
+
+    row(s, 208, b"Clock");
+    let mut clock = [0u8; 8];
+    clock[0] = b'0' + ((date[3] / 10) as u8);
+    clock[1] = b'0' + ((date[3] % 10) as u8);
+    clock[2] = b':';
+    clock[3] = b'0' + ((date[4] / 10) as u8);
+    clock[4] = b'0' + ((date[4] % 10) as u8);
+    clock[5] = b':';
+    clock[6] = b'0' + ((date[5] / 10) as u8);
+    clock[7] = b'0' + ((date[5] % 10) as u8);
+    draw::text(s, 150, 220, &clock, draw::CREAM);
+
+    row(s, 256, b"Uptime");
+    let x = 150 + put_u64(s, 150, 268, info.uptime_ms / 1000, draw::CREAM);
+    draw::text(s, x + 6, 268, b"seconds", draw::MUTED);
+}
+
+fn main() {
+    let Some(win) = rt::win_create("Settings", 580, 320) else {
+        rt::exit(1);
+    };
+    let surf = draw::Surf { addr: win.pixels, pitch: win.pitch, w: win.w as i32, h: win.h as i32 };
+    loop {
+        while let Some(ev) = rt::win_event(win.id) {
+            if ev.kind == 5 {
+                rt::win_close(win.id);
+                rt::exit(0);
+            }
+        }
+        draw_set(&surf);
+        rt::win_present(win.id);
+        rt::sleep_ms(250);
+    }
+}

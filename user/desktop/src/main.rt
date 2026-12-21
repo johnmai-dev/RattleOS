@@ -1,0 +1,2469 @@
+// desktop: RattleOS graphical session.
+// Layout lessons from the open-source desktops studied for this rewrite:
+// Xfce's top panel, desktop icons, and window list; elementary OS's
+// wallpaper, thin panel, and bottom dock; SerenityOS's window menus,
+// toolbars, and status bars; KDE's floating launcher; GNOME's rounded
+// window chrome. The palette stays the RattleOS warm dark theme.
+#![dialect(Rust)]
+
+mod font;
+mod icons;
+mod mark;
+mod ui;
+mod wall;
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+const CREAM: u32 = 0x00f0_eee6;
+const CLAY: u32 = 0x00d9_7757;
+const MUTED: u32 = 0x00a3_9e93;
+const LINE: u32 = 0x003a_3631;
+const WIN: u32 = 0x0022_201e;
+const TITLE: u32 = 0x002c_2926;
+const TITLE_DIM: u32 = 0x0024_2220;
+const INSET: u32 = 0x0012_110f;
+const PANEL: u32 = 0x001a_1816;
+const SIDE: u32 = 0x001c_1a18;
+const SELECT: u32 = 0x0034_2c26;
+const HOVER: u32 = 0x002a_2622;
+const WHITE: u32 = 0x00fa_f9f5;
+
+const TOP: i32 = 32;
+const DOCK_TOP: i32 = 86;
+const DOCK_H: i32 = 68;
+const MAX_WIN: usize = 4;
+const MAX_FILES: usize = 48;
+const TITLE_H: i32 = 36;
+const RADIUS: i32 = 10;
+
+#[derive(Clone, Copy, PartialEq)]
+enum App {
+    Terminal,
+    Files,
+    About,
+    Gpu,
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    open: bool,
+    minimized: bool,
+    maximized: bool,
+    app: App,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+}
+
+#[derive(Clone, Copy)]
+struct FileEnt {
+    kind: u64,
+    size: u64,
+    len: usize,
+    name: [u8; 48],
+}
+
+struct Desk {
+    fb: u64,
+    w: usize,
+    h: usize,
+    pitch: u64,
+    wall: alloc::vec::Vec<u32>,
+    wins: [Window; MAX_WIN],
+    focus: usize,
+    drag: i32,
+    drag_dx: i32,
+    drag_dy: i32,
+    mx: i32,
+    my: i32,
+    buttons: u32,
+    prev_buttons: u32,
+    menu: bool,
+    term: [u8; 4096],
+    term_len: usize,
+    input: [u8; 96],
+    input_len: usize,
+    files: [FileEnt; MAX_FILES],
+    file_count: usize,
+    cwd: [u8; 64],
+    cwd_len: usize,
+    selected: i32,
+    focus_client: u32,
+    drag_client: u32,
+    kids: [i64; 8],
+    kid_count: usize,
+    seen: [u32; 12],
+    seen_n: usize,
+    min_client: [u32; 12],
+    min_n: usize,
+    win_menu: i32,
+}
+
+fn blend(fg: u32, bg: u32, a: u32) -> u32 {
+    if a >= 255 {
+        return fg;
+    }
+    if a == 0 {
+        return bg;
+    }
+    let inv = 255 - a;
+    let r = (((fg >> 16) & 255) * a + ((bg >> 16) & 255) * inv) / 255;
+    let g = (((fg >> 8) & 255) * a + ((bg >> 8) & 255) * inv) / 255;
+    let b = ((fg & 255) * a + (bg & 255) * inv) / 255;
+    (r << 16) | (g << 8) | b
+}
+
+fn mix(a: u32, b: u32, t: u32) -> u32 {
+    blend(b, a, t)
+}
+
+fn pixel(d: &Desk, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 || x >= d.w as i32 || y >= d.h as i32 {
+        return;
+    }
+    rt::poke32(d.fb + (y as u64) * d.pitch + (x as u64) * 4, color);
+}
+
+fn pixel_get(d: &Desk, x: i32, y: i32) -> u32 {
+    if x < 0 || y < 0 || x >= d.w as i32 || y >= d.h as i32 {
+        return 0x0014_1413;
+    }
+    unsafe { read32(d.fb + (y as u64) * d.pitch + (x as u64) * 4) }
+}
+
+unsafe fn read32(addr: u64) -> u32 {
+    unsafe { *(addr as *const u32) }
+}
+
+fn blend_pixel(d: &Desk, x: i32, y: i32, color: u32, a: u32) {
+    if a == 0 {
+        return;
+    }
+    pixel(d, x, y, blend(color, pixel_get(d, x, y), a));
+}
+
+fn fill(d: &Desk, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    let mut yy = y;
+    while yy < y + h {
+        let mut xx = x;
+        while xx < x + w {
+            pixel(d, xx, yy, color);
+            xx += 1;
+        }
+        yy += 1;
+    }
+}
+
+fn hline(d: &Desk, x: i32, y: i32, w: i32, color: u32) {
+    let mut xx = x;
+    while xx < x + w {
+        pixel(d, xx, y, color);
+        xx += 1;
+    }
+}
+
+fn round_inset(row: i32, h: i32, r: i32) -> i32 {
+    if r <= 0 {
+        return 0;
+    }
+    let mut dy = -1;
+    if row < r {
+        dy = r - 1 - row;
+    } else if row >= h - r {
+        dy = row - (h - r);
+    }
+    if dy < 0 {
+        return 0;
+    }
+    let mut dx = 0;
+    while dx < r {
+        let ox = r - 1 - dx;
+        if ox * ox + dy * dy <= r * r {
+            return dx;
+        }
+        dx += 1;
+    }
+    r
+}
+
+fn fill_round(d: &Desk, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+    let mut row = 0;
+    while row < h {
+        let inset = round_inset(row, h, r);
+        hline(d, x + inset, y + row, w - inset * 2, color);
+        row += 1;
+    }
+}
+
+fn blend_round(d: &Desk, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, a: u32) {
+    let mut row = 0;
+    while row < h {
+        let inset = round_inset(row, h, r);
+        let mut xx = x + inset;
+        let end = x + w - inset;
+        while xx < end {
+            blend_pixel(d, xx, y + row, color, a);
+            xx += 1;
+        }
+        row += 1;
+    }
+}
+
+fn stroke_round(d: &Desk, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+    let mut row = 0;
+    while row < h {
+        let inset = round_inset(row, h, r);
+        pixel(d, x + inset, y + row, color);
+        pixel(d, x + w - 1 - inset, y + row, color);
+        if row == 0 || row == h - 1 {
+            hline(d, x + inset, y + row, w - inset * 2, color);
+        }
+        row += 1;
+    }
+}
+
+fn fill_circle(d: &Desk, cx: i32, cy: i32, r: i32, color: u32) {
+    let mut y = -r;
+    while y <= r {
+        let mut x = -r;
+        while x <= r {
+            if x * x + y * y <= r * r {
+                pixel(d, cx + x, cy + y, color);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn glyph(d: &Desk, x: i32, y: i32, ch: u8, color: u32) {
+    if ch < 32 || ch > 126 {
+        return;
+    }
+    let g = &font::GLYPHS[(ch - 32) as usize];
+    let mut row = 0usize;
+    while row < font::CELL_H {
+        let mut col = 0usize;
+        while col < font::CELL_W {
+            let a = g[row * font::CELL_W + col] as u32;
+            if a != 0 {
+                blend_pixel(d, x + col as i32, y + row as i32, color, a);
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+}
+
+fn text(d: &Desk, x: i32, y: i32, s: &[u8], color: u32) {
+    let mut i = 0usize;
+    while i < s.len() {
+        glyph(d, x + (i * font::CELL_W) as i32, y, s[i], color);
+        i += 1;
+    }
+}
+
+fn text_clip(d: &Desk, x: i32, y: i32, s: &[u8], max_chars: usize, color: u32) {
+    text(d, x, y, &s[..s.len().min(max_chars)], color);
+}
+
+fn ui_glyph(d: &Desk, x: i32, y: i32, ch: u8, color: u32) -> i32 {
+    if ch < 32 || ch > 126 {
+        return 0;
+    }
+    let i = (ch - 32) as usize;
+    let gw = ui::GW[i] as i32;
+    let gh = ui::GH[i] as i32;
+    let ox = ui::OX[i] as i32;
+    let oy = ui::OY[i] as i32;
+    let off = ui::OFF[i] as usize;
+    let mut row = 0i32;
+    while row < gh {
+        let mut col = 0i32;
+        while col < gw {
+            let a = ui::BITS[off + (row * gw + col) as usize] as u32;
+            if a != 0 {
+                blend_pixel(d, x + ox + col, y + oy + row, color, a);
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+    ui::ADV[i] as i32
+}
+
+fn ui_text(d: &Desk, x: i32, y: i32, s: &[u8], color: u32) -> i32 {
+    let mut cx = x;
+    let mut i = 0usize;
+    while i < s.len() {
+        cx += ui_glyph(d, cx, y, s[i], color);
+        i += 1;
+    }
+    cx - x
+}
+
+fn ui_width(s: &[u8]) -> i32 {
+    let mut w = 0i32;
+    let mut i = 0usize;
+    while i < s.len() {
+        if s[i] >= 32 && s[i] <= 126 {
+            w += ui::ADV[(s[i] - 32) as usize] as i32;
+        }
+        i += 1;
+    }
+    w
+}
+
+fn ui_clip(d: &Desk, x: i32, y: i32, s: &[u8], max_w: i32, color: u32) {
+    let mut cx = x;
+    let mut i = 0usize;
+    while i < s.len() {
+        if s[i] < 32 || s[i] > 126 {
+            i += 1;
+            continue;
+        }
+        let adv = ui::ADV[(s[i] - 32) as usize] as i32;
+        if cx + adv > x + max_w {
+            break;
+        }
+        cx += ui_glyph(d, cx, y, s[i], color);
+        i += 1;
+    }
+}
+
+fn blit_rgba(d: &Desk, x: i32, y: i32, src: &[u8], sw: usize, sh: usize) {
+    let mut row = 0usize;
+    while row < sh {
+        let mut col = 0usize;
+        while col < sw {
+            let i = (row * sw + col) * 4;
+            let a = src[i + 3] as u32;
+            if a != 0 {
+                let color = ((src[i] as u32) << 16) | ((src[i + 1] as u32) << 8) | (src[i + 2] as u32);
+                blend_pixel(d, x + col as i32, y + row as i32, color, a);
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+}
+
+fn blit_alpha(d: &Desk, x: i32, y: i32, src: &[u8], sw: usize, sh: usize, color: u32, opacity: u32) {
+    let mut row = 0usize;
+    while row < sh {
+        let mut col = 0usize;
+        while col < sw {
+            let a = src[row * sw + col] as u32 * opacity / 255;
+            if a != 0 {
+                blend_pixel(d, x + col as i32, y + row as i32, color, a);
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+}
+
+fn hit(w: &Window, x: i32, y: i32) -> bool {
+    w.open && !w.minimized && x >= w.x && y >= w.y && x < w.x + w.w && y < w.y + w.h
+}
+
+fn title_of(app: App) -> &'static [u8] {
+    match app {
+        App::Terminal => b"Terminal",
+        App::Files => b"Files",
+        App::About => b"About",
+        App::Gpu => b"Display",
+    }
+}
+
+fn app_index(app: App) -> usize {
+    match app {
+        App::Terminal => 0,
+        App::Files => 1,
+        App::About => 2,
+        App::Gpu => 3,
+    }
+}
+
+fn app_at(i: usize) -> App {
+    match i {
+        0 => App::Terminal,
+        1 => App::Files,
+        2 => App::About,
+        _ => App::Gpu,
+    }
+}
+
+fn icon_of(app: App) -> &'static [u8] {
+    match app {
+        App::Terminal => &icons::TERM,
+        App::Files => &icons::FILES,
+        App::About => &icons::ABOUT,
+        App::Gpu => &icons::DISP,
+    }
+}
+
+fn push_term(d: &mut Desk, bytes: &[u8]) {
+    for &b in bytes {
+        if d.term_len + 1 >= d.term.len() {
+            let mut i = 0usize;
+            while i < d.term_len && d.term[i] != b'\n' {
+                i += 1;
+            }
+            if i < d.term_len {
+                i += 1;
+            }
+            let keep = d.term_len - i;
+            let mut k = 0usize;
+            while k < keep {
+                d.term[k] = d.term[i + k];
+                k += 1;
+            }
+            d.term_len = keep;
+        }
+        if b == b'\r' {
+            continue;
+        }
+        d.term[d.term_len] = b;
+        d.term_len += 1;
+    }
+}
+
+fn name_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn child_name(cwd: &[u8], path: &[u8]) -> Option<(usize, usize)> {
+    if cwd.is_empty() {
+        let mut i = 0usize;
+        while i < path.len() {
+            if path[i] == b'/' {
+                return None;
+            }
+            i += 1;
+        }
+        if path.is_empty() {
+            return None;
+        }
+        return Some((0, path.len()));
+    }
+    if path.len() <= cwd.len() + 1 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < cwd.len() {
+        if path[i] != cwd[i] {
+            return None;
+        }
+        i += 1;
+    }
+    if path[cwd.len()] != b'/' {
+        return None;
+    }
+    let start = cwd.len() + 1;
+    let mut j = start;
+    while j < path.len() {
+        if path[j] == b'/' {
+            return None;
+        }
+        j += 1;
+    }
+    Some((start, path.len() - start))
+}
+
+fn refresh_files(d: &mut Desk) {
+    d.file_count = 0;
+    d.selected = -1;
+    let mut i = 0u64;
+    while d.file_count < MAX_FILES {
+        let mut ent = rt::ListEntry2 {
+            size: 0,
+            kind: 0,
+            name: [0; 128],
+        };
+        if rt::list2(i, &mut ent) != 0 {
+            break;
+        }
+        i += 1;
+        let path = ent.name_str().as_bytes();
+        if let Some((off, n)) = child_name(&d.cwd[..d.cwd_len], path) {
+            let n = n.min(48);
+            let mut slot = FileEnt {
+                kind: ent.kind,
+                size: ent.size,
+                len: n,
+                name: [0; 48],
+            };
+            slot.name[..n].copy_from_slice(&path[off..off + n]);
+            d.files[d.file_count] = slot;
+            d.file_count += 1;
+        }
+    }
+    // Folders first, then names, the way a file manager lists a directory.
+    let mut a = 0usize;
+    while a < d.file_count {
+        let mut b = a + 1;
+        while b < d.file_count {
+            let left_dir = d.files[a].kind == 2;
+            let right_dir = d.files[b].kind == 2;
+            let mut swap = false;
+            if right_dir && !left_dir {
+                swap = true;
+            } else if left_dir == right_dir {
+                let n = d.files[a].len.min(d.files[b].len);
+                let mut k = 0usize;
+                let mut decided = false;
+                while k < n {
+                    if d.files[b].name[k] < d.files[a].name[k] {
+                        swap = true;
+                        decided = true;
+                        break;
+                    }
+                    if d.files[b].name[k] > d.files[a].name[k] {
+                        decided = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if !decided && d.files[b].len < d.files[a].len {
+                    swap = true;
+                }
+            }
+            if swap {
+                let tmp = d.files[a];
+                d.files[a] = d.files[b];
+                d.files[b] = tmp;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+}
+
+fn set_cwd(d: &mut Desk, path: &[u8]) {
+    let n = path.len().min(d.cwd.len());
+    d.cwd[..n].copy_from_slice(&path[..n]);
+    d.cwd_len = n;
+    refresh_files(d);
+}
+
+fn go_up(d: &mut Desk) {
+    if d.cwd_len == 0 {
+        return;
+    }
+    let mut i = d.cwd_len;
+    while i > 0 {
+        i -= 1;
+        if d.cwd[i] == b'/' {
+            d.cwd_len = i;
+            refresh_files(d);
+            return;
+        }
+    }
+    d.cwd_len = 0;
+    refresh_files(d);
+}
+
+fn enter_dir(d: &mut Desk, name: &[u8]) {
+    if d.cwd_len + 1 + name.len() > d.cwd.len() {
+        return;
+    }
+    if d.cwd_len > 0 {
+        d.cwd[d.cwd_len] = b'/';
+        d.cwd_len += 1;
+    }
+    d.cwd[d.cwd_len..d.cwd_len + name.len()].copy_from_slice(name);
+    d.cwd_len += name.len();
+    refresh_files(d);
+}
+
+fn run_command(d: &mut Desk) {
+    if d.input_len == 0 {
+        push_term(d, b"rattleos:~$ \n");
+        return;
+    }
+    let mut cmd = [0u8; 96];
+    let n = d.input_len;
+    cmd[..n].copy_from_slice(&d.input[..n]);
+    d.input_len = 0;
+    push_term(d, b"rattleos:~$ ");
+    push_term(d, &cmd[..n]);
+    push_term(d, b"\n");
+    if &cmd[..n] == b"clear" {
+        d.term_len = 0;
+        return;
+    }
+    let arg = core::str::from_utf8(&cmd[..n]).unwrap_or("");
+    let pid = rt::spawn_capture("sh", arg);
+    if pid < 0 {
+        push_term(d, b"cannot run command\n");
+        return;
+    }
+    loop {
+        let code = rt::wait_timeout(pid, 40);
+        if code != -11 {
+            break;
+        }
+    }
+    let mut out = [0u8; 1536];
+    let got = rt::capture_read(pid, &mut out);
+    if got > 0 {
+        push_term(d, &out[..got as usize]);
+        if out[got as usize - 1] != b'\n' {
+            push_term(d, b"\n");
+        }
+    }
+}
+
+fn work_bottom(d: &Desk) -> i32 {
+    d.h as i32 - DOCK_TOP
+}
+
+fn open_app(d: &mut Desk, app: App) {
+    let mut i = 0usize;
+    while i < MAX_WIN {
+        if d.wins[i].open && d.wins[i].app == app {
+            d.wins[i].minimized = false;
+            d.focus = i;
+            d.focus_client = 0;
+            d.menu = false;
+            return;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < MAX_WIN {
+        if !d.wins[i].open {
+            let (mut x, mut y, w, h) = match app {
+                App::Terminal => (248, 52, 500, 430),
+                App::Files => (760, 64, 500, 548),
+                App::About => (390, 170, 500, 276),
+                App::Gpu => (420, 180, 460, 252),
+            };
+            if app == App::About || app == App::Gpu {
+                let (cx, cy) = cascade_slot(open_window_count(d), w, h);
+                x = cx;
+                y = cy;
+            }
+            d.wins[i] = Window {
+                open: true,
+                minimized: false,
+                maximized: false,
+                app,
+                x,
+                y,
+                w,
+                h,
+                rx: x,
+                ry: y,
+                rw: w,
+                rh: h,
+            };
+            d.focus = i;
+            d.focus_client = 0;
+            d.menu = false;
+            if app == App::Files {
+                refresh_files(d);
+            }
+            return;
+        }
+        i += 1;
+    }
+}
+
+fn toggle_max(d: &mut Desk, idx: usize) {
+    let bottom = work_bottom(d);
+    if d.wins[idx].maximized {
+        d.wins[idx].x = d.wins[idx].rx;
+        d.wins[idx].y = d.wins[idx].ry;
+        d.wins[idx].w = d.wins[idx].rw;
+        d.wins[idx].h = d.wins[idx].rh;
+        d.wins[idx].maximized = false;
+    } else {
+        d.wins[idx].rx = d.wins[idx].x;
+        d.wins[idx].ry = d.wins[idx].y;
+        d.wins[idx].rw = d.wins[idx].w;
+        d.wins[idx].rh = d.wins[idx].h;
+        d.wins[idx].x = 8;
+        d.wins[idx].y = TOP + 6;
+        d.wins[idx].w = d.w as i32 - 16;
+        d.wins[idx].h = bottom - TOP - 14;
+        d.wins[idx].maximized = true;
+    }
+}
+
+fn draw_shadow(d: &Desk, x: i32, y: i32, w: i32, h: i32) {
+    blend_round(d, x + 1, y + 8, w, h, RADIUS + 2, 0x0000_0000, 28);
+    blend_round(d, x + 1, y + 4, w, h, RADIUS + 1, 0x0000_0000, 36);
+    blend_round(d, x, y + 2, w, h, RADIUS, 0x0000_0000, 50);
+}
+
+fn draw_title_button(d: &Desk, x: i32, y: i32, kind: u8, focused: bool) {
+    let bg = if kind == 2 && focused {
+        CLAY
+    } else if focused {
+        HOVER
+    } else {
+        0x0034_302c
+    };
+    fill_round(d, x, y, 18, 18, 5, bg);
+    if kind == 0 {
+        // 2px dash centered in the 18px button.
+        fill(d, x + 5, y + 8, 8, 2, if focused { CREAM } else { MUTED });
+    } else if kind == 1 {
+        stroke_round(d, x + 5, y + 5, 8, 8, 1, if focused { CREAM } else { MUTED });
+    } else {
+        let c = if focused { 0x0014_1413 } else { MUTED };
+        let mut i = 0;
+        while i < 7 {
+            pixel(d, x + 6 + i, y + 6 + i, c);
+            pixel(d, x + 12 - i, y + 6 + i, c);
+            i += 1;
+        }
+    }
+}
+
+fn fmt_u64(mut v: u64, out: &mut [u8; 20]) -> usize {
+    if v == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 20];
+    let mut t = 0usize;
+    while v > 0 {
+        tmp[t] = b'0' + (v % 10) as u8;
+        v /= 10;
+        t += 1;
+    }
+    let mut n = 0usize;
+    while t > 0 {
+        t -= 1;
+        out[n] = tmp[t];
+        n += 1;
+    }
+    n
+}
+
+fn menubar_count(app: App) -> usize {
+    if app == App::Files {
+        3
+    } else if app == App::Terminal {
+        2
+    } else {
+        0
+    }
+}
+
+fn menubar_label(app: App, i: usize) -> &'static [u8] {
+    if app == App::Files {
+        if i == 0 {
+            b"File"
+        } else if i == 1 {
+            b"View"
+        } else {
+            b"Help"
+        }
+    } else if i == 0 {
+        b"File"
+    } else {
+        b"Help"
+    }
+}
+
+fn menubar_item(app: App, menu: i32) -> &'static [u8] {
+    if menu == 0 {
+        b"Close"
+    } else if app == App::Files && menu == 1 {
+        b"Root"
+    } else {
+        b"About"
+    }
+}
+
+fn menubar_label_x(w: &Window, index: usize) -> i32 {
+    let mut x = w.x + 12;
+    let mut i = 0usize;
+    while i < index {
+        x += ui_width(menubar_label(w.app, i)) + 16;
+        i += 1;
+    }
+    x
+}
+
+fn draw_menubar(d: &Desk, w: &Window, focused: bool) {
+    fill(d, w.x + 1, w.y + TITLE_H, w.w - 2, 24, SIDE);
+    hline(d, w.x + 1, w.y + TITLE_H + 23, w.w - 2, LINE);
+    let n = menubar_count(w.app);
+    let mut i = 0usize;
+    while i < n {
+        let x = menubar_label_x(w, i);
+        let label = menubar_label(w.app, i);
+        let hot = focused
+            && d.my >= w.y + TITLE_H
+            && d.my < w.y + TITLE_H + 24
+            && d.mx >= x - 6
+            && d.mx < x + ui_width(label) + 6;
+        let open = focused && d.win_menu == i as i32;
+        if hot || open {
+            fill_round(d, x - 6, w.y + TITLE_H + 3, ui_width(label) + 12, 18, 5, SELECT);
+        }
+        ui_text(d, x, w.y + TITLE_H + 4, label, if hot || open { CREAM } else { MUTED });
+        i += 1;
+    }
+}
+
+fn draw_win_menu(d: &Desk, w: &Window) {
+    if d.win_menu < 0 {
+        return;
+    }
+    let index = d.win_menu as usize;
+    if index >= menubar_count(w.app) {
+        return;
+    }
+    let x = menubar_label_x(w, index) - 6;
+    let y = w.y + TITLE_H + 24;
+    let item = menubar_item(w.app, d.win_menu);
+    let mw = (ui_width(item) + 28).max(96);
+    draw_shadow(d, x, y, mw, 34);
+    fill_round(d, x, y, mw, 34, 8, 0x0026_2320);
+    stroke_round(d, x, y, mw, 34, 8, LINE);
+    let hover = d.mx >= x + 4 && d.mx < x + mw - 4 && d.my >= y + 4 && d.my < y + 30;
+    if hover {
+        fill_round(d, x + 4, y + 4, mw - 8, 26, 6, SELECT);
+    }
+    ui_text(d, x + 14, y + 9, item, CREAM);
+}
+
+fn draw_files(d: &Desk, w: &Window) {
+    let top = w.y + TITLE_H + 24;
+    fill(d, w.x + 1, top, w.w - 2, 34, WIN);
+    hline(d, w.x + 1, top + 33, w.w - 2, LINE);
+    fill_round(d, w.x + 12, top + 7, 28, 20, 5, HOVER);
+    // Chevron, quieter than a text "<".
+    let mut k = 0i32;
+    while k < 5 {
+        pixel(d, w.x + 24 - k, top + 12 + k, CREAM);
+        pixel(d, w.x + 24 - k, top + 22 - k, CREAM);
+        k += 1;
+    }
+    fill_round(d, w.x + 48, top + 6, w.w - 64, 22, 6, INSET);
+    let mut path = [0u8; 66];
+    path[0] = b'/';
+    let mut plen = 1usize;
+    if d.cwd_len > 0 {
+        path[1..1 + d.cwd_len].copy_from_slice(&d.cwd[..d.cwd_len]);
+        plen = 1 + d.cwd_len;
+    }
+    ui_clip(d, w.x + 58, top + 9, &path[..plen], w.w - 80, CREAM);
+
+    let body = top + 34;
+    let status_y = w.y + w.h - 24;
+    fill(d, w.x + 1, body, 168, status_y - body, SIDE);
+    fill(d, w.x + 168, body, 1, status_y - body, LINE);
+    ui_text(d, w.x + 16, body + 8, b"Places", MUTED);
+
+    let places: [(&[u8], &[u8]); 5] = [
+        (b"Root", b""),
+        (b"Work", b"work"),
+        (b"Bin", b"bin"),
+        (b"Etc", b"etc"),
+        (b"Tmp", b"tmp"),
+    ];
+    let mut p = 0usize;
+    while p < 5 {
+        let y = body + 36 + (p as i32) * 30;
+        let active = name_eq(&d.cwd[..d.cwd_len], places[p].1);
+        if active {
+            fill_round(d, w.x + 8, y - 4, 152, 26, 6, SELECT);
+        }
+        blit_rgba(d, w.x + 16, y - 1, &icons::FOLDER, icons::GLYPH, icons::GLYPH);
+        ui_text(d, w.x + 42, y + 2, places[p].0, if active { CREAM } else { MUTED });
+        p += 1;
+    }
+
+    ui_text(d, w.x + 210, body + 8, b"Name", MUTED);
+    let size_label = b"Size";
+    ui_text(d, w.x + w.w - 28 - ui_width(size_label), body + 8, size_label, MUTED);
+    hline(d, w.x + 176, body + 28, w.w - 184, LINE);
+
+    let mut y = body + 34;
+    let mut i = 0usize;
+    while i < d.file_count && y + 24 < status_y {
+        let ent = d.files[i];
+        if d.selected == i as i32 {
+            fill_round(d, w.x + 176, y - 2, w.w - 186, 24, 5, SELECT);
+        }
+        if ent.kind == 2 {
+            blit_rgba(d, w.x + 184, y, &icons::FOLDER, icons::GLYPH, icons::GLYPH);
+        } else {
+            blit_rgba(d, w.x + 184, y, &icons::FILE, icons::GLYPH, icons::GLYPH);
+        }
+        ui_clip(d, w.x + 210, y + 3, &ent.name[..ent.len], w.w - 320, CREAM);
+        if ent.kind != 2 {
+            let mut digits = [0u8; 20];
+            let n = fmt_u64(ent.size, &mut digits);
+            let sw = ui_width(&digits[..n]);
+            ui_text(d, w.x + w.w - 28 - sw, y + 3, &digits[..n], MUTED);
+        }
+        y += 26;
+        i += 1;
+    }
+
+    fill(d, w.x + 1, status_y, w.w - 2, 23, SIDE);
+    hline(d, w.x + 1, status_y, w.w - 2, LINE);
+    let mut digits = [0u8; 20];
+    let n = fmt_u64(d.file_count as u64, &mut digits);
+    ui_text(d, w.x + 14, status_y + 4, &digits[..n], MUTED);
+    ui_text(d, w.x + 14 + ui_width(&digits[..n]) + 6, status_y + 4, b"items", MUTED);
+}
+
+fn draw_terminal(d: &Desk, w: &Window) {
+    let top = w.y + TITLE_H + 24;
+    fill(d, w.x + 1, top, w.w - 2, w.h - TITLE_H - 25, INSET);
+    let cols = ((w.w - 28) / font::CELL_W as i32).max(1) as usize;
+    let rows = ((w.h - TITLE_H - 24 - 40) / 20).max(1) as usize;
+    let mut lines = 0usize;
+    let mut i = 0usize;
+    while i < d.term_len {
+        if d.term[i] == b'\n' {
+            lines += 1;
+        }
+        i += 1;
+    }
+    let skip = lines.saturating_sub(rows);
+    let mut seen = 0usize;
+    let mut start = 0usize;
+    i = 0;
+    let mut y = top + 10;
+    while i <= d.term_len {
+        if i == d.term_len || d.term[i] == b'\n' {
+            if seen >= skip && y + 18 < w.y + w.h - 28 {
+                text_clip(d, w.x + 14, y, &d.term[start..i], cols, CREAM);
+                y += 20;
+            }
+            seen += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    text(d, w.x + 14, w.y + w.h - 26, b"rattleos:~$", CLAY);
+    text_clip(
+        d,
+        w.x + 14 + 12 * font::CELL_W as i32,
+        w.y + w.h - 26,
+        &d.input[..d.input_len],
+        cols.saturating_sub(13),
+        CREAM,
+    );
+    let caret_x = w.x + 14 + ((12 + d.input_len) * font::CELL_W) as i32;
+    // Match the prompt ink instead of the taller mono cell.
+    fill(d, caret_x, w.y + w.h - 20, 8, 12, CLAY);
+}
+
+fn draw_about(d: &Desk, w: &Window) {
+    let x = w.x + (w.w - 72) / 2;
+    blit_rgba(d, x, w.y + 58, &mark::MARK, mark::MARK_W, mark::MARK_H);
+    let title = b"RattleOS";
+    ui_text(d, w.x + (w.w - ui_width(title)) / 2, w.y + 146, title, CREAM);
+    let sub = b"Desktop session";
+    ui_text(d, w.x + (w.w - ui_width(sub)) / 2, w.y + 170, sub, MUTED);
+    let line = b"Desktop, files, and everyday apps";
+    ui_text(d, w.x + (w.w - ui_width(line)) / 2, w.y + 202, line, CREAM);
+    let line2 = b"Composited with the host GPU";
+    ui_text(d, w.x + (w.w - ui_width(line2)) / 2, w.y + 226, line2, MUTED);
+}
+
+fn draw_display(d: &Desk, w: &Window) {
+    let info = rt::gpu_info();
+    let x = w.x + 24;
+    let mut y = w.y + 56;
+    ui_text(d, x, y, b"Graphics", MUTED);
+    y += 28;
+    fill_round(d, x, y, w.w - 48, 78, 8, SIDE);
+    if info.flags & 2 != 0 {
+        ui_text(d, x + 16, y + 14, b"virtio-gpu", CREAM);
+        ui_text(d, x + 16, y + 40, b"virgl host GPU compositing", CLAY);
+    } else if info.flags & 1 != 0 {
+        ui_text(d, x + 16, y + 14, b"virtio-gpu", CREAM);
+        ui_text(d, x + 16, y + 40, b"2D scanout", MUTED);
+    } else {
+        ui_text(d, x + 16, y + 14, b"VGA framebuffer", CREAM);
+        ui_text(d, x + 16, y + 40, b"No virtio-gpu device", MUTED);
+    }
+    y += 94;
+    fill_round(d, x, y, w.w - 48, 52, 8, SIDE);
+    ui_text(d, x + 16, y + 16, b"Frames presented", MUTED);
+    let mut digits = [0u8; 20];
+    let n = fmt_u64(info.presents, &mut digits);
+    ui_text(d, x + w.w - 72 - ui_width(&digits[..n]), y + 16, &digits[..n], CREAM);
+}
+
+fn draw_title_bar(d: &Desk, w: &Window, focused: bool) {
+    // Title bar sits inside the rounded frame.
+    fill(d, w.x + 1, w.y + 1, w.w - 2, TITLE_H - 1, if focused { TITLE } else { TITLE_DIM });
+    if !w.maximized {
+        fill_round(d, w.x, w.y, w.w, TITLE_H + RADIUS, RADIUS, if focused { TITLE } else { TITLE_DIM });
+        fill(d, w.x + 1, w.y + TITLE_H, w.w - 2, RADIUS, WIN);
+    }
+    hline(d, w.x + 1, w.y + TITLE_H, w.w - 2, LINE);
+    blit_icon_before(d, w.x + 42, w.y + 18, icon_of(w.app), w.x + 10);
+    ui_text(
+        d,
+        w.x + 42,
+        w.y + 10,
+        title_of(w.app),
+        if focused { CREAM } else { MUTED },
+    );
+    draw_title_button(d, w.x + w.w - 74, w.y + 9, 0, focused);
+    draw_title_button(d, w.x + w.w - 50, w.y + 9, 1, focused);
+    draw_title_button(d, w.x + w.w - 26, w.y + 9, 2, focused);
+}
+
+fn draw_window(d: &Desk, w: &Window, focused: bool) {
+    if !w.maximized {
+        draw_shadow(d, w.x, w.y, w.w, w.h);
+    }
+    fill_round(d, w.x, w.y, w.w, w.h, if w.maximized { 0 } else { RADIUS }, WIN);
+    draw_title_bar(d, w, focused);
+    if !w.maximized {
+        stroke_round(d, w.x, w.y, w.w, w.h, RADIUS, if focused { 0x0048_4038 } else { LINE });
+    }
+
+    match w.app {
+        App::Terminal | App::Files => draw_menubar(d, w, focused),
+        _ => {}
+    }
+    match w.app {
+        App::About => draw_about(d, w),
+        App::Gpu => draw_display(d, w),
+        App::Files => draw_files(d, w),
+        App::Terminal => draw_terminal(d, w),
+    }
+    if focused {
+        draw_win_menu(d, w);
+    }
+}
+
+fn blit_icon_small(d: &Desk, x: i32, y: i32, src: &[u8]) {
+    // Average each 2x2 block so title-bar and panel icons stay smooth.
+    let mut row = 0i32;
+    while row < 24 {
+        let mut col = 0i32;
+        while col < 24 {
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            let mut a = 0u32;
+            let mut oy = 0usize;
+            while oy < 2 {
+                let mut ox = 0usize;
+                while ox < 2 {
+                    let sx = (col as usize) * 2 + ox;
+                    let sy = (row as usize) * 2 + oy;
+                    let i = (sy * icons::ICON + sx) * 4;
+                    let pa = src[i + 3] as u32;
+                    r += src[i] as u32 * pa;
+                    g += src[i + 1] as u32 * pa;
+                    b += src[i + 2] as u32 * pa;
+                    a += pa;
+                    ox += 1;
+                }
+                oy += 1;
+            }
+            if a != 0 {
+                let color = ((r / a) << 16) | ((g / a) << 8) | (b / a);
+                blend_pixel(d, x + col, y + row, color, a / 4);
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+}
+
+fn icon_optical_mid(src: &[u8]) -> i32 {
+    let mut miny = icons::ICON as i32;
+    let mut maxy = 0i32;
+    let mut y = 0usize;
+    while y < icons::ICON {
+        let mut x = 0usize;
+        while x < icons::ICON {
+            if src[(y * icons::ICON + x) * 4 + 3] > 24 {
+                if (y as i32) < miny {
+                    miny = y as i32;
+                }
+                if (y as i32) > maxy {
+                    maxy = y as i32;
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    if maxy < miny {
+        return 12;
+    }
+    ((miny + maxy) / 2) / 2
+}
+
+fn icon_lift(src: &[u8]) -> i32 {
+    // Optical nudges so the 24px mark shares the title and label center.
+    // Positive lift moves the icon up; a negative lift drops a mark that sits high.
+    let ptr = src.as_ptr() as u64;
+    if ptr == icons::CALC.as_ptr() as u64
+        || ptr == icons::CLOCK.as_ptr() as u64
+        || ptr == icons::DISP.as_ptr() as u64
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn blit_icon_centered(d: &Desk, x: i32, center_y: i32, src: &[u8]) {
+    blit_icon_small(d, x, center_y - icon_optical_mid(src) - icon_lift(src), src);
+}
+
+fn icon_ink_edge(src: &[u8], right: bool) -> i32 {
+    let mut edge = if right { 0i32 } else { icons::ICON as i32 };
+    let mut y = 0usize;
+    while y < icons::ICON {
+        let mut x = 0usize;
+        while x < icons::ICON {
+            if src[(y * icons::ICON + x) * 4 + 3] > 24 {
+                if right {
+                    if (x as i32) > edge {
+                        edge = x as i32;
+                    }
+                } else if (x as i32) < edge {
+                    edge = x as i32;
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    edge / 2
+}
+
+fn blit_icon_before(d: &Desk, label_x: i32, center_y: i32, src: &[u8], min_ink_x: i32) {
+    // Keep the same gap from each icon's ink to its label.
+    let mut x = label_x - 9 - icon_ink_edge(src, true);
+    let ink_left = icon_ink_edge(src, false);
+    if x + ink_left < min_ink_x {
+        x = min_ink_x - ink_left;
+    }
+    blit_icon_centered(d, x, center_y, src);
+}
+
+fn build_wallpaper(d: &mut Desk) {
+    let w = d.w;
+    let h = d.h;
+    d.wall = alloc::vec::from_elem(0u32, w * h);
+    let mut y = 0usize;
+    while y < h {
+        let t = (y * 255 / h.max(1)) as u32;
+        let base = mix(0x0024_1f1b, 0x0012_110f, t);
+        let mut x = 0usize;
+        while x < w {
+            // Soft clay light from the upper left, like a lit wallpaper.
+            let dx = x as i32 - 180;
+            let dy = y as i32 - 40;
+            let dist = dx * dx + dy * dy;
+            let mut color = base;
+            if dist < 220 * 220 {
+                let a = (48 - dist / 1100).max(0) as u32;
+                color = blend(CLAY, base, a.min(36));
+            }
+            d.wall[y * w + x] = color;
+            x += 1;
+        }
+        y += 1;
+    }
+    // Paint the moose into the cached wallpaper.
+    let mx = w as i32 - wall::WALL_W as i32 - 36;
+    let my = TOP + 70;
+    let mut row = 0usize;
+    while row < wall::WALL_H {
+        let mut col = 0usize;
+        while col < wall::WALL_W {
+            let px = mx + col as i32;
+            let py = my + row as i32;
+            if px >= 0 && py >= 0 && px < w as i32 && py < h as i32 {
+                let idx = py as usize * w + px as usize;
+                let a = wall::WALL[row * wall::WALL_W + col] as u32;
+                if a != 0 {
+                    d.wall[idx] = blend(0x00e8_e2d6, d.wall[idx], a * 150 / 255);
+                }
+                let e = wall::EYE[row * wall::WALL_W + col] as u32;
+                if e != 0 {
+                    d.wall[idx] = blend(CLAY, d.wall[idx], e * 200 / 255);
+                }
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+}
+
+fn draw_wallpaper(d: &Desk) {
+    let mut y = 0usize;
+    while y < d.h {
+        let mut x = 0usize;
+        while x < d.w {
+            pixel(d, x as i32, y as i32, d.wall[y * d.w + x]);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn desk_icon_pos(i: usize) -> (i32, i32) {
+    let col = (i % 2) as i32;
+    let row = (i / 2) as i32;
+    (22 + col * 100, TOP + 16 + row * 92)
+}
+
+fn draw_desktop_icons(d: &Desk) {
+    let mut i = 0usize;
+    while i < LAUNCH_N {
+        let (x, y) = desk_icon_pos(i);
+        let hover = d.mx >= x - 8 && d.mx < x + 88 && d.my >= y - 6 && d.my < y + 74;
+        if hover {
+            fill_round(d, x - 8, y - 6, 96, 80, 12, 0x0026_221e);
+        }
+        draw_launch_icon(d, i, x + 16, y);
+        let label = launch_label(i);
+        let lx = x + 40 - ui_width(label) / 2;
+        // Soft label shadow so the name stays readable on the wallpaper.
+        ui_text(d, lx + 1, y + 54, label, 0x0008_0706);
+        ui_text(d, lx, y + 50, label, CREAM);
+        i += 1;
+    }
+}
+
+fn clock_text(out: &mut [u8; 5]) {
+    let date = rt::date();
+    out[0] = b'0' + ((date[3] / 10) as u8);
+    out[1] = b'0' + ((date[3] % 10) as u8);
+    out[2] = b':';
+    out[3] = b'0' + ((date[4] / 10) as u8);
+    out[4] = b'0' + ((date[4] % 10) as u8);
+}
+
+fn draw_panel(d: &Desk) {
+    fill(d, 0, 0, d.w as i32, TOP, PANEL);
+    hline(d, 0, TOP - 1, d.w as i32, LINE);
+    blit_rgba(d, 10, 7, &icons::MARK, icons::MARK_SIZE, icons::MARK_SIZE);
+    ui_text(d, 34, 8, b"Applications", CREAM);
+
+    let mut x = 168i32;
+    let mut i = 0usize;
+    while i < MAX_WIN {
+        if d.wins[i].open {
+            let label = title_of(d.wins[i].app);
+            let bw = 38 + ui_width(label);
+            if x + bw > d.w as i32 - 150 {
+                break;
+            }
+            let active = i == d.focus && !d.wins[i].minimized;
+            if active {
+                fill_round(d, x, 3, bw, 26, 6, SELECT);
+            }
+            blit_icon_before(d, x + 32, 16, icon_of(d.wins[i].app), x + 5);
+            ui_text(d, x + 32, 8, label, if active { CREAM } else { MUTED });
+            x += bw + 6;
+        }
+        i += 1;
+    }
+    let mut index = 0u64;
+    loop {
+        let mut info = rt::WinInfo {
+            id: 0, x: 0, y: 0, w: 0, h: 0, flags: 0, pixels: 0, title: [0; 32],
+        };
+        if rt::win_list(index, &mut info) != 0 {
+            break;
+        }
+        index += 1;
+        if info.flags & 2 != 0 {
+            continue;
+        }
+        let n = title_len(&info.title);
+        let bw = 38 + ui_width(&info.title[..n]);
+        if x + bw > d.w as i32 - 150 {
+            break;
+        }
+        let active = d.focus_client == info.id && !client_minimized(d, info.id);
+        if active {
+            fill_round(d, x, 3, bw, 26, 6, SELECT);
+        }
+        blit_icon_before(d, x + 32, 16, client_icon(&info.title), x + 5);
+        ui_text(d, x + 32, 8, &info.title[..n], if active { CREAM } else { MUTED });
+        x += bw + 6;
+    }
+
+    let info = rt::gpu_info();
+    if info.flags & 2 != 0 {
+        fill_circle(d, d.w as i32 - 92, 16, 3, CLAY);
+        ui_text(d, d.w as i32 - 84, 8, b"virgl", MUTED);
+    }
+    let mut clock = [0u8; 5];
+    clock_text(&mut clock);
+    ui_text(d, d.w as i32 - 48, 8, &clock, CREAM);
+
+    if d.menu {
+        let menu_h = 16 + (MENU_N as i32) * 32;
+        draw_shadow(d, 8, TOP + 6, 220, menu_h);
+        fill_round(d, 8, TOP + 6, 220, menu_h, 10, 0x0026_2320);
+        stroke_round(d, 8, TOP + 6, 220, menu_h, 10, LINE);
+        let mut k = 0usize;
+        while k < MENU_N {
+            let y = TOP + 14 + (k as i32) * 32;
+            let hover = d.mx >= 16 && d.mx < 220 && d.my >= y - 4 && d.my < y + 30;
+            if hover {
+                fill_round(d, 16, y - 4, 204, 34, 7, SELECT);
+            }
+            blit_icon_before(d, 58, y + 16, launch_icon(k), 20);
+            ui_text(d, 58, y + 8, launch_label(k), CREAM);
+            k += 1;
+        }
+    }
+}
+
+fn dock_geom(d: &Desk) -> (i32, i32, i32) {
+    let width = (LAUNCH_N as i32) * 48 + ((LAUNCH_N as i32) - 1) * 16 + 28;
+    let x = (d.w as i32 - width) / 2;
+    let y = d.h as i32 - 78;
+    (x, y, width)
+}
+
+fn launch_is_open(d: &Desk, i: usize) -> bool {
+    if i == 0 || i == 1 {
+        let mut w = 0usize;
+        while w < MAX_WIN {
+            if d.wins[w].open && d.wins[w].app == app_at(i) {
+                return true;
+            }
+            w += 1;
+        }
+        return false;
+    }
+    let want = launch_label(i);
+    let mut index = 0u64;
+    loop {
+        let mut info = rt::WinInfo {
+            id: 0, x: 0, y: 0, w: 0, h: 0, flags: 0, pixels: 0, title: [0; 32],
+        };
+        if rt::win_list(index, &mut info) != 0 {
+            break;
+        }
+        if info.flags & 2 == 0 && title_is(&info.title, want) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn draw_dock(d: &Desk) {
+    let (x, y, width) = dock_geom(d);
+    blend_round(d, x + 1, y + 6, width, DOCK_H, 16, 0x0000_0000, 70);
+    fill_round(d, x, y, width, DOCK_H, 16, 0x0024_211e);
+    stroke_round(d, x, y, width, DOCK_H, 16, 0x003c_3832);
+    let mut i = 0usize;
+    while i < LAUNCH_N {
+        let ix = x + 14 + (i as i32) * 64;
+        let hover = d.mx >= ix && d.mx < ix + 48 && d.my >= y + 8 && d.my < y + 58;
+        if hover {
+            fill_round(d, ix - 4, y + 6, 56, 52, 12, HOVER);
+        }
+        draw_launch_icon(d, i, ix, y + 9);
+        if launch_is_open(d, i) {
+            fill_circle(d, ix + 24, y + 60, 2, CLAY);
+        }
+        i += 1;
+    }
+}
+
+fn draw_cursor(d: &Desk) {
+    // Classic arrow: dark outline, cream fill.
+    let rows: [u16; 16] = [
+        0b1000_0000_0000_0000,
+        0b1100_0000_0000_0000,
+        0b1110_0000_0000_0000,
+        0b1111_0000_0000_0000,
+        0b1111_1000_0000_0000,
+        0b1111_1100_0000_0000,
+        0b1111_1110_0000_0000,
+        0b1111_1111_0000_0000,
+        0b1111_1111_1000_0000,
+        0b1111_1100_0000_0000,
+        0b1110_1100_0000_0000,
+        0b1100_0110_0000_0000,
+        0b1000_0110_0000_0000,
+        0b0000_0011_0000_0000,
+        0b0000_0011_0000_0000,
+        0b0000_0000_0000_0000,
+    ];
+    let mut y = 0i32;
+    while y < 16 {
+        let mut x = 0i32;
+        while x < 16 {
+            let bit = (rows[y as usize] >> (15 - x)) & 1;
+            if bit != 0 {
+                let edge = x == 0
+                    || y == 0
+                    || ((rows[y as usize] >> (15 - (x - 1).max(0))) & 1) == 0
+                    || (y > 0 && ((rows[(y - 1) as usize] >> (15 - x)) & 1) == 0);
+                pixel(d, d.mx + x, d.my + y, if edge { 0x0010_0f0e } else { WHITE });
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+const LAUNCH_N: usize = 8;
+const MENU_N: usize = 10;
+const CLIENT_TITLE: i32 = 36;
+
+fn launch_label(i: usize) -> &'static [u8] {
+    match i {
+        0 => b"Terminal",
+        1 => b"Files",
+        2 => b"Editor",
+        3 => b"Calculator",
+        4 => b"Viewer",
+        5 => b"Monitor",
+        6 => b"Settings",
+        7 => b"Clock",
+        8 => b"About",
+        _ => b"Display",
+    }
+}
+
+fn launch_prog(i: usize) -> (&'static str, &'static str) {
+    match i {
+        2 => ("edit", "README"),
+        3 => ("calculator", ""),
+        4 => ("view", "work/moose.ppm"),
+        5 => ("monitor", ""),
+        6 => ("settings", ""),
+        7 => ("clock", ""),
+        _ => ("", ""),
+    }
+}
+
+fn launch_icon(i: usize) -> &'static [u8] {
+    match i {
+        0 => &icons::TERM,
+        1 => &icons::FILES,
+        2 => &icons::EDIT,
+        3 => &icons::CALC,
+        4 => &icons::VIEW,
+        5 => &icons::MON,
+        6 => &icons::SETT,
+        7 => &icons::CLOCK,
+        8 => &icons::ABOUT,
+        _ => &icons::DISP,
+    }
+}
+
+fn draw_launch_icon(d: &Desk, i: usize, x: i32, y: i32) {
+    blit_rgba(d, x, y, launch_icon(i), icons::ICON, icons::ICON);
+}
+
+fn title_is(title: &[u8; 32], name: &[u8]) -> bool {
+    let n = title_len(title);
+    if n != name.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < n {
+        if title[i] != name[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn client_icon(title: &[u8; 32]) -> &'static [u8] {
+    if title_is(title, b"Editor") {
+        &icons::EDIT
+    } else if title_is(title, b"Calculator") {
+        &icons::CALC
+    } else if title_is(title, b"Viewer") {
+        &icons::VIEW
+    } else if title_is(title, b"Monitor") {
+        &icons::MON
+    } else if title_is(title, b"Settings") {
+        &icons::SETT
+    } else if title_is(title, b"Clock") {
+        &icons::CLOCK
+    } else {
+        &icons::ABOUT
+    }
+}
+
+fn in_round(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, r: i32) -> bool {
+    if px < x || py < y || px >= x + w || py >= y + h {
+        return false;
+    }
+    let lx = px - x;
+    let ly = py - y;
+    let mut cx = -1;
+    let mut cy = -1;
+    if lx < r && ly < r {
+        cx = r - 1 - lx;
+        cy = r - 1 - ly;
+    } else if lx >= w - r && ly < r {
+        cx = lx - (w - r);
+        cy = r - 1 - ly;
+    } else if lx < r && ly >= h - r {
+        cx = r - 1 - lx;
+        cy = ly - (h - r);
+    } else if lx >= w - r && ly >= h - r {
+        cx = lx - (w - r);
+        cy = ly - (h - r);
+    }
+    if cx < 0 {
+        return true;
+    }
+    cx * cx + cy * cy <= r * r
+}
+
+fn title_len(title: &[u8; 32]) -> usize {
+    let mut n = 0usize;
+    while n < 32 && title[n] != 0 {
+        n += 1;
+    }
+    n
+}
+
+fn client_minimized(d: &Desk, id: u32) -> bool {
+    let mut i = 0usize;
+    while i < d.min_n {
+        if d.min_client[i] == id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn set_client_minimized(d: &mut Desk, id: u32, hide: bool) {
+    let mut i = 0usize;
+    while i < d.min_n {
+        if d.min_client[i] == id {
+            if !hide {
+                d.min_client[i] = d.min_client[d.min_n - 1];
+                d.min_n -= 1;
+            }
+            return;
+        }
+        i += 1;
+    }
+    if hide && d.min_n < d.min_client.len() {
+        d.min_client[d.min_n] = id;
+        d.min_n += 1;
+    }
+}
+
+fn client_named(want: &[u8]) -> Option<u32> {
+    let mut index = 0u64;
+    loop {
+        let mut info = rt::WinInfo {
+            id: 0, x: 0, y: 0, w: 0, h: 0, flags: 0, pixels: 0, title: [0; 32],
+        };
+        if rt::win_list(index, &mut info) != 0 {
+            break;
+        }
+        if info.flags & 2 == 0 && title_is(&info.title, want) {
+            return Some(info.id);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn client_seen(d: &Desk, id: u32) -> bool {
+    let mut i = 0usize;
+    while i < d.seen_n {
+        if d.seen[i] == id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn cascade_slot(n: i32, w: i32, h: i32) -> (i32, i32) {
+    // Keep stepping down so the window behind keeps a full title bar.
+    // Wrapping back to the top hid those titles under the newest window.
+    let mut x = 200 + n * 40;
+    let mut y = 56 + n * 40;
+    if x + w > 1268 {
+        x = 1268 - w;
+    }
+    if y + h > 708 {
+        y = 708 - h;
+    }
+    let floor = 40 + n * 36;
+    if y < floor && floor + h <= 708 {
+        y = floor;
+    }
+    if x < 16 {
+        x = 16;
+    }
+    if y < 40 {
+        y = 40;
+    }
+    (x, y)
+}
+
+fn open_window_count(d: &Desk) -> i32 {
+    let mut n = 0i32;
+    let mut i = 0usize;
+    while i < MAX_WIN {
+        if d.wins[i].open {
+            n += 1;
+        }
+        i += 1;
+    }
+    let mut index = 0u64;
+    loop {
+        let mut info = rt::WinInfo {
+            id: 0, x: 0, y: 0, w: 0, h: 0, flags: 0, pixels: 0, title: [0; 32],
+        };
+        if rt::win_list(index, &mut info) != 0 {
+            break;
+        }
+        index += 1;
+        if info.flags & 2 == 0 {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn place_new_client(d: &Desk, info: &rt::WinInfo) {
+    // Continue the same cascade as About and Display, counting every open window.
+    let mut n = 0i32;
+    let mut i = 0usize;
+    while i < MAX_WIN {
+        if d.wins[i].open {
+            n += 1;
+        }
+        i += 1;
+    }
+    let mut index = 0u64;
+    loop {
+        let mut other = rt::WinInfo {
+            id: 0, x: 0, y: 0, w: 0, h: 0, flags: 0, pixels: 0, title: [0; 32],
+        };
+        if rt::win_list(index, &mut other) != 0 {
+            break;
+        }
+        index += 1;
+        if other.id != info.id && other.flags & 2 == 0 {
+            n += 1;
+        }
+    }
+    let w = info.w as i32;
+    let h = info.h as i32 + CLIENT_TITLE;
+    let (x, y) = cascade_slot(n, w, h);
+    rt::win_move(info.id, x, y);
+}
+
+fn sync_clients(d: &mut Desk) {
+    let mut live = [0u32; 12];
+    let mut live_n = 0usize;
+    let mut index = 0u64;
+    loop {
+        let mut info = rt::WinInfo {
+            id: 0, x: 0, y: 0, w: 0, h: 0, flags: 0, pixels: 0, title: [0; 32],
+        };
+        if rt::win_list(index, &mut info) != 0 {
+            break;
+        }
+        index += 1;
+        if info.flags & 2 != 0 {
+            rt::win_release(info.id);
+            set_client_minimized(d, info.id, false);
+            if d.focus_client == info.id {
+                d.focus_client = 0;
+            }
+            continue;
+        }
+        if live_n < live.len() {
+            live[live_n] = info.id;
+            live_n += 1;
+        }
+        if !client_seen(d, info.id) {
+            if d.seen_n < d.seen.len() {
+                d.seen[d.seen_n] = info.id;
+                d.seen_n += 1;
+            }
+            place_new_client(d, &info);
+            d.focus_client = info.id;
+            rt::win_focus(info.id);
+        }
+    }
+    let mut kept = 0usize;
+    let mut i = 0usize;
+    while i < d.seen_n {
+        let id = d.seen[i];
+        let mut alive = false;
+        let mut k = 0usize;
+        while k < live_n {
+            if live[k] == id {
+                alive = true;
+            }
+            k += 1;
+        }
+        if alive {
+            d.seen[kept] = id;
+            kept += 1;
+        }
+        i += 1;
+    }
+    d.seen_n = kept;
+    if d.focus_client != 0 {
+        let mut alive = false;
+        let mut k = 0usize;
+        while k < live_n {
+            if live[k] == d.focus_client {
+                alive = true;
+            }
+            k += 1;
+        }
+        if !alive {
+            d.focus_client = 0;
+        }
+    }
+}
+
+fn blit_client(d: &Desk, info: &rt::WinInfo) {
+    let x = info.x;
+    let y = info.y;
+    let w = info.w as i32;
+    let h = info.h as i32;
+    let focused = d.focus_client == info.id;
+    draw_shadow(d, x, y, w, h + CLIENT_TITLE);
+    fill_round(d, x, y, w, h + CLIENT_TITLE, 10, WIN);
+    fill_round(d, x, y, w, CLIENT_TITLE + 10, 10, if focused { TITLE } else { TITLE_DIM });
+    fill(d, x + 1, y + CLIENT_TITLE, w - 2, 10, WIN);
+    hline(d, x + 1, y + CLIENT_TITLE, w - 2, LINE);
+    blit_icon_before(d, x + 42, y + 18, client_icon(&info.title), x + 10);
+    let n = title_len(&info.title);
+    ui_text(d, x + 42, y + 10, &info.title[..n], if focused { CREAM } else { MUTED });
+    draw_title_button(d, x + w - 50, y + 9, 0, focused);
+    draw_title_button(d, x + w - 26, y + 9, 2, focused);
+    stroke_round(d, x, y, w, h + CLIENT_TITLE, 10, if focused { 0x0048_4038 } else { LINE });
+    if info.pixels != 0 {
+        let mut row = 0i32;
+        while row < h {
+            let mut col = 0i32;
+            while col < w {
+                let px = x + col;
+                let py = y + CLIENT_TITLE + row;
+                if in_round(px, py, x, y, w, h + CLIENT_TITLE, 10) {
+                    let addr = info.pixels + (row as u64) * (info.w as u64) * 4 + (col as u64) * 4;
+                    let color = unsafe { read32(addr) };
+                    pixel(d, px, py, color);
+                }
+                col += 1;
+            }
+            row += 1;
+        }
+    }
+}
+
+fn each_client(d: &Desk, draw_them: bool) {
+    let mut index = 0u64;
+    loop {
+        let mut info = rt::WinInfo {
+            id: 0,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            flags: 0,
+            pixels: 0,
+            title: [0; 32],
+        };
+        if rt::win_list(index, &mut info) != 0 {
+            break;
+        }
+        if info.flags & 2 != 0 {
+            rt::win_release(info.id);
+        } else if draw_them {
+            blit_client(d, &info);
+        }
+        index += 1;
+    }
+}
+
+fn client_at(d: &Desk, x: i32, y: i32) -> Option<rt::WinInfo> {
+    let mut found = None;
+    let mut index = 0u64;
+    loop {
+        let mut info = rt::WinInfo {
+            id: 0, x: 0, y: 0, w: 0, h: 0, flags: 0, pixels: 0, title: [0; 32],
+        };
+        if rt::win_list(index, &mut info) != 0 {
+            break;
+        }
+        if info.flags & 2 == 0
+            && !client_minimized(d, info.id)
+            && x >= info.x
+            && y >= info.y
+            && x < info.x + info.w as i32
+            && y < info.y + CLIENT_TITLE + info.h as i32
+        {
+            found = Some(info);
+        }
+        index += 1;
+    }
+    found
+}
+
+fn launch(d: &mut Desk, i: usize) {
+    d.menu = false;
+    if i == 0 {
+        open_app(d, App::Terminal);
+        d.focus_client = 0;
+    } else if i == 1 {
+        open_app(d, App::Files);
+        d.focus_client = 0;
+    } else if i == 8 {
+        open_app(d, App::About);
+        d.focus_client = 0;
+    } else if i == 9 {
+        open_app(d, App::Gpu);
+        d.focus_client = 0;
+    } else if let Some(id) = client_named(launch_label(i)) {
+        set_client_minimized(d, id, false);
+        d.focus_client = id;
+        rt::win_focus(id);
+    } else {
+        let (prog, arg) = launch_prog(i);
+        let pid = rt::spawn(prog, arg);
+        if pid > 0 && d.kid_count < d.kids.len() {
+            d.kids[d.kid_count] = pid;
+            d.kid_count += 1;
+        }
+    }
+}
+
+fn reap_kids(d: &mut Desk) {
+    let mut i = 0usize;
+    while i < d.kid_count {
+        let code = rt::wait_timeout(d.kids[i], 0);
+        if code != -11 {
+            d.kids[i] = d.kids[d.kid_count - 1];
+            d.kid_count -= 1;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn draw_clients(d: &Desk) {
+    let mut index = 0u64;
+    let mut focused = None;
+    loop {
+        let mut info = rt::WinInfo {
+            id: 0, x: 0, y: 0, w: 0, h: 0, flags: 0, pixels: 0, title: [0; 32],
+        };
+        if rt::win_list(index, &mut info) != 0 {
+            break;
+        }
+        if info.flags & 2 != 0 {
+            rt::win_release(info.id);
+        } else if client_minimized(d, info.id) {
+        } else if d.focus_client == info.id {
+            focused = Some(info);
+        } else {
+            blit_client(d, &info);
+        }
+        index += 1;
+    }
+    if let Some(info) = focused {
+        blit_client(d, &info);
+    }
+}
+
+fn draw(d: &Desk) {
+    draw_wallpaper(d);
+    draw_desktop_icons(d);
+    let mut i = 0usize;
+    while i < MAX_WIN {
+        if d.wins[i].open
+            && !d.wins[i].minimized
+            && (i != d.focus || d.focus_client != 0)
+        {
+            draw_window(d, &d.wins[i], false);
+        }
+        i += 1;
+    }
+    // Clients opened later sit above unfocused builtins, so a covered window
+    // keeps a title strip instead of only its buttons.
+    draw_clients(d);
+    if d.focus_client != 0 {
+        let mut index = 0u64;
+        loop {
+            let mut info = rt::WinInfo {
+                id: 0, x: 0, y: 0, w: 0, h: 0, flags: 0, pixels: 0, title: [0; 32],
+            };
+            if rt::win_list(index, &mut info) != 0 {
+                break;
+            }
+            if info.id == d.focus_client && info.flags & 2 == 0 && !client_minimized(d, info.id) {
+                blit_client(d, &info);
+                break;
+            }
+            index += 1;
+        }
+    } else if d.focus < MAX_WIN && d.wins[d.focus].open && !d.wins[d.focus].minimized {
+        draw_window(d, &d.wins[d.focus], true);
+    }
+    draw_panel(d);
+    draw_dock(d);
+    draw_cursor(d);
+}
+
+fn dock_app(d: &Desk, x: i32, y: i32) -> Option<App> {
+    let (dx, dy, _) = dock_geom(d);
+    if y < dy || y >= dy + DOCK_H {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < LAUNCH_N {
+        let ix = dx + 14 + (i as i32) * 64;
+        if x >= ix && x < ix + 48 {
+            return Some(app_at(i.min(3)));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn dock_launch_at(d: &Desk, x: i32, y: i32) -> Option<usize> {
+    let (dx, dy, _) = dock_geom(d);
+    if y < dy || y >= dy + DOCK_H {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < LAUNCH_N {
+        let ix = dx + 14 + (i as i32) * 64;
+        if x >= ix && x < ix + 48 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn desktop_icon_at(d: &Desk, x: i32, y: i32) -> Option<App> {
+    let mut i = 0usize;
+    while i < LAUNCH_N {
+        let (ix, iy) = desk_icon_pos(i);
+        if x >= ix - 8 && x < ix + 88 && y >= iy - 6 && y < iy + 74 {
+            return Some(app_at(i.min(3)));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn desktop_launch_at(x: i32, y: i32) -> Option<usize> {
+    let mut i = 0usize;
+    while i < LAUNCH_N {
+        let (ix, iy) = desk_icon_pos(i);
+        if x >= ix - 8 && x < ix + 88 && y >= iy - 6 && y < iy + 74 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn panel_window_at(d: &Desk, x: i32, y: i32) -> Option<usize> {
+    if y < 3 || y >= 29 {
+        return None;
+    }
+    let mut bx = 168i32;
+    let mut i = 0usize;
+    while i < MAX_WIN {
+        if d.wins[i].open {
+            let label = title_of(d.wins[i].app);
+            let bw = 38 + ui_width(label);
+            if bx + bw > d.w as i32 - 150 {
+                break;
+            }
+            if x >= bx && x < bx + bw {
+                return Some(i);
+            }
+            bx += bw + 6;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn panel_client_at(d: &Desk, x: i32, y: i32) -> Option<u32> {
+    if y < 3 || y >= 29 {
+        return None;
+    }
+    let mut bx = 168i32;
+    let mut i = 0usize;
+    while i < MAX_WIN {
+        if d.wins[i].open {
+            let bw = 38 + ui_width(title_of(d.wins[i].app));
+            if bx + bw > d.w as i32 - 150 {
+                return None;
+            }
+            bx += bw + 6;
+        }
+        i += 1;
+    }
+    let mut index = 0u64;
+    loop {
+        let mut info = rt::WinInfo {
+            id: 0, x: 0, y: 0, w: 0, h: 0, flags: 0, pixels: 0, title: [0; 32],
+        };
+        if rt::win_list(index, &mut info) != 0 {
+            break;
+        }
+        index += 1;
+        if info.flags & 2 != 0 {
+            continue;
+        }
+        let n = title_len(&info.title);
+        let bw = 38 + ui_width(&info.title[..n]);
+        if bx + bw > d.w as i32 - 150 {
+            break;
+        }
+        if x >= bx && x < bx + bw {
+            return Some(info.id);
+        }
+        bx += bw + 6;
+    }
+    None
+}
+
+fn files_click(d: &mut Desk, w: &Window) {
+    let top = w.y + TITLE_H + 24;
+    let body = top + 34;
+    let status_y = w.y + w.h - 24;
+    if d.my >= top && d.my < top + 34 && d.mx >= w.x + 12 && d.mx < w.x + 40 {
+        go_up(d);
+        return;
+    }
+    let places: [&[u8]; 5] = [b"", b"work", b"bin", b"etc", b"tmp"];
+    let mut p = 0usize;
+    while p < 5 {
+        let y = body + 36 + (p as i32) * 30;
+        if d.mx >= w.x + 8 && d.mx < w.x + 160 && d.my >= y - 4 && d.my < y + 22 {
+            set_cwd(d, places[p]);
+            return;
+        }
+        p += 1;
+    }
+    let mut y = body + 34;
+    let mut i = 0usize;
+    while i < d.file_count && y + 24 < status_y {
+        if d.mx >= w.x + 176 && d.mx < w.x + w.w - 8 && d.my >= y - 2 && d.my < y + 22 {
+            d.selected = i as i32;
+            if d.files[i].kind == 2 {
+                let mut name = [0u8; 48];
+                let n = d.files[i].len;
+                name[..n].copy_from_slice(&d.files[i].name[..n]);
+                enter_dir(d, &name[..n]);
+            }
+            return;
+        }
+        y += 26;
+        i += 1;
+    }
+}
+
+fn menubar_hit(d: &Desk, w: &Window) -> i32 {
+    if d.my < w.y + TITLE_H || d.my >= w.y + TITLE_H + 24 {
+        return -1;
+    }
+    let n = menubar_count(w.app);
+    let mut i = 0usize;
+    while i < n {
+        let x = menubar_label_x(w, i);
+        let label = menubar_label(w.app, i);
+        if d.mx >= x - 6 && d.mx < x + ui_width(label) + 6 {
+            return i as i32;
+        }
+        i += 1;
+    }
+    -1
+}
+
+fn win_menu_action(d: &mut Desk, idx: usize) {
+    let app = d.wins[idx].app;
+    let menu = d.win_menu;
+    d.win_menu = -1;
+    if menu == 0 {
+        d.wins[idx].open = false;
+        d.drag = -1;
+    } else if app == App::Files && menu == 1 {
+        set_cwd(d, b"");
+    } else {
+        open_app(d, App::About);
+    }
+}
+
+fn on_click(d: &mut Desk) {
+    if d.menu {
+        let menu_h = 16 + (MENU_N as i32) * 32;
+        if d.mx >= 8 && d.mx < 228 && d.my >= TOP + 6 && d.my < TOP + 6 + menu_h {
+            let row = ((d.my - (TOP + 14)) / 32) as usize;
+            if row < MENU_N {
+                launch(d, row);
+            }
+            return;
+        }
+        d.menu = false;
+    }
+    if d.my < TOP {
+        if d.mx < 160 {
+            d.win_menu = -1;
+            d.menu = !d.menu;
+            return;
+        }
+        if let Some(idx) = panel_window_at(d, d.mx, d.my) {
+            d.win_menu = -1;
+            d.wins[idx].minimized = false;
+            d.focus = idx;
+            d.focus_client = 0;
+            return;
+        }
+        if let Some(id) = panel_client_at(d, d.mx, d.my) {
+            d.win_menu = -1;
+            set_client_minimized(d, id, false);
+            d.focus_client = id;
+            rt::win_focus(id);
+        }
+        return;
+    }
+    if let Some(i) = dock_launch_at(d, d.mx, d.my) {
+        d.win_menu = -1;
+        launch(d, i);
+        return;
+    }
+    if d.win_menu >= 0
+        && d.focus_client == 0
+        && d.focus < MAX_WIN
+        && d.wins[d.focus].open
+        && !d.wins[d.focus].minimized
+    {
+        let w = d.wins[d.focus];
+        let index = d.win_menu as usize;
+        if index < menubar_count(w.app) {
+            let x = menubar_label_x(&w, index) - 6;
+            let y = w.y + TITLE_H + 24;
+            let item = menubar_item(w.app, d.win_menu);
+            let mw = (ui_width(item) + 28).max(96);
+            if d.mx >= x && d.mx < x + mw && d.my >= y && d.my < y + 34 {
+                win_menu_action(d, d.focus);
+                return;
+            }
+        }
+        let hit_menu = menubar_hit(d, &w);
+        if hit_menu >= 0 {
+            d.win_menu = if d.win_menu == hit_menu { -1 } else { hit_menu };
+            return;
+        }
+        d.win_menu = -1;
+    }
+    let builtin_front = d.focus_client == 0
+        && d.focus < MAX_WIN
+        && d.wins[d.focus].open
+        && !d.wins[d.focus].minimized
+        && hit(&d.wins[d.focus], d.mx, d.my);
+    let mut front_client = None;
+    if d.focus_client != 0 {
+        let mut index = 0u64;
+        loop {
+            let mut info = rt::WinInfo {
+                id: 0, x: 0, y: 0, w: 0, h: 0, flags: 0, pixels: 0, title: [0; 32],
+            };
+            if rt::win_list(index, &mut info) != 0 {
+                break;
+            }
+            if info.id == d.focus_client
+                && info.flags & 2 == 0
+                && !client_minimized(d, info.id)
+                && d.mx >= info.x
+                && d.my >= info.y
+                && d.mx < info.x + info.w as i32
+                && d.my < info.y + CLIENT_TITLE + info.h as i32
+            {
+                front_client = Some(info);
+                break;
+            }
+            index += 1;
+        }
+    }
+    if !builtin_front {
+        let hit_client = if front_client.is_some() {
+            front_client
+        } else {
+            client_at(d, d.mx, d.my)
+        };
+        if let Some(info) = hit_client {
+        d.focus_client = info.id;
+        rt::win_focus(info.id);
+        if d.my < info.y + CLIENT_TITLE {
+            if d.mx >= info.x + info.w as i32 - 26 {
+                rt::win_send(info.id, &rt::WinEvent { kind: 5, a: 0, b: 0, c: 0 });
+                d.drag_client = 0;
+                return;
+            }
+            if d.mx >= info.x + info.w as i32 - 50 && d.mx < info.x + info.w as i32 - 32 {
+                set_client_minimized(d, info.id, true);
+                d.focus_client = 0;
+                d.drag_client = 0;
+                return;
+            }
+            d.drag_client = info.id;
+            d.drag_dx = d.mx - info.x;
+            d.drag_dy = d.my - info.y;
+            return;
+        }
+        rt::win_send(info.id, &rt::WinEvent { kind: 3, a: d.mx - info.x, b: d.my - info.y - CLIENT_TITLE, c: 1 });
+        return;
+        }
+    }
+    let mut order = [0usize; MAX_WIN];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < MAX_WIN {
+        if d.wins[i].open && !d.wins[i].minimized && i != d.focus {
+            order[n] = i;
+            n += 1;
+        }
+        i += 1;
+    }
+    if d.focus < MAX_WIN && d.wins[d.focus].open && !d.wins[d.focus].minimized {
+        order[n] = d.focus;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        let idx = order[n];
+        let w = d.wins[idx];
+        if !hit(&w, d.mx, d.my) {
+            continue;
+        }
+        d.focus = idx;
+        d.focus_client = 0;
+        if d.my < w.y + TITLE_H {
+            if d.mx >= w.x + w.w - 26 {
+                d.wins[idx].open = false;
+                d.drag = -1;
+                return;
+            }
+            if d.mx >= w.x + w.w - 50 && d.mx < w.x + w.w - 32 {
+                toggle_max(d, idx);
+                d.drag = -1;
+                return;
+            }
+            if d.mx >= w.x + w.w - 74 && d.mx < w.x + w.w - 56 {
+                d.wins[idx].minimized = true;
+                d.drag = -1;
+                return;
+            }
+            if !w.maximized {
+                d.drag = idx as i32;
+                d.drag_dx = d.mx - w.x;
+                d.drag_dy = d.my - w.y;
+            }
+        } else if menubar_hit(d, &w) >= 0 {
+            d.win_menu = menubar_hit(d, &w);
+        } else if w.app == App::Files {
+            files_click(d, &w);
+        }
+        return;
+    }
+    if let Some(i) = desktop_launch_at(d.mx, d.my) {
+        launch(d, i);
+    }
+}
+
+fn on_key(d: &mut Desk, ch: u8) {
+    if ch == 27 {
+        d.menu = false;
+        d.win_menu = -1;
+        return;
+    }
+    if d.focus_client != 0 {
+        rt::win_send(d.focus_client, &rt::WinEvent { kind: 1, a: ch as i32, b: 0, c: 0 });
+        return;
+    }
+    if d.focus >= MAX_WIN || !d.wins[d.focus].open || d.wins[d.focus].minimized {
+        return;
+    }
+    if d.wins[d.focus].app != App::Terminal {
+        return;
+    }
+    if ch == b'\n' {
+        run_command(d);
+    } else if ch == 0x7f || ch == 8 {
+        if d.input_len > 0 {
+            d.input_len -= 1;
+        }
+    } else if ch >= 32 && ch < 127 && d.input_len < d.input.len() {
+        d.input[d.input_len] = ch;
+        d.input_len += 1;
+    }
+}
+
+fn main() {
+    let Some(fb) = rt::fb_acquire() else {
+        rt::println("desktop: no framebuffer");
+        rt::exit(1);
+    };
+    rt::raw_mode(true);
+    let mut d = Desk {
+        fb: fb.addr,
+        w: fb.width as usize,
+        h: fb.height as usize,
+        pitch: fb.pitch,
+        wall: alloc::vec::Vec::new(),
+        wins: [Window {
+            open: false,
+            minimized: false,
+            maximized: false,
+            app: App::Terminal,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            rx: 0,
+            ry: 0,
+            rw: 0,
+            rh: 0,
+        }; MAX_WIN],
+        focus: 0,
+        drag: -1,
+        drag_dx: 0,
+        drag_dy: 0,
+        mx: 0,
+        my: 0,
+        buttons: 0,
+        prev_buttons: 0,
+        menu: false,
+        term: [0; 4096],
+        term_len: 0,
+        input: [0; 96],
+        input_len: 0,
+        files: [FileEnt {
+            kind: 0,
+            size: 0,
+            len: 0,
+            name: [0; 48],
+        }; MAX_FILES],
+        file_count: 0,
+        cwd: [0; 64],
+        cwd_len: 0,
+        selected: -1,
+        focus_client: 0,
+        drag_client: 0,
+        kids: [0; 8],
+        kid_count: 0,
+        seen: [0; 12],
+        seen_n: 0,
+        min_client: [0; 12],
+        min_n: 0,
+        win_menu: -1,
+    };
+    build_wallpaper(&mut d);
+    open_app(&mut d, App::Terminal);
+    open_app(&mut d, App::Files);
+    d.focus = 0;
+    d.input[..2].copy_from_slice(b"ls");
+    d.input_len = 2;
+    run_command(&mut d);
+    let info = rt::gpu_info();
+    rt::print("desktop: ready ");
+    rt::print_u64(fb.width);
+    rt::print("x");
+    rt::print_u64(fb.height);
+    rt::print(" flags=");
+    rt::print_u64(info.flags);
+    rt::print("\n");
+
+    let mut key = [0u8; 1];
+    loop {
+        let m = rt::poll_mouse();
+        d.mx = m.x;
+        d.my = m.y;
+        d.buttons = m.buttons;
+        let pressed = d.buttons & 1 != 0 && d.prev_buttons & 1 == 0;
+        let released = d.buttons & 1 == 0 && d.prev_buttons & 1 != 0;
+        if pressed {
+            on_click(&mut d);
+        }
+        if released {
+            d.drag = -1;
+            if d.drag_client != 0 {
+                if let Some(info) = client_at(&d, d.mx, d.my) {
+                    rt::win_send(info.id, &rt::WinEvent { kind: 4, a: d.mx - info.x, b: d.my - info.y - CLIENT_TITLE, c: 0 });
+                }
+            }
+            d.drag_client = 0;
+        }
+        if d.drag_client != 0 && d.buttons & 1 != 0 {
+            let mut nx = d.mx - d.drag_dx;
+            let mut ny = d.my - d.drag_dy;
+            if ny < TOP {
+                ny = TOP;
+            }
+            if nx < 0 {
+                nx = 0;
+            }
+            rt::win_move(d.drag_client, nx, ny);
+        }
+        if d.drag >= 0 && d.buttons & 1 != 0 {
+            let idx = d.drag as usize;
+            d.wins[idx].x = d.mx - d.drag_dx;
+            d.wins[idx].y = d.my - d.drag_dy;
+            if d.wins[idx].y < TOP {
+                d.wins[idx].y = TOP;
+            }
+        }
+        d.prev_buttons = d.buttons;
+        while rt::poll_key(&mut key) {
+            on_key(&mut d, key[0]);
+        }
+        reap_kids(&mut d);
+        sync_clients(&mut d);
+        draw(&d);
+        rt::fb_present();
+        rt::sleep_ms(16);
+    }
+}

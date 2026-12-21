@@ -16,7 +16,9 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build", "initramfs.tar")
 PROGRAMS = ["shell", "hello", "threads", "bench", "crash", "execer",
             "agent", "mcpserve", "calc", "netping", "nethttp", "ping",
-            "curl", "sh", "bob", "bobmcp"]
+            "curl", "sh", "bob", "bobmcp", "desktop",
+            "edit", "calculator", "view", "monitor", "settings", "clock",
+            "chromif"]
 
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 with tarfile.open(OUT, "w", format=tarfile.USTAR_FORMAT) as tar:
@@ -44,6 +46,32 @@ with tarfile.open(OUT, "w", format=tarfile.USTAR_FORMAT) as tar:
     info.mtime = 0
     tar.addfile(info, io.BytesIO(ext))
     print(f"work/extensions/greet.js: {len(ext)} bytes")
+    ppm_path = os.path.join(ROOT, "build", "moose.ppm")
+    try:
+        from PIL import Image
+        src = Image.open(os.path.join(ROOT, "assets", "mascot-reference.png")).convert("RGB")
+        src.thumbnail((200, 160))
+        raw = src.tobytes()
+        header = f"P6\n{src.size[0]} {src.size[1]}\n255\n".encode("ascii")
+        data = header + raw
+        open(ppm_path, "wb").write(data)
+        info = tarfile.TarInfo("work/moose.ppm")
+        info.size = len(data)
+        info.mode = 0o644
+        info.mtime = 0
+        tar.addfile(info, io.BytesIO(data))
+        print(f"work/moose.ppm: {len(data)} bytes")
+    except Exception as exc:
+        print(f"work/moose.ppm skipped: {exc}")
+    font = os.path.join(ROOT, "build", "cjk.font")
+    if os.path.exists(font):
+        data = open(font, "rb").read()
+        info = tarfile.TarInfo("etc/cjk.font")
+        info.size = len(data)
+        info.mode = 0o644
+        info.mtime = 0
+        tar.addfile(info, io.BytesIO(data))
+        print(f"etc/cjk.font: {len(data)} bytes")
 
 data = open(OUT, "rb").read()
 print(f"{OUT}: {len(data)} bytes sha256={hashlib.sha256(data).hexdigest()}")

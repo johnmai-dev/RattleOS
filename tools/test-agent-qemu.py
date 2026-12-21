@@ -20,6 +20,7 @@ class Qemu:
     def __init__(self, log_path):
         self.proc = subprocess.Popen(
             ["qemu-system-x86_64", "-m", "512", "-cpu", "max", "-kernel", KERNEL, "-initrd", os.path.join(OS_DIR, "build", "initramfs.tar"),
+             "-vga", "none", "-device", "VGA,rombar=0",
              "-serial", "stdio", "-display", "none",
              "-device", "isa-debug-exit,iobase=0x501,iosize=0x04", "-no-reboot"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

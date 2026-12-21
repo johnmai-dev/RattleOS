@@ -26,6 +26,8 @@ proc = subprocess.Popen(
         "-cpu", "max",
         "-kernel", KERNEL,
         "-initrd", "build/initramfs.tar",
+        "-vga", "none",
+        "-device", "VGA,rombar=0",
         "-serial", "stdio",
         "-display", "none",
         "-monitor", f"unix:{MONITOR},server,nowait",

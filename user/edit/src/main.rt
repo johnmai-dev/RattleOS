@@ -1,0 +1,276 @@
+// edit: RattleOS text editor. Opens the path in argv, or README.
+#![dialect(Rust)]
+
+mod ui;
+mod draw;
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+const CAP: usize = 12000;
+
+struct Ed {
+    buf: [u8; CAP],
+    len: usize,
+    path: [u8; 64],
+    path_len: usize,
+    dirty: bool,
+    scroll: usize,
+    status: [u8; 32],
+    status_len: usize,
+}
+
+fn set_status(ed: &mut Ed, msg: &[u8]) {
+    let n = msg.len().min(ed.status.len());
+    ed.status[..n].copy_from_slice(&msg[..n]);
+    ed.status_len = n;
+}
+
+fn load(ed: &mut Ed) {
+    ed.len = 0;
+    ed.dirty = false;
+    ed.scroll = 0;
+    let path = core::str::from_utf8(&ed.path[..ed.path_len]).unwrap_or("README");
+    let fd = rt::open(path, rt::OPEN_READ);
+    if fd < 0 {
+        set_status(ed, b"new file");
+        return;
+    }
+    loop {
+        if ed.len >= CAP {
+            break;
+        }
+        let mut tmp = [0u8; 512];
+        let n = rt::read(fd, &mut tmp);
+        if n <= 0 {
+            break;
+        }
+        let n = (n as usize).min(CAP - ed.len);
+        ed.buf[ed.len..ed.len + n].copy_from_slice(&tmp[..n]);
+        ed.len += n;
+    }
+    rt::close(fd);
+    set_status(ed, b"opened");
+}
+
+fn save(ed: &mut Ed) {
+    let path = core::str::from_utf8(&ed.path[..ed.path_len]).unwrap_or("README");
+    let fd = rt::open(path, rt::OPEN_WRITE);
+    if fd < 0 {
+        set_status(ed, b"save failed");
+        return;
+    }
+    let mut off = 0usize;
+    while off < ed.len {
+        let n = rt::write(fd, &ed.buf[off..ed.len]);
+        if n <= 0 {
+            break;
+        }
+        off += n as usize;
+    }
+    rt::close(fd);
+    ed.dirty = false;
+    set_status(ed, b"saved");
+}
+
+fn insert(ed: &mut Ed, ch: u8) {
+    if ed.len + 1 >= CAP {
+        return;
+    }
+    ed.buf[ed.len] = ch;
+    ed.len += 1;
+    ed.dirty = true;
+}
+
+fn line_count(ed: &Ed) -> usize {
+    let mut n = 1usize;
+    let mut i = 0usize;
+    while i < ed.len {
+        if ed.buf[i] == b'\n' {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn clip_width(bytes: &[u8], max_w: i32) -> i32 {
+    let mut w = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] >= 32 && bytes[i] <= 126 {
+            let adv = ui::ADV[(bytes[i] - 32) as usize] as i32;
+            if w + adv > max_w {
+                break;
+            }
+            w += adv;
+        }
+        i += 1;
+    }
+    w
+}
+
+fn put_num(s: &draw::Surf, x: i32, y: i32, mut v: usize, color: u32) {
+    let mut tmp = [0u8; 8];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        let mut rev = [0u8; 8];
+        let mut t = 0usize;
+        while v > 0 && t < 8 {
+            rev[t] = b'0' + (v % 10) as u8;
+            v /= 10;
+            t += 1;
+        }
+        while t > 0 {
+            t -= 1;
+            tmp[n] = rev[t];
+            n += 1;
+        }
+    }
+    let w = draw::width(&tmp[..n]);
+    draw::text(s, x - w, y, &tmp[..n], color);
+}
+
+fn draw(ed: &Ed, s: &draw::Surf) {
+    draw::fill(s, 0, 0, s.w, s.h, draw::BG);
+    draw::fill(s, 0, 0, s.w, 42, draw::SIDE);
+    draw::fill(s, 0, 41, s.w, 1, draw::LINE);
+    draw::fill_round(s, 12, 9, s.w - 108, 24, 7, draw::INSET);
+    draw::stroke_round(s, 12, 9, s.w - 108, 24, 7, draw::LINE);
+    draw::text_clip(s, 22, 13, &ed.path[..ed.path_len], s.w - 128, draw::CREAM);
+    draw::fill_round(s, s.w - 84, 9, 72, 24, 7, draw::CLAY);
+    let save_w = draw::width(b"Save");
+    draw::text(s, s.w - 84 + (72 - save_w) / 2, 13, b"Save", draw::BG);
+
+    draw::fill(s, 0, 42, 44, s.h - 68, draw::SIDE);
+    draw::fill(s, 44, 42, 1, s.h - 68, draw::LINE);
+    draw::fill(s, 45, 42, s.w - 45, s.h - 68, draw::INSET);
+
+    let mut line = 0usize;
+    let mut i = 0usize;
+    let mut y = 52i32;
+    let mut start = 0usize;
+    let mut caret_x = 56i32;
+    let mut caret_y = 52i32;
+    let mut caret_on = false;
+    while i <= ed.len {
+        if i == ed.len || ed.buf[i] == b'\n' {
+            if line >= ed.scroll && y + 18 < s.h - 30 {
+                put_num(s, 36, y, line + 1, draw::MUTED);
+                draw::text_clip(s, 56, y, &ed.buf[start..i], s.w - 68, draw::CREAM);
+                caret_x = 56 + clip_width(&ed.buf[start..i], s.w - 68);
+                caret_y = y;
+                caret_on = true;
+                y += 20;
+            }
+            line += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if caret_on {
+        if caret_x > s.w - 8 {
+            caret_x = s.w - 8;
+        }
+        // Match the 10px cap instead of the taller line slot.
+        draw::fill(s, caret_x, caret_y + 3, 2, 10, draw::CLAY);
+    }
+
+    draw::fill(s, 0, s.h - 26, s.w, 26, draw::SIDE);
+    draw::fill(s, 0, s.h - 26, s.w, 1, draw::LINE);
+    if ed.dirty {
+        draw::text(s, 12, s.h - 20, b"modified", draw::CLAY);
+    } else {
+        draw::text(s, 12, s.h - 20, &ed.status[..ed.status_len], draw::MUTED);
+    }
+    let mut digits = [0u8; 8];
+    let mut v = line_count(ed);
+    let mut n = 0usize;
+    if v == 0 {
+        digits[0] = b'0';
+        n = 1;
+    } else {
+        let mut rev = [0u8; 8];
+        let mut t = 0usize;
+        while v > 0 {
+            rev[t] = b'0' + (v % 10) as u8;
+            v /= 10;
+            t += 1;
+        }
+        while t > 0 {
+            t -= 1;
+            digits[n] = rev[t];
+            n += 1;
+        }
+    }
+    let label_w = draw::width(&digits[..n]) + 6 + draw::width(b"lines");
+    draw::text(s, s.w - 12 - label_w, s.h - 20, &digits[..n], draw::MUTED);
+    draw::text(s, s.w - 12 - draw::width(b"lines"), s.h - 20, b"lines", draw::MUTED);
+}
+
+fn main() {
+    let mut ed = Ed {
+        buf: [0; CAP],
+        len: 0,
+        path: [0; 64],
+        path_len: 0,
+        dirty: false,
+        scroll: 0,
+        status: [0; 32],
+        status_len: 0,
+    };
+    let mut arg = [0u8; 64];
+    let n = if rt::argc() > 1 { rt::arg_copy(1, &mut arg) } else { 0 };
+    if n > 0 {
+        ed.path[..n].copy_from_slice(&arg[..n]);
+        ed.path_len = n;
+    } else {
+        ed.path[..6].copy_from_slice(b"README");
+        ed.path_len = 6;
+    }
+    load(&mut ed);
+    let Some(win) = rt::win_create("Editor", 680, 480) else {
+        rt::println("edit: no window");
+        rt::exit(1);
+    };
+    let surf = draw::Surf {
+        addr: win.pixels,
+        pitch: win.pitch,
+        w: win.w as i32,
+        h: win.h as i32,
+    };
+    let mut mx = 0i32;
+    let mut my = 0i32;
+    loop {
+        while let Some(ev) = rt::win_event(win.id) {
+            if ev.kind == 5 {
+                rt::win_close(win.id);
+                rt::exit(0);
+            } else if ev.kind == 2 || ev.kind == 3 || ev.kind == 4 {
+                mx = ev.a;
+                my = ev.b;
+                if ev.kind == 3 && draw::hit(mx, my, surf.w - 84, 9, 72, 24) {
+                    save(&mut ed);
+                }
+            } else if ev.kind == 1 {
+                let ch = ev.a as u8;
+                if ch == 0x13 {
+                    save(&mut ed);
+                } else if ch == 0x7f || ch == 8 {
+                    if ed.len > 0 {
+                        ed.len -= 1;
+                        ed.dirty = true;
+                    }
+                } else if ch == b'\n' || (ch >= 32 && ch < 127) {
+                    insert(&mut ed, ch);
+                }
+            }
+        }
+        draw(&ed, &surf);
+        rt::win_present(win.id);
+        rt::sleep_ms(16);
+    }
+}

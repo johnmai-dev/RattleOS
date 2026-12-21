@@ -615,6 +615,8 @@ asm_cli:        cli; ret
 asm_sti:        sti; ret
 asm_hlt:        hlt; ret
 asm_pause:      pause; ret
+    .globl asm_mfence
+asm_mfence:     mfence; ret
 asm_int81:      int $0x81; ret
 asm_irq_save:   pushfq; popq %rax; cli; ret
 asm_irq_restore: pushq %rdi; popfq; ret
@@ -658,10 +660,18 @@ asm_read_cr3: movq %cr3, %rax; ret
 asm_write_cr3: movq %rdi, %cr3; ret
 asm_rdrand: rdrand %rax; jnc 5f; ret
 5:          xorl %eax, %eax; ret
-asm_cpuid:  pushq %rbx; movl %edi, %eax; movl %esi, %ecx; cpuid
-            movl %eax, (%rdx); movl %ebx, 4(%rdx)
-            movl %ecx, 8(%rdx); movl %edx, 12(%rdx)
-            popq %rbx; ret
+asm_cpuid:  pushq %rbx
+            pushq %rdx
+            movl %edi, %eax
+            movl %esi, %ecx
+            cpuid
+            popq %rdi
+            movl %eax, (%rdi)
+            movl %ebx, 4(%rdi)
+            movl %ecx, 8(%rdi)
+            movl %edx, 12(%rdi)
+            popq %rbx
+            ret
 asm_xsave:
     /* capture into an aligned static area, copy to (possibly
      * unaligned) destination in rdi */

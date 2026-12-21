@@ -12,6 +12,7 @@ mod font;
 mod lockup;
 mod fs;
 mod gfx;
+mod gpu;
 mod irq;
 mod mem;
 mod net;
@@ -21,6 +22,8 @@ mod proc;
 mod sched;
 mod smp;
 mod syscall;
+mod win;
+mod shm;
 
 #[global_allocator]
 static HEAP: heap::Heap = heap::Heap;
@@ -34,6 +37,10 @@ fn main() {
     prim::set_ready();
     console::serial_init();
     console::kprint("RattleOS: Rattle kernel starting\n");
+    // The kernel lock enables interrupts while it waits. Install the
+    // IDT and mask the PIC before any allocation that may take that lock.
+    irq::idt_init();
+    irq::pic_mask_all();
     mem::init();
     let initramfs_entries = fs::seed();
     console::kprint("RattleOS: initramfs unpacked ");
@@ -41,28 +48,36 @@ fn main() {
     console::kprint(" entries into ramfs\n");
     sched::init_kernel_state();
     sched::init();
-    irq::idt_init();
     irq::pic_init();
     irq::pit_init();
     irq::keyboard_init();
     irq::mouse_init();
+    gfx::init();
     console::init();
     net::init();
     prim::sti();
     console::kprint("RattleOS: interrupts on, scheduler up\n");
     smp::init();
-    console::boot_animation();
-    // Init: spawn the shell as a ring3 process, respawn it if it
-    // ever exits. ppid 1 = kernel main.
+    if !gfx::gpu_ready() {
+        console::boot_animation();
+    }
+    // Graphical boot enters the desktop. A machine with no display
+    // still gets the serial shell.
+    // ppid 1 = kernel main.
+    let init = if gfx::gpu_ready() || gfx::vbe_present() {
+        b"/bin/desktop" as &[u8]
+    } else {
+        b"/bin/shell" as &[u8]
+    };
     loop {
-        match proc::spawn(b"/bin/shell", b"", 1) {
+        match proc::spawn(init, b"", 1) {
             Some(pid) => {
-                console::kprint("RattleOS: shell spawned pid=");
+                console::kprint("RattleOS: init spawned pid=");
                 console::kprint_i64(pid as i64);
                 console::kprint(" ring3\n");
                 loop {
                     if let Some(code) = proc::collect_child(1, pid) {
-                        console::kprint("[shell exited code=");
+                        console::kprint("[init exited code=");
                         console::kprint_i64(code as i64);
                         console::kprint(", respawning]\n");
                         break;
@@ -71,8 +86,8 @@ fn main() {
                 }
             }
             None => {
-                console::kprint("RattleOS: cannot spawn shell\n");
-                console::write(b"RattleOS: cannot spawn shell\n");
+                console::kprint("RattleOS: cannot spawn init\n");
+                console::write(b"RattleOS: cannot spawn init\n");
                 sched::sleep_ms(1000);
             }
         }

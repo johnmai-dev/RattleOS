@@ -92,7 +92,8 @@ try:
     srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     p = subprocess.Popen(
-        ["qemu-system-x86_64", "-m", "512", "-cpu", "max", "-kernel",
+        ["qemu-system-x86_64", "-m", "512", "-cpu", "max",
+         "-vga", "none", "-device", "VGA,rombar=0", "-kernel",
          "build/kernel32.elf", "-initrd", "build/initramfs.tar",
          "-serial", "stdio", "-display", "none",
          "-device", "isa-debug-exit,iobase=0x501,iosize=0x04", "-no-reboot",

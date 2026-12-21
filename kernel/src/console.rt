@@ -8,7 +8,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::{font, gfx, lockup, prim};
+use crate::{font, fs, gfx, lockup, prim};
 
 const COM1: u16 = 0x3f8;
 const VGA: u64 = 0xb8000;
@@ -31,10 +31,12 @@ struct Console {
     suspended: bool, // cube owns the framebuffer
     mascot_y: i32, // boot mascot top offset; -10000 = hidden
     grid_ch: [[u8; COLS]; ROWS],
+    grid_cp: [[u32; COLS]; ROWS],
     grid_fg: [[u32; COLS]; ROWS],
     grid_bg: [[u32; COLS]; ROWS],
     grid_attr: [[u8; COLS]; ROWS],
     sb_ch: [[u8; COLS]; SB_LINES],
+    sb_cp: [[u32; COLS]; SB_LINES],
     sb_fg: [[u32; COLS]; SB_LINES],
     sb_bg: [[u32; COLS]; SB_LINES],
     sb_attr: [[u8; COLS]; SB_LINES],
@@ -50,6 +52,9 @@ struct Console {
     ansi_cur: u32,
     ansi_cur_set: bool,
     serial_ready: bool,
+    utf8_need: u8,
+    utf8_got: u8,
+    utf8_cp: u32,
 }
 
 struct ConsoleCell(UnsafeCell<Console>);
@@ -66,10 +71,12 @@ static CONSOLE: ConsoleCell = ConsoleCell(UnsafeCell::new(Console {
     suspended: false,
     mascot_y: -10000,
     grid_ch: [[b' '; COLS]; ROWS],
+    grid_cp: [[0; COLS]; ROWS],
     grid_fg: [[0xf0eee6; COLS]; ROWS],
     grid_bg: [[0x141413; COLS]; ROWS],
     grid_attr: [[0; COLS]; ROWS],
     sb_ch: [[b' '; COLS]; SB_LINES],
+    sb_cp: [[0; COLS]; SB_LINES],
     sb_fg: [[0xf0eee6; COLS]; SB_LINES],
     sb_bg: [[0x141413; COLS]; SB_LINES],
     sb_attr: [[0; COLS]; SB_LINES],
@@ -85,6 +92,9 @@ static CONSOLE: ConsoleCell = ConsoleCell(UnsafeCell::new(Console {
     ansi_cur: 0,
     ansi_cur_set: false,
     serial_ready: false,
+    utf8_need: 0,
+    utf8_got: 0,
+    utf8_cp: 0,
 }));
 
 pub static RAW_MODE: AtomicBool = AtomicBool::new(false);
@@ -289,13 +299,53 @@ fn draw_cell(c: &Console, col: usize, row: usize) {
         col,
         row,
         c.grid_ch[row][col],
+        c.grid_cp[row][col],
         c.grid_fg[row][col],
         c.grid_bg[row][col],
         c.grid_attr[row][col],
     );
 }
 
-fn draw_vals(c: &Console, col: usize, row: usize, ch: u8, fg0: u32, bg0: u32, attr: u8) {
+fn draw_wide(c: &Console, col: usize, row: usize, cp: u32, fg0: u32, bg0: u32, attr: u8) {
+    if !c.fb_on || c.suspended {
+        return;
+    }
+    let (mut fg, mut bg) = (fg0, bg0);
+    if attr & 16 != 0 {
+        core::mem::swap(&mut fg, &mut bg);
+    }
+    if attr & 2 != 0 {
+        fg = scale_rgb(fg, 1, 2);
+    }
+    if attr & 1 != 0 {
+        fg = scale_rgb(fg, 5, 4);
+    }
+    let x0 = MARGIN + col * font::CELL_W;
+    let y0 = MARGIN + row * font::CELL_H;
+    let bits = cjk_bits(cp);
+    for gy in 0..font::CELL_H {
+        for gx in 0..(font::CELL_W * 2) {
+            let mut on = false;
+            if let Some(bits) = bits {
+                let byte = bits[gy * 5 + gx / 8];
+                on = (byte & (0x80 >> (gx % 8))) != 0;
+            } else if gx == 2 || gx == 37 || gy == 4 || gy == 35 {
+                on = gx >= 2 && gx <= 37 && gy >= 4 && gy <= 35;
+            }
+            let rgb = if on { fg } else { bg };
+            fb_pixel(c, x0 + gx, y0 + gy, rgb);
+        }
+    }
+}
+
+fn draw_vals(c: &Console, col: usize, row: usize, ch: u8, cp: u32, fg0: u32, bg0: u32, attr: u8) {
+    if ch == 0x88 {
+        return;
+    }
+    if ch == 0x87 {
+        draw_wide(c, col, row, cp, fg0, bg0, attr);
+        return;
+    }
     if !c.fb_on || c.suspended {
         return;
     }
@@ -309,11 +359,7 @@ fn draw_vals(c: &Console, col: usize, row: usize, ch: u8, fg0: u32, bg0: u32, at
     if attr & 1 != 0 {
         fg = scale_rgb(fg, 5, 4); // bold: brighten
     }
-    let glyph = if (0x20..=0x7e).contains(&ch) {
-        &font::GLYPHS[(ch - font::FIRST) as usize]
-    } else {
-        &font::GLYPHS[0]
-    };
+    let glyph = glyph_bitmap(ch);
     let x0 = MARGIN + col * font::CELL_W;
     let y0 = MARGIN + row * font::CELL_H;
     let plain = (attr & (1 | 4)) == 0;
@@ -505,6 +551,109 @@ fn fill_circle_aa(c: &Console, cx: i32, cy: i32, radius: i32, rgb: u32) {
     }
 }
 
+fn glyph_bitmap(ch: u8) -> &'static [u8; 800] {
+    if ch >= font::BRAILLE_FIRST && (ch - font::BRAILLE_FIRST) < font::BRAILLE.len() as u8 {
+        &font::BRAILLE[(ch - font::BRAILLE_FIRST) as usize]
+    } else if ch >= font::EXTRA_FIRST && (ch - font::EXTRA_FIRST) < font::EXTRA.len() as u8 {
+        &font::EXTRA[(ch - font::EXTRA_FIRST) as usize]
+    } else if (0x20..=0x7e).contains(&ch) {
+        &font::GLYPHS[(ch - font::FIRST) as usize]
+    } else {
+        &font::GLYPHS[0]
+    }
+}
+
+fn map_codepoint(cp: u32) -> u8 {
+    match cp {
+        0x2580 => 0x80, // upper half block
+        0x2588 => 0x81, // full block
+        0x2584 => 0x82, // lower half block
+        0x00b7 => 0x83, // middle dot
+        0x2191 => 0x84, // up arrow
+        0x2193 => 0x85, // down arrow
+        0x2500 => 0x86, // horizontal line
+        0x280b => 0x90,
+        0x2819 => 0x91,
+        0x281a => 0x92,
+        0x281e => 0x93,
+        0x2816 => 0x94,
+        0x2826 => 0x95,
+        0x2827 => 0x96,
+        0x2823 => 0x97,
+        0x2813 => 0x98,
+        0x280f => 0x99,
+        _ => 0,
+    }
+}
+
+static CJK_ADDR: AtomicUsize = AtomicUsize::new(0);
+static CJK_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn load_cjk() {
+    if let Some(index) = fs::find(b"etc/cjk.font") {
+        let data = fs::file_data(index);
+        if data.len() >= 8 && data[0] == b'R' && data[1] == b'C' && data[2] == b'F' && data[3] == b'1' {
+            CJK_ADDR.store(data.as_ptr() as usize, Ordering::SeqCst);
+            CJK_LEN.store(data.len(), Ordering::SeqCst);
+        }
+    }
+}
+
+fn cjk_data() -> &'static [u8] {
+    let addr = CJK_ADDR.load(Ordering::SeqCst);
+    let len = CJK_LEN.load(Ordering::SeqCst);
+    if addr == 0 || len < 8 {
+        return &[];
+    }
+    unsafe { core::slice::from_raw_parts(addr as *const u8, len) }
+}
+
+fn cjk_u32(data: &[u8], off: usize) -> u32 {
+    (data[off] as u32)
+        | ((data[off + 1] as u32) << 8)
+        | ((data[off + 2] as u32) << 16)
+        | ((data[off + 3] as u32) << 24)
+}
+
+fn wide_codepoint(cp: u32) -> bool {
+    (0x1100..=0x115f).contains(&cp)
+        || (0x2e80..=0xa4cf).contains(&cp)
+        || (0xac00..=0xd7a3).contains(&cp)
+        || (0xf900..=0xfaff).contains(&cp)
+        || (0xfe10..=0xfe19).contains(&cp)
+        || (0xfe30..=0xfe6f).contains(&cp)
+        || (0xff00..=0xff60).contains(&cp)
+        || (0xffe0..=0xffe6).contains(&cp)
+        || (0x20000..=0x3fffd).contains(&cp)
+}
+
+fn cjk_bits(cp: u32) -> Option<&'static [u8]> {
+    let data = cjk_data();
+    if data.len() < 8 {
+        return None;
+    }
+    let count = cjk_u32(data, 4) as usize;
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let off = 8 + mid * 204;
+        if off + 204 > data.len() {
+            return None;
+        }
+        let got = cjk_u32(data, off);
+        if got == cp {
+            return Some(&data[off + 4..off + 204]);
+        }
+        if got < cp {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
 fn draw_glyph_scaled(c: &Console, ch: u8, x: i32, y: i32, scale: i32, rgb: u32) {
     if !(0x20..=0x7e).contains(&ch) {
         return;
@@ -622,11 +771,56 @@ fn redraw_all(c: &mut Console) {
     draw_cursor(c);
 }
 
+fn clear_wide_partner(c: &mut Console, col: usize, row: usize) {
+    let ch = c.grid_ch[row][col];
+    if ch == 0x87 && col + 1 < COLS && c.grid_ch[row][col + 1] == 0x88 {
+        c.grid_ch[row][col + 1] = b' ';
+        c.grid_cp[row][col + 1] = 0;
+        if c.fb_on {
+            draw_cell(c, col + 1, row);
+        }
+    } else if ch == 0x88 && col > 0 && c.grid_ch[row][col - 1] == 0x87 {
+        c.grid_ch[row][col - 1] = b' ';
+        c.grid_cp[row][col - 1] = 0;
+        if c.fb_on {
+            draw_cell(c, col - 1, row);
+        }
+    }
+}
+
+fn put_wide(c: &mut Console, cp: u32) {
+    if c.col + 1 >= COLS {
+        newline(c);
+    }
+    clear_wide_partner(c, c.col, c.row);
+    clear_wide_partner(c, c.col + 1, c.row);
+    c.grid_ch[c.row][c.col] = 0x87;
+    c.grid_cp[c.row][c.col] = cp;
+    c.grid_fg[c.row][c.col] = c.fg;
+    c.grid_bg[c.row][c.col] = c.bg;
+    c.grid_attr[c.row][c.col] = c.attr;
+    c.grid_ch[c.row][c.col + 1] = 0x88;
+    c.grid_cp[c.row][c.col + 1] = cp;
+    c.grid_fg[c.row][c.col + 1] = c.fg;
+    c.grid_bg[c.row][c.col + 1] = c.bg;
+    c.grid_attr[c.row][c.col + 1] = c.attr;
+    if c.fb_on {
+        draw_cell(c, c.col, c.row);
+        draw_cell(c, c.col + 1, c.row);
+    }
+    c.col += 2;
+    if c.col >= COLS {
+        newline(c);
+    }
+}
+
 fn cell_put(c: &mut Console, col: usize, row: usize, ch: u8) {
     if col >= COLS || row >= ROWS {
         return;
     }
+    clear_wide_partner(c, col, row);
     c.grid_ch[row][col] = ch;
+    c.grid_cp[row][col] = 0;
     c.grid_fg[row][col] = c.fg;
     c.grid_bg[row][col] = c.bg;
     c.grid_attr[row][col] = c.attr;
@@ -705,6 +899,7 @@ fn sb_slot(c: &Console, logical: usize) -> usize {
 fn sb_push_top(c: &mut Console) {
     let i = c.sb_next;
     c.sb_ch[i] = c.grid_ch[0];
+    c.sb_cp[i] = c.grid_cp[0];
     c.sb_fg[i] = c.grid_fg[0];
     c.sb_bg[i] = c.grid_bg[0];
     c.sb_attr[i] = c.grid_attr[0];
@@ -718,16 +913,16 @@ fn sb_push_top(c: &mut Console) {
     }
 }
 
-fn view_cell(c: &Console, screen_row: usize, col: usize) -> (u8, u32, u32, u8) {
+fn view_cell(c: &Console, screen_row: usize, col: usize) -> (u8, u32, u32, u32, u8) {
     let total = c.sb_len + ROWS;
     let start = total.saturating_sub(ROWS + c.view);
     let line = start + screen_row;
     if line < c.sb_len {
         let i = sb_slot(c, line);
-        (c.sb_ch[i][col], c.sb_fg[i][col], c.sb_bg[i][col], c.sb_attr[i][col])
+        (c.sb_ch[i][col], c.sb_cp[i][col], c.sb_fg[i][col], c.sb_bg[i][col], c.sb_attr[i][col])
     } else {
         let row = (line - c.sb_len).min(ROWS - 1);
-        (c.grid_ch[row][col], c.grid_fg[row][col], c.grid_bg[row][col], c.grid_attr[row][col])
+        (c.grid_ch[row][col], c.grid_cp[row][col], c.grid_fg[row][col], c.grid_bg[row][col], c.grid_attr[row][col])
     }
 }
 
@@ -739,9 +934,9 @@ fn redraw_view(c: &mut Console) {
     fb_fill(c, DEFAULT_BG);
     for row in 0..ROWS {
         for col in 0..COLS {
-            let (ch, fg, bg, attr) = view_cell(c, row, col);
+            let (ch, cp, fg, bg, attr) = view_cell(c, row, col);
             if ch != b' ' || bg != DEFAULT_BG {
-                draw_vals(c, col, row, ch, fg, bg, attr);
+                draw_vals(c, col, row, ch, cp, fg, bg, attr);
             }
         }
     }
@@ -793,11 +988,13 @@ fn scroll(c: &mut Console) {
     c.mascot_y -= font::CELL_H as i32; // mascot scrolls with text
     for row in 1..ROWS {
         c.grid_ch[row - 1] = c.grid_ch[row];
+        c.grid_cp[row - 1] = c.grid_cp[row];
         c.grid_fg[row - 1] = c.grid_fg[row];
         c.grid_bg[row - 1] = c.grid_bg[row];
         c.grid_attr[row - 1] = c.grid_attr[row];
     }
     c.grid_ch[ROWS - 1] = [b' '; COLS];
+    c.grid_cp[ROWS - 1] = [0; COLS];
     c.grid_fg[ROWS - 1] = [c.fg; COLS];
     c.grid_bg[ROWS - 1] = [c.bg; COLS];
     c.grid_attr[ROWS - 1] = [0; COLS];
@@ -968,6 +1165,44 @@ fn screen_putc(c: &mut Console, ch: u8) {
         }
         _ => {}
     }
+    if c.utf8_need > 0 {
+        if (ch & 0xc0) == 0x80 {
+            c.utf8_cp = (c.utf8_cp << 6) | (ch & 0x3f) as u32;
+            c.utf8_got += 1;
+            if c.utf8_got >= c.utf8_need {
+                let cp = c.utf8_cp;
+                let mapped = map_codepoint(cp);
+                c.utf8_need = 0;
+                c.utf8_got = 0;
+                c.utf8_cp = 0;
+                if mapped != 0 {
+                    cell_put(c, c.col, c.row, mapped);
+                    c.col += 1;
+                    if c.col >= COLS {
+                        newline(c);
+                    }
+                } else if wide_codepoint(cp) {
+                    put_wide(c, cp);
+                }
+            }
+            return;
+        }
+        c.utf8_need = 0;
+        c.utf8_got = 0;
+        c.utf8_cp = 0;
+    } else if (ch & 0xe0) == 0xc0 {
+        c.utf8_need = 2;
+        c.utf8_got = 1;
+        c.utf8_cp = (ch & 0x1f) as u32;
+        return;
+    } else if (ch & 0xf0) == 0xe0 {
+        c.utf8_need = 3;
+        c.utf8_got = 1;
+        c.utf8_cp = (ch & 0x0f) as u32;
+        return;
+    } else if ch >= 0x80 {
+        return;
+    }
     match ch {
         0x1b => c.ansi_state = 1,
         b'\n' => newline(c),
@@ -999,6 +1234,7 @@ fn clear_screen(c: &mut Console) {
     c.mascot_y = -10000; // explicit clear hides the boot mascot
     for row in 0..ROWS {
         c.grid_ch[row] = [b' '; COLS];
+        c.grid_cp[row] = [0; COLS];
         c.grid_fg[row] = [c.fg; COLS];
         c.grid_bg[row] = [c.bg; COLS];
         c.grid_attr[row] = [0; COLS];
@@ -1026,6 +1262,11 @@ pub fn suspend() {
 pub fn restore() {
     let c = console();
     c.suspended = false;
+    crate::irq::set_gui(false);
+    if gfx::gpu_ready() {
+        c.fb_on = false;
+        return;
+    }
     if let Some(fb) = gfx::vbe_init(FB_W as u16, FB_H as u16) {
         c.fb_addr = fb.addr;
         c.fb_pitch = fb.pitch;
@@ -1040,12 +1281,16 @@ pub fn init() {
     serial_init();
     let flags = prim::irq_save();
     let c = console();
-    // graphical console when Bochs VBE is present (QEMU default)
-    if let Some(fb) = gfx::vbe_init(FB_W as u16, FB_H as u16) {
-        c.fb_addr = fb.addr;
-        c.fb_pitch = fb.pitch;
-        c.fb_on = true;
+    // graphical console when Bochs VBE is present (QEMU default).
+    // virtio-gpu owns the scanout; the desktop draws that surface.
+    if !gfx::gpu_ready() {
+        if let Some(fb) = gfx::vbe_init(FB_W as u16, FB_H as u16) {
+            c.fb_addr = fb.addr;
+            c.fb_pitch = fb.pitch;
+            c.fb_on = true;
+        }
     }
+    load_cjk();
     clear_screen(c);
     c.mascot_y = 296;
     draw_cursor(c);

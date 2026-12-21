@@ -1,0 +1,90 @@
+// Shared memory for Chromium-style IPC. Pages are kernel-owned and
+// mapped into each process that asks for the segment.
+#![dialect(Rust)]
+
+use core::cell::UnsafeCell;
+
+use crate::{mem, proc};
+
+const MAX: usize = 32;
+const PAGE: u64 = 4096;
+
+#[derive(Clone, Copy)]
+struct Seg {
+    used: bool,
+    id: u32,
+    phys: u64,
+    pages: usize,
+    bytes: u64,
+}
+
+impl Seg {
+    const fn new() -> Seg {
+        Seg { used: false, id: 0, phys: 0, pages: 0, bytes: 0 }
+    }
+}
+
+struct Store {
+    segs: [Seg; MAX],
+    next: u32,
+}
+
+struct Cell(UnsafeCell<Store>);
+unsafe impl Sync for Cell {}
+
+static STORE: Cell = Cell(UnsafeCell::new(Store {
+    segs: [Seg::new(); MAX],
+    next: 1,
+}));
+
+fn store() -> &'static mut Store {
+    unsafe { &mut *STORE.0.get() }
+}
+
+pub fn create(len: u64) -> Option<u32> {
+    if len == 0 || len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let pages = ((len + PAGE - 1) / PAGE) as usize;
+    let phys = mem::page_alloc(pages)?;
+    let mut i = 0u64;
+    let bytes = pages as u64 * PAGE;
+    while i < bytes {
+        unsafe { crate::prim::mmio_write8(phys + i, 0) };
+        i += 1;
+    }
+    let s = store();
+    let mut slot = None;
+    let mut k = 0usize;
+    while k < MAX {
+        if !s.segs[k].used {
+            slot = Some(k);
+            break;
+        }
+        k += 1;
+    }
+    let Some(slot) = slot else {
+        mem::page_free(phys, pages);
+        return None;
+    };
+    let id = s.next;
+    s.next = s.next.wrapping_add(1);
+    if s.next == 0 {
+        s.next = 1;
+    }
+    s.segs[slot] = Seg { used: true, id, phys, pages, bytes };
+    Some(id)
+}
+
+pub fn map(idx: usize, id: u32) -> Option<(u64, u64)> {
+    let s = store();
+    let mut k = 0usize;
+    while k < MAX {
+        if s.segs[k].used && s.segs[k].id == id {
+            let va = proc::map_shared_alloc(idx, s.segs[k].phys, s.segs[k].bytes)?;
+            return Some((va, s.segs[k].bytes));
+        }
+        k += 1;
+    }
+    None
+}

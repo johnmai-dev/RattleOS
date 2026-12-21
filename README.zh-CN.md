@@ -12,7 +12,7 @@
 
 > <small>研究预览。欢迎任何形式的贡献。</small>
 
-![RattleOS 启动画面](tests/screenshot.png)
+![RattleOS 桌面](tests/desktop.png)
 
 RattleOS 是用 [Rattle](https://github.com/anthropics/rattle) 编写的 x86-64 操作系统，通过 QEMU 和 initramfs 启动。目前是研究预览。
 
@@ -23,7 +23,7 @@ RattleOS 是用 [Rattle](https://github.com/anthropics/rattle) 编写的 x86-64 
 也可以用 QEMU 启动：
 
 ```bash
-qemu-system-x86_64 -m 512 -cpu max -kernel kernel32.elf -initrd initramfs.tar -serial stdio
+qemu-system-x86_64 -m 512 -cpu max -vga none -device VGA,rombar=0 -kernel kernel32.elf -initrd initramfs.tar -serial stdio
 ```
 
 可以试 `help`、`ls /bin`、`hello`、`cube`、`agent`、`ping`、`curl`。

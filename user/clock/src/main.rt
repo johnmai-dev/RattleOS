@@ -1,0 +1,168 @@
+// clock: RattleOS clock and date.
+#![dialect(Rust)]
+
+mod ui;
+mod draw;
+mod big;
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+// Sine of each minute, scaled by 1000. Cosine is the same table shifted by 15.
+const SIN: [i32; 60] = [
+    0, 105, 208, 309, 407, 500, 588, 669, 743, 809,
+    866, 914, 951, 978, 995, 1000, 995, 978, 951, 914,
+    866, 809, 743, 669, 588, 500, 407, 309, 208, 105,
+    0, -105, -208, -309, -407, -500, -588, -669, -743, -809,
+    -866, -914, -951, -978, -995, -1000, -995, -978, -951, -914,
+    -866, -809, -743, -669, -588, -500, -407, -309, -208, -105,
+];
+
+fn two(v: i64) -> [u8; 2] {
+    [b'0' + ((v / 10) as u8), b'0' + ((v % 10) as u8)]
+}
+
+fn big_index(ch: u8) -> Option<usize> {
+    let mut i = 0usize;
+    while i < big::N {
+        if big::CH[i] == ch {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn big_width(bytes: &[u8]) -> i32 {
+    let mut w = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(g) = big_index(bytes[i]) {
+            w += big::ADV[g] as i32;
+        }
+        i += 1;
+    }
+    w
+}
+
+fn big_text(s: &draw::Surf, x: i32, y: i32, bytes: &[u8], color: u32) {
+    let mut cx = x;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(g) = big_index(bytes[i]) {
+            let gw = big::GW[g] as i32;
+            let gh = big::GH[g] as i32;
+            let ox = big::OX[g] as i32;
+            let oy = big::OY[g] as i32;
+            let off = big::OFF[g] as usize;
+            let mut row = 0i32;
+            while row < gh {
+                let mut col = 0i32;
+                while col < gw {
+                    let a = big::BITS[off + (row * gw + col) as usize] as u32;
+                    if a != 0 {
+                        let px = cx + ox + col;
+                        let py = y + oy + row;
+                        if px >= 0 && py >= 0 && px < s.w && py < s.h {
+                            let bg = unsafe { *((s.addr + (py as u64) * s.pitch + (px as u64) * 4) as *const u32) };
+                            let inv = 255 - a;
+                            let r = (((color >> 16) & 255) * a + ((bg >> 16) & 255) * inv) / 255;
+                            let gg = (((color >> 8) & 255) * a + ((bg >> 8) & 255) * inv) / 255;
+                            let b = ((color & 255) * a + (bg & 255) * inv) / 255;
+                            draw::pixel(s, px, py, (r << 16) | (gg << 8) | b);
+                        }
+                    }
+                    col += 1;
+                }
+                row += 1;
+            }
+            cx += big::ADV[g] as i32;
+        }
+        i += 1;
+    }
+}
+
+fn hand(s: &draw::Surf, cx: i32, cy: i32, minute: i32, len: i32, color: u32) {
+    let m = ((minute % 60) + 60) % 60;
+    let x = cx + SIN[m as usize] * len / 1000;
+    let y = cy - SIN[((m + 15) % 60) as usize] * len / 1000;
+    draw::line(s, cx, cy, x, y, color);
+    draw::line(s, cx + 1, cy, x + 1, y, color);
+    draw::line(s, cx, cy + 1, x, y + 1, color);
+}
+
+fn draw_clock(s: &draw::Surf) {
+    draw::fill(s, 0, 0, s.w, s.h, draw::BG);
+    let date = rt::date();
+    let cx = 96;
+    let cy = 124;
+    draw::fill_circle(s, cx, cy, 82, draw::CARD);
+    draw::fill_circle(s, cx, cy, 74, 0x00e8_e2d6);
+    draw::fill_circle(s, cx, cy, 70, 0x00f3_efe6);
+    let mut i = 0i32;
+    while i < 12 {
+        let m = i * 5;
+        let inner = if i % 3 == 0 { 56 } else { 60 };
+        let x0 = cx + SIN[m as usize] * inner / 1000;
+        let y0 = cy - SIN[((m + 15) % 60) as usize] * inner / 1000;
+        let x1 = cx + SIN[m as usize] * 66 / 1000;
+        let y1 = cy - SIN[((m + 15) % 60) as usize] * 66 / 1000;
+        draw::line(s, x0, y0, x1, y1, if i % 3 == 0 { 0x0032_2c28 } else { 0x0088_7e72 });
+        i += 1;
+    }
+    let hour = ((date[3] % 12) * 5 + date[4] / 12) as i32;
+    hand(s, cx, cy, hour, 36, 0x0028_2420);
+    hand(s, cx, cy, date[4] as i32, 50, 0x0028_2420);
+    hand(s, cx, cy, date[5] as i32, 56, draw::CLAY);
+    draw::fill_circle(s, cx, cy, 4, draw::CLAY);
+
+    let hh = two(date[3]);
+    let mm = two(date[4]);
+    let ss = two(date[5]);
+    let mut stamp = [0u8; 8];
+    stamp[0] = hh[0];
+    stamp[1] = hh[1];
+    stamp[2] = b':';
+    stamp[3] = mm[0];
+    stamp[4] = mm[1];
+    stamp[5] = b':';
+    stamp[6] = ss[0];
+    stamp[7] = ss[1];
+    let tw = big_width(&stamp);
+    big_text(s, 196 + (s.w - 212 - tw) / 2, 68, &stamp, draw::CREAM);
+
+    let mut line = [0u8; 10];
+    let y4 = date[0];
+    line[0] = b'0' + ((y4 / 1000) % 10) as u8;
+    line[1] = b'0' + ((y4 / 100) % 10) as u8;
+    line[2] = b'0' + ((y4 / 10) % 10) as u8;
+    line[3] = b'0' + (y4 % 10) as u8;
+    line[4] = b'-';
+    line[5] = b'0' + ((date[1] / 10) as u8);
+    line[6] = b'0' + ((date[1] % 10) as u8);
+    line[7] = b'-';
+    line[8] = b'0' + ((date[2] / 10) as u8);
+    line[9] = b'0' + ((date[2] % 10) as u8);
+    let dw = draw::width(&line);
+    draw::text(s, 196 + (s.w - 212 - dw) / 2, 136, &line, draw::MUTED);
+    let cap = b"RattleOS";
+    draw::text(s, 196 + (s.w - 212 - draw::width(cap)) / 2, 162, cap, draw::CLAY);
+}
+
+fn main() {
+    let Some(win) = rt::win_create("Clock", 440, 248) else {
+        rt::exit(1);
+    };
+    let surf = draw::Surf { addr: win.pixels, pitch: win.pitch, w: win.w as i32, h: win.h as i32 };
+    loop {
+        while let Some(ev) = rt::win_event(win.id) {
+            if ev.kind == 5 {
+                rt::win_close(win.id);
+                rt::exit(0);
+            }
+        }
+        draw_clock(&surf);
+        rt::win_present(win.id);
+        rt::sleep_ms(200);
+    }
+}

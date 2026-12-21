@@ -437,6 +437,7 @@ fn cmd_cube() {
             }
         }
         frames += 1;
+        rt::fb_present();
         if rt::poll_key(&mut key) {
             break;
         }

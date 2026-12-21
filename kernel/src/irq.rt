@@ -39,6 +39,13 @@ pub fn idt_ptr() -> u64 {
     unsafe { (*IDT.0.get()).as_ptr() as u64 }
 }
 
+/// Keep firmware timer IRQs from arriving while early boot still runs
+/// with interrupts briefly enabled by the kernel lock.
+pub fn pic_mask_all() {
+    prim::outb(0x21, 0xff);
+    prim::outb(0xa1, 0xff);
+}
+
 pub fn pic_init() {
     // remap IRQ 0-7 -> 0x20, IRQ 8-15 -> 0x28
     prim::outb(0x20, 0x11);
@@ -157,11 +164,15 @@ pub fn keyboard_irq() {
     if extended {
         // Page Up / Page Down scroll the console history.
         if scan == 0x49 {
-            crate::console::scroll_lines(36);
+            if !gui() {
+                crate::console::scroll_lines(36);
+            }
             return;
         }
         if scan == 0x51 {
-            crate::console::scroll_lines(-36);
+            if !gui() {
+                crate::console::scroll_lines(-36);
+            }
             return;
         }
         if crate::console::scrolled_back() {
@@ -210,6 +221,30 @@ static MOUSE_B0: AtomicUsize = AtomicUsize::new(0);
 static MOUSE_B1: AtomicUsize = AtomicUsize::new(0);
 static MOUSE_B2: AtomicUsize = AtomicUsize::new(0);
 static MOUSE_WHEEL: AtomicBool = AtomicBool::new(false);
+static GUI: AtomicBool = AtomicBool::new(false);
+static MOUSE_X: AtomicUsize = AtomicUsize::new(640);
+static MOUSE_Y: AtomicUsize = AtomicUsize::new(400);
+static MOUSE_BTN: AtomicUsize = AtomicUsize::new(0);
+static MOUSE_BTN_LATCH: AtomicUsize = AtomicUsize::new(0);
+static MOUSE_WHEEL_DELTA: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_gui(on: bool) {
+    GUI.store(on, Ordering::SeqCst);
+}
+
+pub fn gui() -> bool {
+    GUI.load(Ordering::SeqCst)
+}
+
+/// x, y, buttons, wheel delta since the previous poll.
+pub fn mouse_poll() -> (i32, i32, u32, i32) {
+    let x = MOUSE_X.load(Ordering::SeqCst) as i32;
+    let y = MOUSE_Y.load(Ordering::SeqCst) as i32;
+    let btn = MOUSE_BTN.load(Ordering::SeqCst) as u32;
+    let latch = MOUSE_BTN_LATCH.swap(0, Ordering::SeqCst) as u32;
+    let wheel = MOUSE_WHEEL_DELTA.swap(0, Ordering::SeqCst) as i32;
+    (x, y, btn | latch, wheel)
+}
 
 fn ps2_wait_write() {
     for _ in 0..100000u32 {
@@ -309,12 +344,72 @@ fn mouse_byte(byte: u8) {
         return;
     }
     MOUSE_CYCLE.store(0, Ordering::SeqCst);
+    let b0 = MOUSE_B0.load(Ordering::SeqCst);
+    let mut dx = MOUSE_B1.load(Ordering::SeqCst) as i32;
+    let mut dy = MOUSE_B2.load(Ordering::SeqCst) as i32;
+    if b0 & 0x10 != 0 {
+        dx -= 256;
+    }
+    if b0 & 0x20 != 0 {
+        dy -= 256;
+    }
+    // PS/2 Y grows upward; the desktop Y grows downward.
+    let (max_x, max_y) = if gui() {
+        crate::gfx::pointer_bounds()
+    } else if crate::gpu::ready() {
+        (crate::gpu::WIDTH as i32 - 1, crate::gpu::HEIGHT as i32 - 1)
+    } else {
+        (2047, 1535)
+    };
+    let mut x = MOUSE_X.load(Ordering::SeqCst) as i32 + dx;
+    let mut y = MOUSE_Y.load(Ordering::SeqCst) as i32 - dy;
+    if x < 0 {
+        x = 0;
+    }
+    if y < 0 {
+        y = 0;
+    }
+    if x > max_x {
+        x = max_x;
+    }
+    if y > max_y {
+        y = max_y;
+    }
+    MOUSE_X.store(x as usize, Ordering::SeqCst);
+    MOUSE_Y.store(y as usize, Ordering::SeqCst);
+    let prev = MOUSE_BTN.load(Ordering::SeqCst);
+    let now = b0 & 7;
+    let pressed = now & !prev;
+    if pressed != 0 {
+        let mut seen = MOUSE_BTN_LATCH.load(Ordering::SeqCst);
+        loop {
+            match MOUSE_BTN_LATCH.compare_exchange(seen, seen | pressed, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(found) => seen = found,
+            }
+        }
+    }
+    MOUSE_BTN.store(now, Ordering::SeqCst);
+    if gui() {
+        crate::gfx::cursor_move(x, y);
+    }
     if need == 4 {
         // QEMU reports wheel-up as 0xff and wheel-down as 0x01.
         // One line per event keeps a Mac trackpad from jumping a whole screen.
-        if byte >= 0x80 {
-            crate::console::scroll_lines(1);
+        let delta = if byte >= 0x80 {
+            1i32
         } else if byte != 0 {
+            -1i32
+        } else {
+            0
+        };
+        if gui() {
+            if delta != 0 {
+                MOUSE_WHEEL_DELTA.store(delta as usize, Ordering::SeqCst);
+            }
+        } else if delta > 0 {
+            crate::console::scroll_lines(1);
+        } else if delta < 0 {
             crate::console::scroll_lines(-1);
         }
     }

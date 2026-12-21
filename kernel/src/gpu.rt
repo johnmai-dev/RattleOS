@@ -1,0 +1,986 @@
+// virtio-gpu driver: PCI modern transport, 2D scanout, hardware cursor,
+// and virgl 3D so the host GPU composites the desktop.
+#![dialect(Rust)]
+
+use core::cell::UnsafeCell;
+
+use crate::{console, mem, prim};
+
+pub const WIDTH: usize = 1280;
+pub const HEIGHT: usize = 800;
+const PITCH: usize = WIDTH * 4;
+const FB_BYTES: usize = PITCH * HEIGHT;
+const CURSOR: usize = 64;
+
+const PCI_VENDOR: u32 = 0x1af4;
+const DEV_GPU_LEGACY: u32 = 0x1010;
+const DEV_GPU_MODERN: u32 = 0x1050;
+
+const ST_ACK: u8 = 1;
+const ST_DRIVER: u8 = 2;
+const ST_DRIVER_OK: u8 = 4;
+const ST_FEATURES_OK: u8 = 8;
+
+const Q_SIZE_CAP: u16 = 64;
+const VRING_DESC_F_NEXT: u16 = 1;
+const VRING_DESC_F_WRITE: u16 = 2;
+
+const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
+const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
+const CMD_SET_SCANOUT: u32 = 0x0103;
+const CMD_RESOURCE_FLUSH: u32 = 0x0104;
+const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
+const CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+const CMD_CTX_CREATE: u32 = 0x0200;
+const CMD_CTX_ATTACH: u32 = 0x0202;
+const CMD_RESOURCE_CREATE_3D: u32 = 0x0204;
+const CMD_TRANSFER_TO_HOST_3D: u32 = 0x0205;
+const CMD_SUBMIT_3D: u32 = 0x0207;
+const CMD_UPDATE_CURSOR: u32 = 0x0300;
+const CMD_MOVE_CURSOR: u32 = 0x0301;
+const RESP_OK_NODATA: u32 = 0x1100;
+const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+
+const FORMAT_B8G8R8X8: u32 = 2;
+const FORMAT_B8G8R8A8: u32 = 1;
+
+const RES_SCANOUT: u32 = 1;
+const RES_TEX: u32 = 2;
+const RES_VBUF: u32 = 3;
+const RES_CURSOR: u32 = 4;
+const CTX: u32 = 1;
+
+struct Queue {
+    index: u16,
+    size: u16,
+    desc: u64,
+    avail: u64,
+    used: u64,
+    notify: u64,
+    last_used: u16,
+}
+
+struct Gpu {
+    ready: bool,
+    virgl: bool,
+    cursor_ok: bool,
+    common: u64,
+    fb: u64,
+    cursor_px: u64,
+    cmd: u64,
+    resp: u64,
+    virgl_buf: u64,
+    ctrl: Queue,
+    cursor_q: Queue,
+    cursor_x: i32,
+    cursor_y: i32,
+    pipeline: bool,
+}
+
+struct GpuCell(UnsafeCell<Gpu>);
+unsafe impl Sync for GpuCell {}
+
+static GPU: GpuCell = GpuCell(UnsafeCell::new(Gpu {
+    ready: false,
+    virgl: false,
+    cursor_ok: false,
+    common: 0,
+    fb: 0,
+    cursor_px: 0,
+    cmd: 0,
+    resp: 0,
+    virgl_buf: 0,
+    ctrl: Queue {
+        index: 0,
+        size: 0,
+        desc: 0,
+        avail: 0,
+        used: 0,
+        notify: 0,
+        last_used: 0,
+    },
+    cursor_q: Queue {
+        index: 1,
+        size: 0,
+        desc: 0,
+        avail: 0,
+        used: 0,
+        notify: 0,
+        last_used: 0,
+    },
+    cursor_x: 0,
+    cursor_y: 0,
+    pipeline: false,
+}));
+
+fn gpu() -> &'static mut Gpu {
+    unsafe { &mut *GPU.0.get() }
+}
+
+fn pci_read32(bus: u8, slot: u8, func: u8, off: u8) -> u32 {
+    let addr = 0x8000_0000u32
+        | ((bus as u32) << 16)
+        | ((slot as u32) << 11)
+        | ((func as u32) << 8)
+        | (off as u32 & 0xfc);
+    prim::outl(0xcf8, addr);
+    prim::inl(0xcfc)
+}
+
+fn pci_write32(bus: u8, slot: u8, func: u8, off: u8, v: u32) {
+    let addr = 0x8000_0000u32
+        | ((bus as u32) << 16)
+        | ((slot as u32) << 11)
+        | ((func as u32) << 8)
+        | (off as u32 & 0xfc);
+    prim::outl(0xcf8, addr);
+    prim::outl(0xcfc, v);
+}
+
+fn pci_read8(bus: u8, slot: u8, func: u8, off: u8) -> u8 {
+    let v = pci_read32(bus, slot, func, off);
+    ((v >> ((off & 3) * 8)) & 0xff) as u8
+}
+
+fn pci_read16(bus: u8, slot: u8, func: u8, off: u8) -> u16 {
+    let v = pci_read32(bus, slot, func, off);
+    ((v >> ((off & 2) * 8)) & 0xffff) as u16
+}
+
+fn bar_addr(bus: u8, slot: u8, func: u8, bar: u8) -> Option<u64> {
+    let off = 0x10 + bar * 4;
+    let lo = pci_read32(bus, slot, func, off);
+    if lo & 1 != 0 {
+        return None;
+    }
+    let mut addr = (lo & 0xffff_fff0) as u64;
+    if (lo >> 1) & 3 == 2 {
+        let hi = pci_read32(bus, slot, func, off + 4);
+        addr |= (hi as u64) << 32;
+    }
+    if addr == 0 || addr >= 0x1_0000_0000 {
+        None
+    } else {
+        Some(addr)
+    }
+}
+
+fn find_gpu() -> Option<(u8, u8, u8)> {
+    for slot in 0..32u8 {
+        for func in 0..8u8 {
+            let id = pci_read32(0, slot, func, 0);
+            if id == 0xffff_ffff {
+                continue;
+            }
+            let vendor = id & 0xffff;
+            let device = id >> 16;
+            if vendor == PCI_VENDOR && (device == DEV_GPU_LEGACY || device == DEV_GPU_MODERN) {
+                return Some((0, slot, func));
+            }
+            if func == 0 {
+                let header = pci_read8(0, slot, 0, 0x0e);
+                if header & 0x80 == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn r8(addr: u64) -> u8 {
+    unsafe { prim::mmio_read8(addr) }
+}
+fn r16(addr: u64) -> u16 {
+    unsafe { prim::mmio_read16(addr) }
+}
+fn r32(addr: u64) -> u32 {
+    unsafe { prim::mmio_read32(addr) }
+}
+fn w8(addr: u64, v: u8) {
+    unsafe { prim::mmio_write8(addr, v) }
+}
+fn w16(addr: u64, v: u16) {
+    unsafe { prim::mmio_write16(addr, v) }
+}
+fn w32(addr: u64, v: u32) {
+    unsafe { prim::mmio_write32(addr, v) }
+}
+fn w64(addr: u64, v: u64) {
+    unsafe { prim::mmio_write64(addr, v) }
+}
+
+fn put32(base: u64, off: usize, v: u32) {
+    w32(base + off as u64, v);
+}
+fn put64(base: u64, off: usize, v: u64) {
+    w64(base + off as u64, v);
+}
+fn get32(base: u64, off: usize) -> u32 {
+    r32(base + off as u64)
+}
+
+fn zero(addr: u64, len: usize) {
+    let mut i = 0usize;
+    while i < len {
+        w8(addr + i as u64, 0);
+        i += 1;
+    }
+}
+
+fn setup_queue(common: u64, notify_base: u64, multiplier: u32, index: u16) -> Option<Queue> {
+    w16(common + 0x16, index);
+    let size = r16(common + 0x18);
+    if size == 0 {
+        return None;
+    }
+    let size = size.min(Q_SIZE_CAP);
+    w16(common + 0x18, size);
+    let desc_bytes = 16 * size as usize;
+    let avail_bytes = 6 + 2 * size as usize;
+    let used_bytes = 6 + 8 * size as usize;
+    let pages = (desc_bytes + avail_bytes + used_bytes + 4096 * 2) / 4096 + 1;
+    let mem = mem::page_alloc(pages)?;
+    let desc = mem;
+    let avail = desc + desc_bytes as u64;
+    let used = (avail + avail_bytes as u64 + 3) & !3;
+    zero(desc, pages * 4096);
+    w64(common + 0x20, desc);
+    w64(common + 0x28, avail);
+    w64(common + 0x30, used);
+    let notify_off = r16(common + 0x1e) as u64;
+    w16(common + 0x1c, 1);
+    Some(Queue {
+        index,
+        size,
+        desc,
+        avail,
+        used,
+        notify: notify_base + notify_off * multiplier as u64,
+        last_used: 0,
+    })
+}
+
+fn desc_set(q: &Queue, i: u16, addr: u64, len: u32, flags: u16, next: u16) {
+    let d = q.desc + (i as u64) * 16;
+    w64(d, addr);
+    w32(d + 8, len);
+    w16(d + 12, flags);
+    w16(d + 14, next);
+}
+
+fn wait_used(q: &mut Queue) -> bool {
+    let mut spins = 0u32;
+    while spins < 20_000_000 {
+        prim::mfence();
+        let idx = r16(q.used + 2);
+        if idx != q.last_used {
+            q.last_used = q.last_used.wrapping_add(1);
+            return true;
+        }
+        prim::pause();
+        spins += 1;
+    }
+    false
+}
+
+fn submit(q: &mut Queue, head: u16) -> bool {
+    let avail_idx = r16(q.avail + 2);
+    let slot = avail_idx % q.size;
+    w16(q.avail + 4 + (slot as u64) * 2, head);
+    prim::mfence();
+    w16(q.avail + 2, avail_idx.wrapping_add(1));
+    prim::mfence();
+    w16(q.notify, q.index);
+    wait_used(q)
+}
+
+fn ctrl_cmd(req_len: u32) -> bool {
+    let g = gpu();
+    desc_set(&g.ctrl, 0, g.cmd, req_len, VRING_DESC_F_NEXT, 1);
+    desc_set(&g.ctrl, 1, g.resp, 1024, VRING_DESC_F_WRITE, 0);
+    zero(g.resp, 24);
+    if !submit(&mut g.ctrl, 0) {
+        return false;
+    }
+    let ty = get32(g.resp, 0);
+    ty == RESP_OK_NODATA || ty == RESP_OK_DISPLAY_INFO
+}
+
+fn hdr(cmd: u32, ctx: u32) {
+    let g = gpu();
+    zero(g.cmd, 128);
+    put32(g.cmd, 0, cmd);
+    put32(g.cmd, 16, ctx);
+}
+
+fn attach(res: u32, phys: u64, len: u32, ctx: u32) -> bool {
+    hdr(CMD_RESOURCE_ATTACH_BACKING, ctx);
+    let g = gpu();
+    put32(g.cmd, 24, res);
+    put32(g.cmd, 28, 1);
+    put64(g.cmd, 32, phys);
+    put32(g.cmd, 40, len);
+    ctrl_cmd(48)
+}
+
+fn create_2d(res: u32, format: u32, w: u32, h: u32) -> bool {
+    hdr(CMD_RESOURCE_CREATE_2D, 0);
+    let g = gpu();
+    put32(g.cmd, 24, res);
+    put32(g.cmd, 28, format);
+    put32(g.cmd, 32, w);
+    put32(g.cmd, 36, h);
+    ctrl_cmd(40)
+}
+
+fn create_3d(res: u32, target: u32, format: u32, bind: u32, w: u32, h: u32, depth: u32) -> bool {
+    hdr(CMD_RESOURCE_CREATE_3D, CTX);
+    let g = gpu();
+    put32(g.cmd, 24, res);
+    put32(g.cmd, 28, target);
+    put32(g.cmd, 32, format);
+    put32(g.cmd, 36, bind);
+    put32(g.cmd, 40, w);
+    put32(g.cmd, 44, h);
+    put32(g.cmd, 48, depth);
+    put32(g.cmd, 52, 1);
+    ctrl_cmd(72)
+}
+
+fn ctx_attach(res: u32) -> bool {
+    hdr(CMD_CTX_ATTACH, CTX);
+    put32(gpu().cmd, 24, res);
+    ctrl_cmd(32)
+}
+
+fn transfer_2d(res: u32, w: u32, h: u32) -> bool {
+    hdr(CMD_TRANSFER_TO_HOST_2D, 0);
+    let g = gpu();
+    put32(g.cmd, 24, 0);
+    put32(g.cmd, 28, 0);
+    put32(g.cmd, 32, w);
+    put32(g.cmd, 36, h);
+    put64(g.cmd, 40, 0);
+    put32(g.cmd, 48, res);
+    ctrl_cmd(56)
+}
+
+fn transfer_3d(res: u32, x: u32, y: u32, w: u32, h: u32, d: u32) -> bool {
+    hdr(CMD_TRANSFER_TO_HOST_3D, CTX);
+    let g = gpu();
+    put32(g.cmd, 24, x);
+    put32(g.cmd, 28, y);
+    put32(g.cmd, 32, 0);
+    put32(g.cmd, 36, w);
+    put32(g.cmd, 40, h);
+    put32(g.cmd, 44, d);
+    put64(g.cmd, 48, 0);
+    put32(g.cmd, 56, res);
+    ctrl_cmd(72)
+}
+
+fn set_scanout(res: u32, w: u32, h: u32) -> bool {
+    hdr(CMD_SET_SCANOUT, 0);
+    let g = gpu();
+    put32(g.cmd, 24, 0);
+    put32(g.cmd, 28, 0);
+    put32(g.cmd, 32, w);
+    put32(g.cmd, 36, h);
+    put32(g.cmd, 40, 0);
+    put32(g.cmd, 44, res);
+    ctrl_cmd(48)
+}
+
+fn flush(res: u32, w: u32, h: u32) -> bool {
+    hdr(CMD_RESOURCE_FLUSH, 0);
+    let g = gpu();
+    put32(g.cmd, 24, 0);
+    put32(g.cmd, 28, 0);
+    put32(g.cmd, 32, w);
+    put32(g.cmd, 36, h);
+    put32(g.cmd, 40, res);
+    ctrl_cmd(48)
+}
+
+fn submit_3d(bytes: u32) -> bool {
+    let g = gpu();
+    zero(g.cmd, 32);
+    put32(g.cmd, 0, CMD_SUBMIT_3D);
+    put32(g.cmd, 16, CTX);
+    put32(g.cmd, 24, bytes);
+    desc_set(&g.ctrl, 0, g.cmd, 32, VRING_DESC_F_NEXT, 1);
+    desc_set(&g.ctrl, 1, g.virgl_buf, bytes, VRING_DESC_F_NEXT, 2);
+    desc_set(&g.ctrl, 2, g.resp, 1024, VRING_DESC_F_WRITE, 0);
+    zero(g.resp, 24);
+    if !submit(&mut g.ctrl, 0) {
+        return false;
+    }
+    get32(g.resp, 0) == RESP_OK_NODATA
+}
+
+// ---------------- virgl command buffer ----------------
+struct Build {
+    base: u64,
+    n: usize,
+}
+
+fn bput(b: &mut Build, v: u32) {
+    put32(b.base, b.n * 4, v);
+    b.n += 1;
+}
+
+fn bcmd(b: &mut Build, cmd: u32, obj: u32, len: u32) {
+    bput(b, cmd | (obj << 8) | (len << 16));
+}
+
+fn bfloat(b: &mut Build, bits: u32) {
+    bput(b, bits);
+}
+
+fn emit_shader(b: &mut Build, handle: u32, kind: u32, text: &[u8]) {
+    let shader_len = (text.len() + 1) as u32; // include NUL
+    let text_dwords = (shader_len + 3) / 4;
+    let length = 5 + text_dwords;
+    bcmd(b, 1, 4, length);
+    bput(b, handle);
+    bput(b, kind);
+    bput(b, shader_len);
+    bput(b, 4096);
+    bput(b, 0);
+    let mut i = 0usize;
+    while i < text_dwords as usize {
+        let mut dw = 0u32;
+        let mut k = 0usize;
+        while k < 4 {
+            let idx = i * 4 + k;
+            let byte = if idx < text.len() { text[idx] } else { 0 };
+            dw |= (byte as u32) << (k * 8);
+            k += 1;
+        }
+        bput(b, dw);
+        i += 1;
+    }
+}
+
+const VS_TEX: &[u8] = b"VERT\nDCL IN[0]\nDCL IN[1]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\nMOV OUT[0], IN[0]\nMOV OUT[1], IN[1]\nEND\n";
+const FS_TEX: &[u8] = b"FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nTEX OUT[0], IN[0], SAMP[0], 2D\nEND\n";
+
+fn build_pipeline(create: bool) -> u32 {
+    let g = gpu();
+    let mut b = Build {
+        base: g.virgl_buf,
+        n: 0,
+    };
+    if create {
+        emit_shader(&mut b, 11, 0, VS_TEX);
+        bcmd(&mut b, 31, 0, 2);
+        bput(&mut b, 11);
+        bput(&mut b, 0);
+        emit_shader(&mut b, 12, 1, FS_TEX);
+        bcmd(&mut b, 31, 0, 2);
+        bput(&mut b, 12);
+        bput(&mut b, 1);
+
+        bcmd(&mut b, 1, 8, 5);
+        bput(&mut b, 10);
+        bput(&mut b, RES_SCANOUT);
+        bput(&mut b, FORMAT_B8G8R8A8);
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+
+        bcmd(&mut b, 1, 5, 9);
+        bput(&mut b, 13);
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+        bput(&mut b, 30); // R32G32B32_FLOAT
+        bput(&mut b, 12);
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+        bput(&mut b, 29); // R32G32_FLOAT
+        bcmd(&mut b, 2, 5, 1);
+        bput(&mut b, 13);
+
+        bcmd(&mut b, 1, 2, 9);
+        bput(&mut b, 14);
+        bput(&mut b, (1 << 1) | (1 << 29));
+        bfloat(&mut b, 1.0f32.to_bits());
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+        bfloat(&mut b, 1.0f32.to_bits());
+        bfloat(&mut b, 0);
+        bfloat(&mut b, 0);
+        bfloat(&mut b, 0);
+        bcmd(&mut b, 2, 2, 1);
+        bput(&mut b, 14);
+
+        bcmd(&mut b, 1, 1, 11);
+        bput(&mut b, 15);
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+        bput(&mut b, 0xf << 27);
+        let mut i = 0;
+        while i < 7 {
+            bput(&mut b, 0);
+            i += 1;
+        }
+        bcmd(&mut b, 2, 1, 1);
+        bput(&mut b, 15);
+
+        bcmd(&mut b, 1, 3, 5);
+        bput(&mut b, 16);
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+        bcmd(&mut b, 2, 3, 1);
+        bput(&mut b, 16);
+
+        // sampler view, BGRA so the desktop pixels need no swizzle
+        bcmd(&mut b, 1, 6, 6);
+        bput(&mut b, 20);
+        bput(&mut b, RES_TEX);
+        bput(&mut b, FORMAT_B8G8R8X8);
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+        bput(&mut b, 0x688);
+
+        let s0 = 2 | (2 << 3) | (2 << 6) | (1 << 9) | (2 << 11) | (1 << 13);
+        bcmd(&mut b, 1, 7, 9);
+        bput(&mut b, 21);
+        bput(&mut b, s0);
+        bfloat(&mut b, 0);
+        bfloat(&mut b, 0);
+        bfloat(&mut b, 0);
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+        bput(&mut b, 0);
+    } else {
+        bcmd(&mut b, 31, 0, 2);
+        bput(&mut b, 11);
+        bput(&mut b, 0);
+        bcmd(&mut b, 31, 0, 2);
+        bput(&mut b, 12);
+        bput(&mut b, 1);
+        bcmd(&mut b, 2, 5, 1);
+        bput(&mut b, 13);
+        bcmd(&mut b, 2, 2, 1);
+        bput(&mut b, 14);
+        bcmd(&mut b, 2, 1, 1);
+        bput(&mut b, 15);
+        bcmd(&mut b, 2, 3, 1);
+        bput(&mut b, 16);
+    }
+
+    bcmd(&mut b, 10, 0, 3);
+    bput(&mut b, 1);
+    bput(&mut b, 0);
+    bput(&mut b, 20);
+    bcmd(&mut b, 18, 0, 3);
+    bput(&mut b, 1);
+    bput(&mut b, 0);
+    bput(&mut b, 21);
+
+    bcmd(&mut b, 5, 0, 3);
+    bput(&mut b, 1);
+    bput(&mut b, 0);
+    bput(&mut b, 10);
+
+    let hw = (WIDTH as f32) * 0.5;
+    let hh = (HEIGHT as f32) * 0.5;
+    bcmd(&mut b, 4, 0, 7);
+    bput(&mut b, 0);
+    bfloat(&mut b, hw.to_bits());
+    bfloat(&mut b, hh.to_bits());
+    bfloat(&mut b, 0.5f32.to_bits());
+    bfloat(&mut b, hw.to_bits());
+    bfloat(&mut b, hh.to_bits());
+    bfloat(&mut b, 0.5f32.to_bits());
+
+    bcmd(&mut b, 6, 0, 3);
+    bput(&mut b, 20);
+    bput(&mut b, 0);
+    bput(&mut b, RES_VBUF);
+
+    bcmd(&mut b, 8, 0, 12);
+    bput(&mut b, 0);
+    bput(&mut b, 6);
+    bput(&mut b, 4);
+    bput(&mut b, 0);
+    bput(&mut b, 1);
+    bput(&mut b, 0);
+    bput(&mut b, 0);
+    bput(&mut b, 0);
+    bput(&mut b, 0);
+    bput(&mut b, 0);
+    bput(&mut b, 0xffff_ffff);
+    bput(&mut b, 0);
+
+    (b.n * 4) as u32
+}
+
+fn write_vertex(base: u64, i: usize, x: f32, y: f32, u: f32, v: f32) {
+    let o = base + (i * 20) as u64;
+    w32(o, x.to_bits());
+    w32(o + 4, y.to_bits());
+    w32(o + 8, 0);
+    w32(o + 12, u.to_bits());
+    w32(o + 16, v.to_bits());
+}
+
+fn fill_fb(color: u32) {
+    let fb = gpu().fb;
+    let pair = (color as u64) | ((color as u64) << 32);
+    let mut i = 0usize;
+    while i < FB_BYTES {
+        w64(fb + i as u64, pair);
+        i += 8;
+    }
+}
+
+fn paint_cursor() {
+    let px = gpu().cursor_px;
+    zero(px, CURSOR * CURSOR * 4);
+    // Classic arrow, cream fill and near-black outline.
+    let mut y = 0usize;
+    while y < 18 {
+        let mut x = 0usize;
+        while x <= y && x < 12 {
+            let edge = x == 0 || x == y || y == 17;
+            let color = if edge { 0x0014_1413 } else { 0x00f0_eee6 };
+            w32(px + ((y * CURSOR + x) * 4) as u64, color | 0xff00_0000);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn cursor_cmd(update: bool) -> bool {
+    let g = gpu();
+    let cmd = g.cmd;
+    zero(cmd, 56);
+    put32(cmd, 0, if update { CMD_UPDATE_CURSOR } else { CMD_MOVE_CURSOR });
+    put32(cmd, 24, 0);
+    put32(cmd, 28, g.cursor_x as u32);
+    put32(cmd, 32, g.cursor_y as u32);
+    if update {
+        put32(cmd, 40, RES_CURSOR);
+        put32(cmd, 44, 0);
+        put32(cmd, 48, 0);
+    }
+    desc_set(&g.cursor_q, 0, cmd, 56, 0, 0);
+    submit(&mut g.cursor_q, 0)
+}
+
+fn setup_cursor() -> bool {
+    let pages = (CURSOR * CURSOR * 4 + 4095) / 4096;
+    let Some(px) = mem::page_alloc(pages) else {
+        return false;
+    };
+    gpu().cursor_px = px;
+    paint_cursor();
+    if !create_2d(RES_CURSOR, FORMAT_B8G8R8A8, CURSOR as u32, CURSOR as u32) {
+        return false;
+    }
+    if !attach(RES_CURSOR, px, (CURSOR * CURSOR * 4) as u32, 0) {
+        return false;
+    }
+    if !transfer_2d(RES_CURSOR, CURSOR as u32, CURSOR as u32) {
+        return false;
+    }
+    gpu().cursor_x = (WIDTH / 2) as i32;
+    gpu().cursor_y = (HEIGHT / 2) as i32;
+    if !cursor_cmd(true) {
+        return false;
+    }
+    gpu().cursor_ok = true;
+    true
+}
+
+fn setup_2d() -> bool {
+    let pages = (FB_BYTES + 4095) / 4096;
+    let Some(fb) = mem::page_alloc(pages) else {
+        return false;
+    };
+    gpu().fb = fb;
+    fill_fb(0x0014_1413);
+    if !create_2d(RES_SCANOUT, FORMAT_B8G8R8X8, WIDTH as u32, HEIGHT as u32) {
+        return false;
+    }
+    if !attach(RES_SCANOUT, fb, FB_BYTES as u32, 0) {
+        return false;
+    }
+    if !transfer_2d(RES_SCANOUT, WIDTH as u32, HEIGHT as u32) {
+        return false;
+    }
+    if !set_scanout(RES_SCANOUT, WIDTH as u32, HEIGHT as u32) {
+        return false;
+    }
+    flush(RES_SCANOUT, WIDTH as u32, HEIGHT as u32)
+}
+
+fn setup_virgl() -> bool {
+    hdr(CMD_CTX_CREATE, CTX);
+    let g = gpu();
+    // debug name "rattle"
+    w8(g.cmd + 32, b'r');
+    w8(g.cmd + 33, b'a');
+    w8(g.cmd + 34, b't');
+    w8(g.cmd + 35, b't');
+    w8(g.cmd + 36, b'l');
+    w8(g.cmd + 37, b'e');
+    put32(g.cmd, 24, 6);
+    if !ctrl_cmd(96) {
+        return false;
+    }
+    // Render target scanned out by the host GPU.
+    if !create_3d(
+        RES_SCANOUT,
+        2,
+        FORMAT_B8G8R8A8,
+        2,
+        WIDTH as u32,
+        HEIGHT as u32,
+        1,
+    ) {
+        return false;
+    }
+    let pages = (FB_BYTES + 4095) / 4096;
+    let Some(rt) = mem::page_alloc(pages) else {
+        return false;
+    };
+    if !attach(RES_SCANOUT, rt, FB_BYTES as u32, CTX) || !ctx_attach(RES_SCANOUT) {
+        return false;
+    }
+    // Desktop texture: userspace draws here, the GPU samples it.
+    if !create_3d(
+        RES_TEX,
+        2,
+        FORMAT_B8G8R8X8,
+        1 << 3,
+        WIDTH as u32,
+        HEIGHT as u32,
+        1,
+    ) {
+        return false;
+    }
+    let Some(fb) = mem::page_alloc(pages) else {
+        return false;
+    };
+    gpu().fb = fb;
+    fill_fb(0x0014_1413);
+    if !attach(RES_TEX, fb, FB_BYTES as u32, CTX) || !ctx_attach(RES_TEX) {
+        return false;
+    }
+    // Fullscreen quad, two triangles. V=0 is the top of the guest image.
+    let Some(vbuf) = mem::page_alloc(1) else {
+        return false;
+    };
+    // Scanout origin is top-left. V is flipped relative to clip Y;
+    // U follows clip X.
+    write_vertex(vbuf, 0, -1.0, 1.0, 0.0, 1.0);
+    write_vertex(vbuf, 1, 1.0, 1.0, 1.0, 1.0);
+    write_vertex(vbuf, 2, 1.0, -1.0, 1.0, 0.0);
+    write_vertex(vbuf, 3, -1.0, 1.0, 0.0, 1.0);
+    write_vertex(vbuf, 4, 1.0, -1.0, 1.0, 0.0);
+    write_vertex(vbuf, 5, -1.0, -1.0, 0.0, 0.0);
+    if !create_3d(RES_VBUF, 0, 0, 1 << 4, 6 * 20, 1, 1) {
+        return false;
+    }
+    if !attach(RES_VBUF, vbuf, 6 * 20, CTX) || !ctx_attach(RES_VBUF) {
+        return false;
+    }
+    if !transfer_3d(RES_VBUF, 0, 0, 6 * 20, 1, 1) {
+        return false;
+    }
+    if !transfer_3d(RES_TEX, 0, 0, WIDTH as u32, HEIGHT as u32, 1) {
+        return false;
+    }
+    let bytes = build_pipeline(true);
+    if !submit_3d(bytes) {
+        return false;
+    }
+    gpu().pipeline = true;
+    if !set_scanout(RES_SCANOUT, WIDTH as u32, HEIGHT as u32) {
+        return false;
+    }
+    flush(RES_SCANOUT, WIDTH as u32, HEIGHT as u32)
+}
+
+fn negotiate(common: u64) -> Option<bool> {
+    w8(common + 0x14, 0);
+    let mut spins = 0;
+    while r8(common + 0x14) != 0 && spins < 100000 {
+        prim::pause();
+        spins += 1;
+    }
+    w8(common + 0x14, ST_ACK);
+    w8(common + 0x14, ST_ACK | ST_DRIVER);
+
+    w32(common + 0x00, 0);
+    let feat0 = r32(common + 0x04);
+    w32(common + 0x00, 1);
+    let feat1 = r32(common + 0x04);
+    let virgl = feat0 & 1 != 0;
+    let mut want0 = 0u32;
+    if virgl {
+        want0 |= 1;
+    }
+    let want1 = feat1 & 1; // VIRTIO_F_VERSION_1 is bit 32
+    if want1 == 0 {
+        return None;
+    }
+    w32(common + 0x08, 0);
+    w32(common + 0x0c, want0);
+    w32(common + 0x08, 1);
+    w32(common + 0x0c, want1);
+    w8(common + 0x14, ST_ACK | ST_DRIVER | ST_FEATURES_OK);
+    if r8(common + 0x14) & ST_FEATURES_OK == 0 {
+        return None;
+    }
+    Some(virgl)
+}
+
+pub fn init() -> bool {
+    let Some((bus, slot, func)) = find_gpu() else {
+        return false;
+    };
+    let cmd = pci_read32(bus, slot, func, 4);
+    pci_write32(bus, slot, func, 4, cmd | 0x6);
+
+    let status = pci_read16(bus, slot, func, 0x06);
+    if status & 0x10 == 0 {
+        return false;
+    }
+    let mut cap = pci_read8(bus, slot, func, 0x34);
+    let mut common = 0u64;
+    let mut notify = 0u64;
+    let mut multiplier = 0u32;
+    let mut hops = 0;
+    while cap != 0 && hops < 48 {
+        let id = pci_read8(bus, slot, func, cap);
+        let next = pci_read8(bus, slot, func, cap + 1);
+        if id == 0x09 {
+            let cfg = pci_read8(bus, slot, func, cap + 3);
+            let bar = pci_read8(bus, slot, func, cap + 4);
+            let off = pci_read32(bus, slot, func, cap + 8);
+            if let Some(base) = bar_addr(bus, slot, func, bar) {
+                if cfg == 1 {
+                    common = base + off as u64;
+                } else if cfg == 2 {
+                    notify = base + off as u64;
+                    multiplier = pci_read32(bus, slot, func, cap + 16);
+                }
+            }
+        }
+        cap = next;
+        hops += 1;
+    }
+    if common == 0 || notify == 0 {
+        console::kprint("RattleOS: virtio-gpu missing modern capabilities\n");
+        return false;
+    }
+    let Some(virgl) = negotiate(common) else {
+        console::kprint("RattleOS: virtio-gpu feature negotiation failed\n");
+        return false;
+    };
+    let Some(ctrl) = setup_queue(common, notify, multiplier, 0) else {
+        return false;
+    };
+    let Some(cursor_q) = setup_queue(common, notify, multiplier, 1) else {
+        return false;
+    };
+    let Some(cmd_page) = mem::page_alloc(1) else {
+        return false;
+    };
+    let Some(resp_page) = mem::page_alloc(1) else {
+        return false;
+    };
+    let Some(virgl_page) = mem::page_alloc(2) else {
+        return false;
+    };
+    {
+        let g = gpu();
+        g.common = common;
+        g.ctrl = ctrl;
+        g.cursor_q = cursor_q;
+        g.cmd = cmd_page;
+        g.resp = resp_page;
+        g.virgl_buf = virgl_page;
+        g.virgl = virgl;
+    }
+    w8(common + 0x14, ST_ACK | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK);
+
+    let virgl_ok = virgl && setup_virgl();
+    if !virgl_ok {
+        gpu().virgl = false;
+        gpu().pipeline = false;
+        if !setup_2d() {
+            console::kprint("RattleOS: virtio-gpu scanout failed\n");
+            return false;
+        }
+    }
+    let _ = setup_cursor();
+    gpu().ready = true;
+    console::kprint("RattleOS: virtio-gpu ");
+    console::kprint_u64(WIDTH as u64);
+    console::kprint("x");
+    console::kprint_u64(HEIGHT as u64);
+    if gpu().virgl {
+        console::kprint(" virgl host-gpu");
+    } else {
+        console::kprint(" 2d scanout");
+    }
+    if gpu().cursor_ok {
+        console::kprint(" cursor");
+    }
+    console::kprint("\n");
+    true
+}
+
+pub fn ready() -> bool {
+    gpu().ready
+}
+pub fn virgl() -> bool {
+    gpu().virgl
+}
+pub fn cursor_accel() -> bool {
+    gpu().cursor_ok
+}
+pub fn framebuffer() -> u64 {
+    gpu().fb
+}
+pub fn pitch() -> usize {
+    PITCH
+}
+
+pub fn present() -> bool {
+    if !gpu().ready {
+        return false;
+    }
+    let flags = prim::irq_save();
+    let ok = if gpu().virgl && gpu().pipeline {
+        let uploaded = transfer_3d(RES_TEX, 0, 0, WIDTH as u32, HEIGHT as u32, 1);
+        let bytes = build_pipeline(false);
+        uploaded && submit_3d(bytes) && flush(RES_SCANOUT, WIDTH as u32, HEIGHT as u32)
+    } else {
+        transfer_2d(RES_SCANOUT, WIDTH as u32, HEIGHT as u32)
+            && flush(RES_SCANOUT, WIDTH as u32, HEIGHT as u32)
+    };
+    prim::irq_restore(flags);
+    ok
+}
+
+pub fn cursor_move(x: i32, y: i32) {
+    if !gpu().ready || !gpu().cursor_ok {
+        return;
+    }
+    let flags = prim::irq_save();
+    let g = gpu();
+    g.cursor_x = x.clamp(0, WIDTH as i32 - 1);
+    g.cursor_y = y.clamp(0, HEIGHT as i32 - 1);
+    let _ = cursor_cmd(false);
+    prim::irq_restore(flags);
+}

@@ -64,6 +64,25 @@ pub const SYS_RENAME: u64 = 4150;
 pub const SYS_ISATTY: u64 = 4151;
 pub const SYS_PIPE: u64 = 4152;
 pub const SYS_SPAWN_IO: u64 = 4153;
+pub const SYS_FB_PRESENT: u64 = 4154;
+pub const SYS_POLL_MOUSE: u64 = 4155;
+pub const SYS_GPU_INFO: u64 = 4156;
+pub const SYS_WIN_CREATE: u64 = 4157;
+pub const SYS_WIN_PRESENT: u64 = 4158;
+pub const SYS_WIN_EVENT: u64 = 4159;
+pub const SYS_WIN_CLOSE: u64 = 4160;
+pub const SYS_WIN_LIST: u64 = 4161;
+pub const SYS_WIN_SEND: u64 = 4162;
+pub const SYS_WIN_FOCUS: u64 = 4163;
+pub const SYS_WIN_MOVE: u64 = 4164;
+pub const SYS_WIN_RELEASE: u64 = 4165;
+pub const SYS_SEEK: u64 = 4166;
+pub const SYS_FSTAT: u64 = 4167;
+pub const SYS_POLL: u64 = 4168;
+pub const SYS_SHM_CREATE: u64 = 4169;
+pub const SYS_SHM_MAP: u64 = 4170;
+pub const SYS_SCREEN: u64 = 4171;
+pub const SYS_WIN_RESIZE: u64 = 4172;
 
 unsafe extern "C" {
     #[unconfined]
@@ -318,6 +337,31 @@ pub fn write(fd: i64, bytes: &[u8]) -> i64 {
 pub fn close(fd: i64) -> i64 {
     syscall(SYS_CLOSE, fd as u64, 0, 0)
 }
+pub fn seek(fd: i64, offset: i64, whence: u64) -> i64 {
+    syscall(SYS_SEEK, fd as u64, offset as u64, whence)
+}
+pub fn fstat(fd: i64) -> Option<(u64, u64, u64)> {
+    let mut buf = [0u8; 24];
+    if syscall(SYS_FSTAT, fd as u64, buf.as_mut_ptr() as u64, 0) < 0 {
+        return None;
+    }
+    Some((get_u64(&buf, 0), get_u64(&buf, 8), get_u64(&buf, 16)))
+}
+pub fn shm_create(len: u64) -> i64 {
+    syscall(SYS_SHM_CREATE, len, 0, 0)
+}
+pub fn shm_map(id: i64) -> Option<(u64, u64)> {
+    let mut buf = [0u8; 16];
+    if syscall(SYS_SHM_MAP, id as u64, buf.as_mut_ptr() as u64, 0) < 0 {
+        return None;
+    }
+    Some((get_u64(&buf, 0), get_u64(&buf, 8)))
+}
+pub fn screen() -> (u64, u64) {
+    let mut buf = [0u8; 16];
+    let _ = syscall(SYS_SCREEN, buf.as_mut_ptr() as u64, 0, 0);
+    (get_u64(&buf, 0), get_u64(&buf, 8))
+}
 /// Create a byte pipe. Returns (read_fd, write_fd) or negative error.
 pub fn pipe() -> (i64, i64) {
     let mut fds = [0i64; 2];
@@ -359,6 +403,16 @@ impl ListEntry {
         let len = self.name.iter().position(|&b| b == 0).unwrap_or(64);
         core::str::from_utf8(&self.name[..len]).unwrap_or("?")
     }
+}
+
+fn get_u32(buf: &[u8], off: usize) -> u32 {
+    let mut v = 0u32;
+    let mut i = 0usize;
+    while i < 4 {
+        v |= (buf[off + i] as u32) << (8 * i);
+        i += 1;
+    }
+    v
 }
 
 fn get_u64(buf: &[u8], off: usize) -> u64 {
@@ -516,6 +570,157 @@ pub fn fb_acquire() -> Option<FbInfo> {
 }
 pub fn fb_release() {
     syscall(SYS_FB_RELEASE, 0, 0, 0);
+}
+pub fn fb_present() {
+    syscall(SYS_FB_PRESENT, 0, 0, 0);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MouseInfo {
+    pub x: i32,
+    pub y: i32,
+    pub buttons: u32,
+    pub wheel: i32,
+}
+pub fn poll_mouse() -> MouseInfo {
+    let mut buf = [0u8; 16];
+    let _ = syscall(SYS_POLL_MOUSE, buf.as_mut_ptr() as u64, 0, 0);
+    MouseInfo {
+        x: get_u32(&buf, 0) as i32,
+        y: get_u32(&buf, 4) as i32,
+        buttons: get_u32(&buf, 8),
+        wheel: get_u32(&buf, 12) as i32,
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuInfo {
+    pub flags: u64,
+    pub width: u64,
+    pub height: u64,
+    pub presents: u64,
+}
+pub fn gpu_info() -> GpuInfo {
+    let mut buf = [0u8; 32];
+    let _ = syscall(SYS_GPU_INFO, buf.as_mut_ptr() as u64, 0, 0);
+    GpuInfo {
+        flags: get_u64(&buf, 0),
+        width: get_u64(&buf, 8),
+        height: get_u64(&buf, 16),
+        presents: get_u64(&buf, 24),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WinEvent {
+    pub kind: u32,
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WinInfo {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub flags: u32,
+    pub pixels: u64,
+    pub title: [u8; 32],
+}
+
+pub struct Window {
+    pub id: u32,
+    pub pixels: u64,
+    pub pitch: u64,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Create a GUI window. The returned pixel buffer is mapped into this process.
+pub fn win_create(title: &str, w: u32, h: u32) -> Option<Window> {
+    let mut buf = [0u8; 40];
+    buf[0..4].copy_from_slice(&w.to_le_bytes());
+    buf[4..8].copy_from_slice(&h.to_le_bytes());
+    let ptr = title.as_ptr() as u64;
+    let len = title.len() as u64;
+    buf[8..16].copy_from_slice(&ptr.to_le_bytes());
+    buf[16..24].copy_from_slice(&len.to_le_bytes());
+    let id = syscall(SYS_WIN_CREATE, buf.as_mut_ptr() as u64, 0, 0);
+    if id < 0 {
+        return None;
+    }
+    Some(Window {
+        id: id as u32,
+        pixels: get_u64(&buf, 24),
+        pitch: get_u64(&buf, 32),
+        w,
+        h,
+    })
+}
+
+pub fn win_present(id: u32) {
+    syscall(SYS_WIN_PRESENT, id as u64, 0, 0);
+}
+
+pub fn win_event(id: u32) -> Option<WinEvent> {
+    let mut buf = [0u8; 16];
+    if syscall(SYS_WIN_EVENT, buf.as_mut_ptr() as u64, id as u64, 0) != 1 {
+        return None;
+    }
+    Some(WinEvent {
+        kind: get_u32(&buf, 0),
+        a: get_u32(&buf, 4) as i32,
+        b: get_u32(&buf, 8) as i32,
+        c: get_u32(&buf, 12) as i32,
+    })
+}
+
+pub fn win_close(id: u32) {
+    syscall(SYS_WIN_CLOSE, id as u64, 0, 0);
+}
+
+pub fn win_list(index: u64, out: &mut WinInfo) -> i64 {
+    let mut buf = [0u8; 64];
+    let r = syscall(SYS_WIN_LIST, index, buf.as_mut_ptr() as u64, 0);
+    if r >= 0 {
+        out.id = get_u32(&buf, 0);
+        out.x = get_u32(&buf, 4) as i32;
+        out.y = get_u32(&buf, 8) as i32;
+        out.w = get_u32(&buf, 12);
+        out.h = get_u32(&buf, 16);
+        out.flags = get_u32(&buf, 20);
+        out.pixels = get_u64(&buf, 24);
+        out.title.copy_from_slice(&buf[32..64]);
+    }
+    r
+}
+
+pub fn win_send(id: u32, ev: &WinEvent) {
+    let mut buf = [0u8; 16];
+    buf[0..4].copy_from_slice(&ev.kind.to_le_bytes());
+    buf[4..8].copy_from_slice(&ev.a.to_le_bytes());
+    buf[8..12].copy_from_slice(&ev.b.to_le_bytes());
+    buf[12..16].copy_from_slice(&ev.c.to_le_bytes());
+    syscall(SYS_WIN_SEND, id as u64, buf.as_ptr() as u64, 0);
+}
+
+pub fn win_focus(id: u32) {
+    syscall(SYS_WIN_FOCUS, id as u64, 0, 0);
+}
+
+pub fn win_move(id: u32, x: i32, y: i32) {
+    syscall(SYS_WIN_MOVE, id as u64, x as u64, y as u64);
+}
+
+pub fn win_release(id: u32) {
+    syscall(SYS_WIN_RELEASE, id as u64, 0, 0);
 }
 
 pub fn poke32(addr: u64, val: u32) {

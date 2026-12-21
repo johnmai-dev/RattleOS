@@ -67,7 +67,8 @@ exec "$qemu" \
   "${qemu_args[@]}" \
   -m 512 \
   -cpu max \
-  -vga std \
+  -vga none \
+  -device VGA,rombar=0 \
   -kernel "$kernel" \
   -initrd "$initrd" \
   "${display_args[@]}" \

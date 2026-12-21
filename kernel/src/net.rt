@@ -16,7 +16,7 @@ use crate::{console, mem, prim, sched};
 const RX_N: usize = 32;
 const TX_N: usize = 32;
 const BUF: usize = 2048;
-const MAX_CONN: usize = 4;
+const MAX_CONN: usize = 16;
 const CONN_RX: usize = 8192;
 
 #[derive(Clone, Copy)]

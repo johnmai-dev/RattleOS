@@ -15,7 +15,7 @@ mkdir -p "$BUILD/lib" "$BUILD/user"
 LIBCRATES="core os access heap global alloc"
 declare -A DEPS=( [core]="" [os]="core" [access]="core os" \
   [heap]="core access os" [global]="core" [alloc]="core global" )
-USER_PROGRAMS="shell hello threads bench crash execer agent mcpserve bobmcp calc netping nethttp ping curl sh bob"
+USER_PROGRAMS="shell hello threads bench crash execer agent mcpserve bobmcp calc netping nethttp ping curl sh bob desktop edit calculator view monitor settings clock chromif"
 
 if [ ! -x "$RATTLE_BIN" ]; then
   echo "rattle compiler not found at $RATTLE_BIN (see README.md)" >&2
@@ -47,6 +47,7 @@ done
 
 # 2. User programs -> initramfs (ustar, unpacked into ramfs at boot)
 RATTLE_BIN=$RATTLE_BIN ./tools/build-user.sh $USER_PROGRAMS
+python3 tools/gen_cjk_font.py
 python3 tools/mkinitramfs.py
 
 # 3. Kernel crate (all Rattle, core+alloc)

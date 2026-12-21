@@ -1,0 +1,143 @@
+// monitor: RattleOS process and memory monitor.
+#![dialect(Rust)]
+
+mod ui;
+mod draw;
+
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
+fn put_u64(s: &draw::Surf, x: i32, y: i32, mut v: u64, color: u32) -> i32 {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        let mut rev = [0u8; 20];
+        let mut t = 0usize;
+        while v > 0 {
+            rev[t] = b'0' + (v % 10) as u8;
+            v /= 10;
+            t += 1;
+        }
+        while t > 0 {
+            t -= 1;
+            tmp[n] = rev[t];
+            n += 1;
+        }
+    }
+    draw::text(s, x, y, &tmp[..n], color)
+}
+
+fn fmt_cpu(mut v: u64, out: &mut [u8; 20]) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    if v == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    while v > 0 {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    let mut i = 0usize;
+    while i < n {
+        out[i] = tmp[n - 1 - i];
+        i += 1;
+    }
+    n
+}
+
+fn card(s: &draw::Surf, x: i32, y: i32, w: i32, label: &[u8]) {
+    draw::fill_round(s, x, y, w, 58, 10, draw::CARD);
+    draw::text(s, x + 12, y + 8, label, draw::MUTED);
+}
+
+fn draw_mon(s: &draw::Surf) {
+    draw::fill(s, 0, 0, s.w, s.h, draw::BG);
+    let mem = rt::mem_info();
+    let info = rt::sysinfo();
+    let gap = 10;
+    let cw = (s.w - 32 - gap * 2) / 3;
+    card(s, 16, 14, cw, b"Memory");
+    let mut x = 28 + put_u64(s, 28, 36, mem.used / (1024 * 1024), draw::CREAM);
+    x += draw::text(s, x, 36, b" / ", draw::MUTED);
+    x += put_u64(s, x, 36, mem.total / (1024 * 1024), draw::CREAM);
+    draw::text(s, x + 4, 36, b"MiB", draw::MUTED);
+
+    card(s, 16 + cw + gap, 14, cw, b"Uptime");
+    let ux = 28 + cw + gap;
+    let x2 = ux + put_u64(s, ux, 36, info.uptime_ms / 1000, draw::CREAM);
+    draw::text(s, x2 + 4, 36, b"s", draw::MUTED);
+
+    card(s, 16 + (cw + gap) * 2, 14, cw, b"Tasks");
+    put_u64(s, 28 + (cw + gap) * 2, 36, info.tasks, draw::CREAM);
+
+    let bar_x = 16;
+    let bar_y = 86;
+    let bar_w = s.w - 78;
+    draw::fill_round(s, bar_x, bar_y, bar_w, 10, 5, draw::INSET);
+    draw::stroke_round(s, bar_x, bar_y, bar_w, 10, 5, draw::LINE);
+    let used = if mem.total == 0 { 0 } else { (mem.used * bar_w as u64 / mem.total) as i32 };
+    if used > 0 {
+        draw::fill_round(s, bar_x, bar_y, used.max(10).min(bar_w), 10, 5, draw::CLAY);
+    }
+    let pct = if mem.total == 0 { 0 } else { mem.used * 100 / mem.total };
+    let px = s.w - 16 - 28;
+    let end = px + put_u64(s, px, 83, pct, draw::MUTED);
+    draw::text(s, end, 83, b"%", draw::MUTED);
+
+    draw::fill_round(s, 12, 108, s.w - 24, s.h - 120, 10, draw::SIDE);
+    draw::text(s, 24, 118, b"TID", draw::MUTED);
+    draw::text(s, 78, 118, b"Name", draw::MUTED);
+    draw::text(s, 230, 118, b"State", draw::MUTED);
+    let cpu_label = b"CPU ms";
+    draw::text(s, s.w - 28 - draw::width(cpu_label), 118, cpu_label, draw::MUTED);
+    draw::fill(s, 20, 140, s.w - 40, 1, draw::LINE);
+
+    let mut i = 0u64;
+    let mut y = 148i32;
+    let mut row = 0usize;
+    while y + 20 < s.h - 16 {
+        let mut ent = rt::PsEntry::new();
+        if rt::ps(i, &mut ent) != 0 {
+            break;
+        }
+        i += 1;
+        if row % 2 == 0 {
+            draw::fill(s, 18, y - 3, s.w - 36, 22, draw::CARD);
+        }
+        // Kernel tasks have pid 0; the task id stays unique in this list.
+        put_u64(s, 24, y, ent.tid as u64, draw::CREAM);
+        let name = ent.name_str();
+        draw::text_clip(s, 78, y, name.as_bytes(), 140, draw::CREAM);
+        let state = ent.state_str();
+        draw::text(s, 230, y, state.as_bytes(), draw::MUTED);
+        let mut digits = [0u8; 20];
+        let n = fmt_cpu(ent.cpu_ms, &mut digits);
+        let dw = draw::width(&digits[..n]);
+        draw::text(s, s.w - 28 - dw, y, &digits[..n], draw::MUTED);
+        y += 22;
+        row += 1;
+    }
+}
+
+fn main() {
+    let Some(win) = rt::win_create("Monitor", 480, 440) else {
+        rt::exit(1);
+    };
+    let surf = draw::Surf { addr: win.pixels, pitch: win.pitch, w: win.w as i32, h: win.h as i32 };
+    loop {
+        while let Some(ev) = rt::win_event(win.id) {
+            if ev.kind == 5 {
+                rt::win_close(win.id);
+                rt::exit(0);
+            }
+        }
+        draw_mon(&surf);
+        rt::win_present(win.id);
+        rt::sleep_ms(200);
+    }
+}

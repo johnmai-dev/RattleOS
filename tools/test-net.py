@@ -41,6 +41,8 @@ proc = subprocess.Popen(
         "-cpu", "max",
         "-kernel", KERNEL,
         "-initrd", "build/initramfs.tar",
+        "-vga", "none",
+        "-device", "VGA,rombar=0",
         "-serial", "stdio",
         "-display", "none",
         "-device", "isa-debug-exit,iobase=0x501,iosize=0x04",

@@ -1,0 +1,403 @@
+// Window server: GUI programs create a pixel buffer, the desktop
+// compositor maps that buffer and sends pointer and key events back.
+// Buffers live in kernel-owned pages mapped into both processes.
+#![dialect(Rust)]
+
+use core::cell::UnsafeCell;
+
+use crate::{mem, prim, proc};
+
+const MAX: usize = 12;
+const EV: usize = 32;
+const PAGE: u64 = 4096;
+
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub kind: u32,
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+}
+
+#[derive(Clone, Copy)]
+struct Win {
+    used: bool,
+    id: u32,
+    owner: i32,
+    owner_idx: usize,
+    owner_va: u64,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    title: [u8; 32],
+    title_len: usize,
+    phys: u64,
+    pages: usize,
+    bytes: u64,
+    dirty: bool,
+    closed: bool,
+    focused: bool,
+    comp_va: u64,
+    comp_idx: usize,
+    ev: [Event; EV],
+    ev_n: usize,
+    ev_i: usize,
+}
+
+impl Win {
+    const fn new() -> Win {
+        Win {
+            used: false,
+            id: 0,
+            owner: 0,
+            owner_idx: 0,
+            owner_va: 0,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            title: [0; 32],
+            title_len: 0,
+            phys: 0,
+            pages: 0,
+            bytes: 0,
+            dirty: false,
+            closed: false,
+            focused: false,
+            comp_va: 0,
+            comp_idx: 0,
+            ev: [Event { kind: 0, a: 0, b: 0, c: 0 }; EV],
+            ev_n: 0,
+            ev_i: 0,
+        }
+    }
+}
+
+struct Store {
+    wins: [Win; MAX],
+    next_id: u32,
+    compositor: i32,
+    cascade: i32,
+}
+
+struct StoreCell(UnsafeCell<Store>);
+unsafe impl Sync for StoreCell {}
+
+static STORE: StoreCell = StoreCell(UnsafeCell::new(Store {
+    wins: [Win::new(); MAX],
+    next_id: 1,
+    compositor: -1,
+    cascade: 0,
+}));
+
+fn store() -> &'static mut Store {
+    unsafe { &mut *STORE.0.get() }
+}
+
+pub fn set_compositor(pid: i32) {
+    store().compositor = pid;
+}
+
+pub fn is_compositor(pid: i32) -> bool {
+    store().compositor == pid
+}
+
+fn slot_of(id: u32) -> Option<usize> {
+    let s = store();
+    let mut i = 0usize;
+    while i < MAX {
+        if s.wins[i].used && s.wins[i].id == id {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn push_event(w: &mut Win, ev: Event) {
+    if w.ev_n >= EV {
+        // Drop the oldest event so a busy window still sees the latest input.
+        w.ev_i = (w.ev_i + 1) % EV;
+        w.ev_n -= 1;
+    }
+    let at = (w.ev_i + w.ev_n) % EV;
+    w.ev[at] = ev;
+    w.ev_n += 1;
+}
+
+fn zero_pages(phys: u64, bytes: u64) {
+    let mut i = 0u64;
+    while i < bytes {
+        unsafe { prim::mmio_write8(phys + i, 0) };
+        i += 1;
+    }
+}
+
+/// Create a window owned by `pid`. Returns (id, pixels_va, pitch).
+pub fn create(pid: i32, idx: usize, w: u32, h: u32, title: &[u8]) -> Option<(u32, u64, u64)> {
+    if w < 32 || h < 32 || w > 960 || h > 680 {
+        return None;
+    }
+    let pitch = w as u64 * 4;
+    let bytes = pitch * h as u64;
+    let pages = ((bytes + PAGE - 1) / PAGE) as usize;
+    let phys = mem::page_alloc(pages)?;
+    zero_pages(phys, pages as u64 * PAGE);
+    let Some(va) = proc::map_shared_alloc(idx, phys, pages as u64 * PAGE) else {
+        mem::page_free(phys, pages);
+        return None;
+    };
+    let s = store();
+    let mut slot = None;
+    let mut i = 0usize;
+    while i < MAX {
+        if !s.wins[i].used {
+            slot = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(slot) = slot else {
+        proc::unmap_shared(idx, va, pages as u64 * PAGE);
+        mem::page_free(phys, pages);
+        return None;
+    };
+    let id = s.next_id;
+    s.next_id = s.next_id.wrapping_add(1);
+    if s.next_id == 0 {
+        s.next_id = 1;
+    }
+    let mut win = Win::new();
+    win.used = true;
+    win.id = id;
+    win.owner = pid;
+    win.owner_idx = idx;
+    win.owner_va = va;
+    win.w = w;
+    win.h = h;
+    win.phys = phys;
+    win.pages = pages;
+    win.bytes = pages as u64 * PAGE;
+    win.dirty = true;
+    let n = title.len().min(32);
+    win.title[..n].copy_from_slice(&title[..n]);
+    win.title_len = n;
+    let step = s.cascade;
+    s.cascade = (s.cascade + 1) % 6;
+    win.x = 180 + step * 28;
+    win.y = 56 + step * 24;
+    // New windows take focus.
+    let mut k = 0usize;
+    while k < MAX {
+        s.wins[k].focused = false;
+        k += 1;
+    }
+    win.focused = true;
+    s.wins[slot] = win;
+    Some((id, va, pitch))
+}
+
+/// Resize keeps the existing buffer when the new size fits. A larger
+/// size is rejected until the compositor remaps; Chromium can create
+/// the window at the maximum size it needs.
+pub fn resize(pid: i32, id: u32, w: u32, h: u32) -> bool {
+    let Some(i) = slot_of(id) else {
+        return false;
+    };
+    let win = &mut store().wins[i];
+    if win.owner != pid || win.closed || w < 32 || h < 32 {
+        return false;
+    }
+    if (w as u64) * 4 * (h as u64) > win.bytes {
+        return false;
+    }
+    win.w = w;
+    win.h = h;
+    win.dirty = true;
+    true
+}
+
+pub fn present(pid: i32, id: u32) -> bool {
+    let Some(i) = slot_of(id) else {
+        return false;
+    };
+    let w = &mut store().wins[i];
+    if w.owner != pid || w.closed {
+        return false;
+    }
+    w.dirty = true;
+    true
+}
+
+pub fn poll_event(pid: i32, id: u32) -> Option<Event> {
+    let Some(i) = slot_of(id) else {
+        return None;
+    };
+    let w = &mut store().wins[i];
+    if w.owner != pid {
+        return None;
+    }
+    if w.closed {
+        return Some(Event { kind: 5, a: 0, b: 0, c: 0 });
+    }
+    if w.ev_n == 0 {
+        return None;
+    }
+    let ev = w.ev[w.ev_i];
+    w.ev_i = (w.ev_i + 1) % EV;
+    w.ev_n -= 1;
+    Some(ev)
+}
+
+pub fn close_owned(pid: i32, id: u32) -> bool {
+    let Some(i) = slot_of(id) else {
+        return false;
+    };
+    if store().wins[i].owner != pid {
+        return false;
+    }
+    store().wins[i].closed = true;
+    true
+}
+
+pub fn owner_exit(pid: i32) {
+    let s = store();
+    let mut i = 0usize;
+    while i < MAX {
+        if s.wins[i].used && s.wins[i].owner == pid {
+            s.wins[i].closed = true;
+        }
+        i += 1;
+    }
+}
+
+pub fn send(id: u32, ev: Event) -> bool {
+    let Some(i) = slot_of(id) else {
+        return false;
+    };
+    if store().wins[i].closed {
+        return false;
+    }
+    push_event(&mut store().wins[i], ev);
+    true
+}
+
+pub fn focus(id: u32) -> bool {
+    let Some(i) = slot_of(id) else {
+        return false;
+    };
+    let s = store();
+    let mut k = 0usize;
+    while k < MAX {
+        s.wins[k].focused = false;
+        k += 1;
+    }
+    s.wins[i].focused = true;
+    true
+}
+
+pub fn move_to(id: u32, x: i32, y: i32) -> bool {
+    let Some(i) = slot_of(id) else {
+        return false;
+    };
+    store().wins[i].x = x;
+    store().wins[i].y = y;
+    true
+}
+
+pub struct Info {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub flags: u32,
+    pub pixels: u64,
+    pub title: [u8; 32],
+    pub title_len: usize,
+}
+
+/// Compositor enumeration. Maps the window buffer on first sight.
+pub fn list(comp_idx: usize, index: u64) -> Option<Info> {
+    let s = store();
+    let mut seen = 0u64;
+    let mut i = 0usize;
+    while i < MAX {
+        if s.wins[i].used {
+            if seen == index {
+                if s.wins[i].comp_va == 0 && !s.wins[i].closed {
+                    if let Some(va) = proc::map_shared_alloc(comp_idx, s.wins[i].phys, s.wins[i].bytes) {
+                        s.wins[i].comp_va = va;
+                        s.wins[i].comp_idx = comp_idx;
+                    }
+                }
+                let mut flags = 0u32;
+                if s.wins[i].dirty {
+                    flags |= 1;
+                }
+                if s.wins[i].closed {
+                    flags |= 2;
+                }
+                if s.wins[i].focused {
+                    flags |= 4;
+                }
+                s.wins[i].dirty = false;
+                return Some(Info {
+                    id: s.wins[i].id,
+                    x: s.wins[i].x,
+                    y: s.wins[i].y,
+                    w: s.wins[i].w,
+                    h: s.wins[i].h,
+                    flags,
+                    pixels: s.wins[i].comp_va,
+                    title: s.wins[i].title,
+                    title_len: s.wins[i].title_len,
+                });
+            }
+            seen += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Drop a closed window after the compositor has finished with it.
+pub fn release(comp_idx: usize, id: u32) -> bool {
+    let Some(i) = slot_of(id) else {
+        return false;
+    };
+    let s = store();
+    if !s.wins[i].closed {
+        return false;
+    }
+    if s.wins[i].comp_va != 0 {
+        proc::unmap_shared(comp_idx, s.wins[i].comp_va, s.wins[i].bytes);
+    }
+    mem::page_free(s.wins[i].phys, s.wins[i].pages);
+    s.wins[i] = Win::new();
+    true
+}
+
+pub fn find_title(title: &[u8]) -> Option<u32> {
+    let s = store();
+    let mut i = 0usize;
+    while i < MAX {
+        if s.wins[i].used && !s.wins[i].closed && s.wins[i].title_len == title.len() {
+            let mut same = true;
+            let mut k = 0usize;
+            while k < title.len() {
+                if s.wins[i].title[k] != title[k] {
+                    same = false;
+                    break;
+                }
+                k += 1;
+            }
+            if same {
+                return Some(s.wins[i].id);
+            }
+        }
+        i += 1;
+    }
+    None
+}

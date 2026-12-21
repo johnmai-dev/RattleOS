@@ -64,6 +64,25 @@ pub const SYS_RENAME: u64 = 4150;
 pub const SYS_ISATTY: u64 = 4151; // (fd) -> 1 if console tty, 0 if capture/file // (from, fromlen, to, tolen) -> 0
 pub const SYS_PIPE: u64 = 4152; // (i64[2] out) -> 0; out = [read_fd, write_fd]
 pub const SYS_SPAWN_IO: u64 = 4153; // (name, arg, i64[2] fds) -> pid; child stdin/stdout use those pipe fds
+pub const SYS_FB_PRESENT: u64 = 4154; // () -> 0; push the acquired framebuffer to the GPU
+pub const SYS_POLL_MOUSE: u64 = 4155; // (MouseInfo*) -> 0
+pub const SYS_GPU_INFO: u64 = 4156; // (GpuInfo*) -> 0
+pub const SYS_WIN_CREATE: u64 = 4157; // (WinCreate*) -> id
+pub const SYS_WIN_PRESENT: u64 = 4158; // (id) -> 0
+pub const SYS_WIN_EVENT: u64 = 4159; // (id, WinEvent*) -> 1 if an event was written
+pub const SYS_WIN_CLOSE: u64 = 4160; // (id) -> 0
+pub const SYS_WIN_LIST: u64 = 4161; // (index, WinInfo*) -> 0 / -1 end
+pub const SYS_WIN_SEND: u64 = 4162; // (id, WinEvent*) -> 0
+pub const SYS_WIN_FOCUS: u64 = 4163; // (id) -> 0
+pub const SYS_WIN_MOVE: u64 = 4164; // (id, x, y) -> 0
+pub const SYS_WIN_RELEASE: u64 = 4165; // (id) -> 0; compositor drops a closed window
+pub const SYS_SEEK: u64 = 4166; // (fd, offset, whence) -> new position; whence 0 set, 1 cur, 2 end
+pub const SYS_FSTAT: u64 = 4167; // (fd, u64[3]) -> 0; out = [kind, size, pos]
+pub const SYS_POLL: u64 = 4168; // (PollFd*, n, timeout_ms) -> ready count
+pub const SYS_SHM_CREATE: u64 = 4169; // (len) -> id
+pub const SYS_SHM_MAP: u64 = 4170; // (id, u64[2] out) -> 0; out = [va, len]
+pub const SYS_SCREEN: u64 = 4171; // (u64[2] out) -> 0; out = [width, height]
+pub const SYS_WIN_RESIZE: u64 = 4172; // (id, w, h) -> 0
 
 // Native error returns are negative errno-style values (our own
 // assignments, kept small and documented): -1 generic, -2 no such
@@ -126,6 +145,22 @@ pub struct FbInfo {
     pub width: u64,
     pub height: u64,
     pub pitch: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MouseInfo {
+    pub x: i32,
+    pub y: i32,
+    pub buttons: u32,
+    pub wheel: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuInfo {
+    pub flags: u64, // bit0 virtio-gpu, bit1 virgl host GPU, bit2 hardware cursor
+    pub width: u64,
+    pub height: u64,
+    pub presents: u64,
 }
 /// ipv4 fields are a<<24|b<<16|c<<8|d; mac is packed little-endian
 /// (byte 0 in the low byte).
