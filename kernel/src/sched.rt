@@ -537,6 +537,7 @@ pub fn sleep_ms(ms: u64) {
 
 extern "C" fn idle_loop(_arg: u64) {
     loop {
+        crate::smp::tlb_poll();
         prim::sti();
         prim::hlt();
     }
@@ -567,6 +568,7 @@ pub fn ap_boot() {
     crate::smp::mark_online(cpu);
     crate::smp::start_timer();
     loop {
+        crate::smp::tlb_poll();
         prim::sti();
         prim::hlt();
     }

@@ -370,8 +370,8 @@ fn json_arguments_from(body: &[u8], from: usize, out: &mut [u8]) -> Option<(usiz
         return None;
     }
     if body[i] == b'"' {
-        let mut tmp = [0u8; 8192];
-        let (n, end) = json_field_from(body, from + rel, "arguments", &mut tmp)?;
+            let mut tmp = [0u8; 16384];
+            let (n, end) = json_field_from(body, from + rel, "arguments", &mut tmp)?;
         let take = n.min(out.len());
         out[..take].copy_from_slice(&tmp[..take]);
         return Some((take, end));
@@ -379,56 +379,92 @@ fn json_arguments_from(body: &[u8], from: usize, out: &mut [u8]) -> Option<(usiz
     json_raw_compound(body, i, out)
 }
 
-fn unwrap_tool_args(args: &[u8], out: &mut [u8]) -> usize {
-    let mut cur = [0u8; 8192];
-    let mut n = args.len().min(cur.len());
-    cur[..n].copy_from_slice(&args[..n]);
+fn arg_has_quoted_key(args: &[u8], key: &[u8]) -> bool {
+    let mut pat = [0u8; 40];
+    if key.len() + 2 > pat.len() {
+        return false;
+    }
+    pat[0] = b'"';
+    pat[1..1 + key.len()].copy_from_slice(key);
+    pat[1 + key.len()] = b'"';
+    find(args, &pat[..key.len() + 2]).is_some()
+}
+
+fn tool_args_ready(args: &[u8]) -> bool {
+    arg_has_quoted_key(args, b"command")
+        || arg_has_quoted_key(args, b"code")
+        || arg_has_quoted_key(args, b"path")
+        || arg_has_quoted_key(args, b"script")
+        || arg_has_quoted_key(args, b"pattern")
+        || arg_has_quoted_key(args, b"query")
+        || arg_has_quoted_key(args, b"content")
+        || arg_has_quoted_key(args, b"topic")
+        || arg_has_quoted_key(args, b"out")
+        || arg_has_quoted_key(args, b"text")
+        || arg_has_quoted_key(args, b"server")
+        || arg_has_quoted_key(args, b"uri")
+        || arg_has_quoted_key(args, b"oldText")
+}
+
+/// Peel JSON strings and `{ "arguments": ... }` wrappers until a tool object remains.
+fn peel_tool_args(args: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut cur = alloc::vec::Vec::new();
+    cur.extend_from_slice(args);
     let mut hops = 0u8;
-    while hops < 8 {
+    while hops < 16 {
         hops += 1;
-        let mut i = skip_json_ws(&cur[..n], 0);
-        if i < n && cur[i] == b'"' {
-            let mut next = [0u8; 8192];
-            let m = json_unescape_str(&cur[i..n], &mut next);
+        let mut start = 0usize;
+        while start < cur.len()
+            && (cur[start] == b' ' || cur[start] == b'\t' || cur[start] == b'\n' || cur[start] == b'\r')
+        {
+            start += 1;
+        }
+        if start > 0 {
+            let mut trimmed = alloc::vec::Vec::new();
+            trimmed.extend_from_slice(&cur[start..]);
+            cur = trimmed;
+        }
+        if cur.first() == Some(&b'"') {
+            let mut next = alloc::vec::Vec::new();
+            let mut tmp = [0u8; 16384];
+            let n = json_unescape_str(&cur, &mut tmp);
+            if n == 0 {
+                break;
+            }
+            next.extend_from_slice(&tmp[..n]);
             cur = next;
-            n = m;
             continue;
         }
-        if i < n && cur[i] == b'{' {
-            let mut code = [0u8; 8];
-            if json_field(&cur[..n], "code", &mut code).is_some() {
-                break;
+        if cur.first() == Some(&b'{') && !tool_args_ready(&cur) {
+            let mut inner = [0u8; 16384];
+            if let Some((n, _)) = json_arguments_from(&cur, 0, &mut inner) {
+                if n > 0 && (n != cur.len() || &inner[..n] != cur.as_slice()) {
+                    cur.clear();
+                    cur.extend_from_slice(&inner[..n]);
+                    continue;
+                }
             }
-            let mut inner = [0u8; 8192];
-            if let Some((m, _)) = json_arguments_from(&cur[..n], 0, &mut inner) {
-                cur = inner;
-                n = m;
-                continue;
-            }
-        }
-        // Still escaped JSON text: unescape once and try again.
-        let mut escaped = false;
-        let mut k = 0usize;
-        while k + 1 < n {
-            if cur[k] == b'\\' && cur[k + 1] == b'"' {
-                escaped = true;
-                break;
-            }
-            k += 1;
-        }
-        if escaped {
-            let mut next = [0u8; 8192];
-            let m = json_unescape_str(&cur[..n], &mut next);
-            if m > 0 && m != n {
-                cur = next;
-                n = m;
-                continue;
+            // DeepSeek sometimes leaves the object itself escaped: {\"code\":\"...\"}
+            // json_unescape_str stops at the first raw quote, so a normal object is unchanged.
+            if find(&cur, b"\\\"").is_some() {
+                let mut tmp = [0u8; 16384];
+                let n = json_unescape_str(&cur, &mut tmp);
+                if n > 0 && (n != cur.len() || &tmp[..n] != cur.as_slice()) {
+                    cur.clear();
+                    cur.extend_from_slice(&tmp[..n]);
+                    continue;
+                }
             }
         }
         break;
     }
-    let take = n.min(out.len());
-    out[..take].copy_from_slice(&cur[..take]);
+    cur
+}
+
+fn unwrap_tool_args(args: &[u8], out: &mut [u8]) -> usize {
+    let flat = peel_tool_args(args);
+    let take = flat.len().min(out.len());
+    out[..take].copy_from_slice(&flat[..take]);
     take
 }
 
@@ -757,9 +793,12 @@ struct ModelReply {
     id_lens: [usize; 8],
     names: [[u8; 64]; 8],
     name_lens: [usize; 8],
-    args: [[u8; 4096]; 8],
+    args: [[u8; 16384]; 8],
     arg_lens: [usize; 8],
     n_actions: usize,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cache_tokens: u64,
 }
 impl ModelReply {
     fn new() -> ModelReply {
@@ -767,8 +806,11 @@ impl ModelReply {
             content: Buf::new(),
             ids: [[0; 64]; 8], id_lens: [0; 8],
             names: [[0; 64]; 8], name_lens: [0; 8],
-            args: [[0; 4096]; 8], arg_lens: [0; 8],
+            args: [[0; 16384]; 8], arg_lens: [0; 8],
             n_actions: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cache_tokens: 0,
         }
     }
     fn id(&self, i: usize) -> &[u8] { &self.ids[i][..self.id_lens[i]] }
@@ -781,7 +823,7 @@ impl ModelReply {
             self.ids[i][..n].copy_from_slice(&id[..n]); self.id_lens[i] = n;
             let n = name.len().min(64);
             self.names[i][..n].copy_from_slice(&name[..n]); self.name_lens[i] = n;
-            let n = args.len().min(4096);
+            let n = args.len().min(16384);
             self.args[i][..n].copy_from_slice(&args[..n]); self.arg_lens[i] = n;
             self.n_actions += 1;
         }
@@ -792,6 +834,12 @@ impl ModelReply {
 /// a normal final answer in agent, not an error.
 fn parse_reply(body: &[u8], reply: &mut ModelReply) {
     reply.n_actions = 0;
+    reply.prompt_tokens = json_num(body, "prompt_tokens");
+    reply.completion_tokens = json_num(body, "completion_tokens");
+    reply.cache_tokens = json_num(body, "prompt_cache_hit_tokens");
+    if reply.cache_tokens == 0 {
+        reply.cache_tokens = json_num(body, "cached_tokens");
+    }
     reply.content.clear();
     let mut content = [0u8; 4096];
     if let Some(n) = json_field(body, "content", &mut content) {
@@ -799,11 +847,14 @@ fn parse_reply(body: &[u8], reply: &mut ModelReply) {
     }
     let mut pos = 0usize;
     loop {
-        let mut args = [0u8; 8192];
+        let mut args = [0u8; 16384];
         let (alen, end) = match json_arguments_from(body, pos, &mut args) {
             Some(v) => v,
             None => break,
         };
+        let peeled = peel_tool_args(&args[..alen]);
+        let alen = peeled.len().min(args.len());
+        args[..alen].copy_from_slice(&peeled[..alen]);
         let mut name_buf = [0u8; 64];
         let mut name_len = 0usize;
         let mut id_buf = [0u8; 64];
@@ -935,6 +986,8 @@ fn json_num(args: &[u8], key: &str) -> u64 {
 }
 
 fn execute_tool(cfg: &Config, hub: &mut mcp::Hub, name: &[u8], args: &[u8]) -> alloc::vec::Vec<u8> {
+    let flat = peel_tool_args(args);
+    let args = flat.as_slice();
     let mut out = alloc::vec::Vec::new();
     let mut path = [0u8; 256];
     let path_len = json_field(args, "path", &mut path).unwrap_or(0);
@@ -1086,14 +1139,12 @@ fn execute_tool(cfg: &Config, hub: &mut mcp::Hub, name: &[u8], args: &[u8]) -> a
             }
         }
         b"codemode" => {
-            let mut flat = [0u8; 8192];
-            let fn_ = unwrap_tool_args(args, &mut flat);
-            let flat = &flat[..fn_];
-            let mut code = [0u8; 4096];
-            let mut n = json_field(flat, "code", &mut code).unwrap_or(0);
-            if n == 0 && !flat.is_empty() && flat[0] != b'{' {
-                n = flat.len().min(code.len());
-                code[..n].copy_from_slice(&flat[..n]);
+            let peeled = peel_tool_args(args);
+            let mut code = [0u8; 16384];
+            let mut n = json_field(&peeled, "code", &mut code).unwrap_or(0);
+            if n == 0 && !peeled.is_empty() && peeled[0] != b'{' && peeled[0] != b'"' {
+                n = peeled.len().min(code.len());
+                code[..n].copy_from_slice(&peeled[..n]);
             }
             if n == 0 {
                 out.extend_from_slice(b"Error: codemode requires code");
@@ -1234,8 +1285,17 @@ fn ui_show_input(ui: &mut tui::Tui, cfg: &Config) {
 
 fn ui_line(ui: &mut tui::Tui, cfg: &Config, kind: u8, text: &[u8]) {
     if tui::is_active() {
-        ui.push_line(kind, text);
-        ui.history_bytes = ui.history_bytes.saturating_add(text.len());
+        if kind == 1 {
+            ui.push_line(6, b"");
+            ui.push_line(kind, text);
+            ui.push_line(6, b"");
+            ui.push_line(0, b"");
+        } else if kind == 2 || kind == 3 {
+            ui.push_line(0, b"");
+            ui.push_line(kind, text);
+        } else {
+            ui.push_line(kind, text);
+        }
         ui_show(ui, cfg);
     } else {
         rt::write_bytes(text);
@@ -1281,6 +1341,14 @@ fn run_turn(
             ui_line(ui, cfg, 5, b"agent: model error");
             return false;
         }
+        if reply.prompt_tokens > 0 || reply.completion_tokens > 0 {
+            ui.note_usage(
+                &cfg.model[..cfg.model_len],
+                reply.prompt_tokens,
+                reply.completion_tokens,
+                reply.cache_tokens,
+            );
+        }
         if !reply.content.slice().is_empty() {
             ui_line(ui, cfg, 2, reply.content.slice());
         }
@@ -1298,11 +1366,13 @@ fn run_turn(
             let mut head = alloc::vec::Vec::new();
             head.extend_from_slice(reply.name(a));
             head.push(b' ');
-            head.extend_from_slice(&reply.args(a)[..reply.args(a).len().min(200)]);
+            let shown_args = peel_tool_args(reply.args(a));
+            head.extend_from_slice(&shown_args[..shown_args.len().min(200)]);
             ui_line(ui, cfg, 3, &head);
             let result = execute_tool(cfg, hub, reply.name(a), reply.args(a));
             let shown = result.len().min(512);
-            ui_line(ui, cfg, 4, &result[..shown]);
+            let skill = reply.name(a) == b"read" && find(&shown_args, b"SKILL.md").is_some();
+            ui_line(ui, cfg, if skill { 7 } else { 4 }, &result[..shown]);
             history.push_tool_msg(reply.id(a), reply.name(a), &result);
         }
     }
@@ -1362,15 +1432,15 @@ fn compact_history(history: &mut History) {
 }
 
 fn main() {
-    let mut arg = [0u8; 1024];
+    let mut arg = [0u8; 4096];
     let arg_len = if rt::argc() > 1 { rt::arg_copy(1, &mut arg) } else { 0 };
     let arg = trim(&arg[..arg_len]);
-    let mut tokens = [[0u8; 256]; 16];
-    let mut token_lens = [0usize; 16];
+    let mut tokens = [[0u8; 256]; 64];
+    let mut token_lens = [0usize; 64];
     let mut ntokens = 0usize;
     {
         let mut i = 0usize;
-        while i < arg.len() && ntokens < 16 {
+        while i < arg.len() && ntokens < 64 {
             while i < arg.len() && arg[i] == b' ' { i += 1; }
             if i >= arg.len() { break; }
             let start = i;
@@ -1621,6 +1691,14 @@ fn main() {
         ui_show(&mut ui, &cfg);
         loop {
             match tui::read_key() {
+                tui::Key::Utf8(bytes, n) => {
+                    let mut u = 0usize;
+                    while u < n as usize {
+                        ui.insert(bytes[u]);
+                        u += 1;
+                    }
+                    ui_show_input(&mut ui, &cfg);
+                }
                 tui::Key::Char(ch) => {
                     ui.insert(ch);
                     if ui.input_len > 0 && ui.input[0] == b'/' {
@@ -1746,7 +1824,7 @@ fn main() {
                         let mut body = alloc::vec::Vec::new();
                         if extensions::command_body(&rest[..name_end], &mut body) {
                             let result = codemode::run(&cfg, &mut hub, &body);
-                            ui.push_line(1, prompt.as_slice());
+                            ui.push_user(prompt.as_slice());
                             ui.push_line(0, &result);
                             ui_show(&mut ui, &cfg);
                             continue;
@@ -1942,7 +2020,7 @@ fn main() {
                     if prompt.as_slice().starts_with(b"!!") {
                         let cmd = trim(&prompt[2..]);
                         let out = run_bash(&cfg, cmd, 0);
-                        ui.push_line(1, prompt.as_slice());
+                        ui.push_user(prompt.as_slice());
                         ui.push_line(4, &out);
                         ui_show(&mut ui, &cfg);
                         continue;
@@ -1950,7 +2028,7 @@ fn main() {
                     if prompt.as_slice().starts_with(b"!") {
                         let cmd = trim(&prompt[1..]);
                         let out = run_bash(&cfg, cmd, 0);
-                        ui.push_line(1, prompt.as_slice());
+                        ui.push_user(prompt.as_slice());
                         ui.push_line(4, &out);
                         history.push_msg("user", prompt.as_slice());
                         history.push_msg("user", &out);
@@ -1971,12 +2049,12 @@ fn main() {
                         let args = if name_end < rest.len() { trim(&rest[name_end..]) } else { b"".as_slice() };
                         let mut expanded = alloc::vec::Vec::new();
                         if context::expand_template(&rest[..name_end], args, &mut expanded) {
-                            ui.push_line(1, prompt.as_slice());
+                            ui.push_user(prompt.as_slice());
                             history.push_msg("user", &expanded);
                             ui_show(&mut ui, &cfg);
                             ui.busy = true;
                             ui.set_status(b"waiting for model");
-                            ui_show(&mut ui, &cfg);
+                            ui_show_input(&mut ui, &cfg);
                             if !run_turn(&cfg, &mut https, &mut mock, &mut history, &mut ui, &mut hub, use_mock) {
                                 ui.push_line(5, b"turn failed");
                             }
@@ -2000,7 +2078,7 @@ fn main() {
                         let cat = skills::discover();
                         let mut loaded = alloc::vec::Vec::new();
                         if skills::load(&cat, &rest[..name_end], &mut loaded) {
-                            ui.push_line(1, prompt.as_slice());
+                            ui.push_user(prompt.as_slice());
                             history.push_msg("user", &loaded);
                             if name_end < rest.len() {
                                 history.push_msg("user", trim(&rest[name_end..]));
@@ -2011,14 +2089,14 @@ fn main() {
                             continue;
                         }
                     } else {
-                        ui.push_line(1, prompt.as_slice());
+                        ui.push_user(prompt.as_slice());
                         let expanded = expand_at_files(prompt.as_slice());
                         history.push_msg("user", &expanded);
                     }
                     ui_show(&mut ui, &cfg);
                     ui.busy = true;
                     ui.set_status(b"waiting for model");
-                    ui_show(&mut ui, &cfg);
+                    ui_show_input(&mut ui, &cfg);
                     if !run_turn(&cfg, &mut https, &mut mock, &mut history, &mut ui, &mut hub, use_mock) {
                         ui.push_line(5, b"turn failed");
                     }

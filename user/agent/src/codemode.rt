@@ -196,6 +196,250 @@ fn store_put(key: &[u8], value: &[u8]) {
     }
 }
 
+fn find_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn read_guest_bytes(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let text = core::str::from_utf8(path).ok()?;
+    let fd = rt::open(text, rt::OPEN_READ);
+    if fd < 0 {
+        return None;
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = rt::read(fd, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+        if out.len() > 65536 {
+            break;
+        }
+    }
+    rt::close(fd);
+    Some(out)
+}
+
+fn unescape_json_text(src: &[u8], out: &mut alloc::vec::Vec<u8>) {
+    let mut i = 0usize;
+    while i < src.len() {
+        if src[i] == b'\\' && i + 1 < src.len() {
+            i += 1;
+            out.push(match src[i] {
+                b'n' => b'\n',
+                b't' => b'\t',
+                b'r' => b'\r',
+                other => other,
+            });
+        } else {
+            out.push(src[i]);
+        }
+        i += 1;
+    }
+}
+
+fn write_guest_bytes(path: &[u8], data: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < path.len() {
+        if path[i] == b'/' && i > 0 {
+            if let Ok(dir) = core::str::from_utf8(&path[..i]) {
+                rt::mkdir(dir);
+            }
+        }
+        i += 1;
+    }
+    let Ok(text) = core::str::from_utf8(path) else {
+        return false;
+    };
+    let fd = rt::open(text, rt::OPEN_WRITE);
+    if fd < 0 {
+        return false;
+    }
+    let ok = rt::write(fd, data) >= 0;
+    rt::close(fd);
+    ok
+}
+
+fn write_file_sync(
+    cfg: &crate::Config,
+    hub: &mut crate::mcp::Hub,
+    c: &mut Cursor,
+    out: &mut alloc::vec::Vec<u8>,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+    console: &mut alloc::vec::Vec<u8>,
+) -> bool {
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b'(' {
+        c.i += 1;
+    }
+    let mut path_v = alloc::vec::Vec::new();
+    if !eval_expr(cfg, hub, c, &mut path_v, vars_name, vars_len, vars_val, var_n, console) {
+        return false;
+    }
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b',' {
+        c.i += 1;
+    } else {
+        return false;
+    }
+    let mut data_v = alloc::vec::Vec::new();
+    if !eval_expr(cfg, hub, c, &mut data_v, vars_name, vars_len, vars_val, var_n, console) {
+        return false;
+    }
+    // Optional encoding argument is ignored.
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b',' {
+        c.i += 1;
+        let mut ignored = alloc::vec::Vec::new();
+        let _ = eval_expr(cfg, hub, c, &mut ignored, vars_name, vars_len, vars_val, var_n, console);
+    }
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b')' {
+        c.i += 1;
+    }
+    let mut path_raw = alloc::vec::Vec::new();
+    let mut data_raw = alloc::vec::Vec::new();
+    unquote(&path_v, &mut path_raw);
+    unquote(&data_v, &mut data_raw);
+    let mut path = alloc::vec::Vec::new();
+    let mut data = alloc::vec::Vec::new();
+    unescape_json_text(&path_raw, &mut path);
+    unescape_json_text(&data_raw, &mut data);
+    if !write_guest_bytes(&path, &data) {
+        return false;
+    }
+    out.clear();
+    out.extend_from_slice(b"true");
+    true
+}
+
+fn read_file_sync(
+    cfg: &crate::Config,
+    hub: &mut crate::mcp::Hub,
+    c: &mut Cursor,
+    out: &mut alloc::vec::Vec<u8>,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+    console: &mut alloc::vec::Vec<u8>,
+) -> bool {
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b'(' {
+        c.i += 1;
+    }
+    let mut path_v = alloc::vec::Vec::new();
+    if !eval_expr(cfg, hub, c, &mut path_v, vars_name, vars_len, vars_val, var_n, console) {
+        return false;
+    }
+    // Optional encoding argument is ignored; files are returned as text.
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b',' {
+        c.i += 1;
+        let mut ignored = alloc::vec::Vec::new();
+        let _ = eval_expr(cfg, hub, c, &mut ignored, vars_name, vars_len, vars_val, var_n, console);
+    }
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b')' {
+        c.i += 1;
+    }
+    let mut path = alloc::vec::Vec::new();
+    unquote(&path_v, &mut path);
+    let Some(data) = read_guest_bytes(&path) else {
+        return false;
+    };
+    out.clear();
+    push_json_text(out, &data);
+    true
+}
+
+fn eval_object(
+    cfg: &crate::Config,
+    hub: &mut crate::mcp::Hub,
+    c: &mut Cursor,
+    out: &mut alloc::vec::Vec<u8>,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+    console: &mut alloc::vec::Vec<u8>,
+) -> bool {
+    skip(c);
+    if c.i >= c.src.len() || c.src[c.i] != b'{' {
+        return false;
+    }
+    c.i += 1;
+    out.clear();
+    out.push(b'{');
+    let mut first = true;
+    loop {
+        skip(c);
+        if c.i < c.src.len() && c.src[c.i] == b'}' {
+            c.i += 1;
+            out.push(b'}');
+            return true;
+        }
+        let mut key = alloc::vec::Vec::new();
+        if c.i < c.src.len() && (c.src[c.i] == b'"' || c.src[c.i] == b'\'') {
+            if !parse_string(c, &mut key) {
+                return false;
+            }
+        } else {
+            let mut raw = [0u8; 32];
+            let kn = ident(c, &mut raw);
+            if kn == 0 {
+                return false;
+            }
+            key.extend_from_slice(&raw[..kn]);
+        }
+        skip(c);
+        let mut value = alloc::vec::Vec::new();
+        if c.i < c.src.len() && c.src[c.i] == b':' {
+            c.i += 1;
+            if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, var_n, console) {
+                return false;
+            }
+        } else if let Some(v) = lookup_var(&key, vars_name, vars_len, vars_val, *var_n) {
+            value = v;
+        } else {
+            return false;
+        }
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        push_json_text(out, &key);
+        out.push(b':');
+        emit_json_value(&value, out);
+        skip(c);
+        if c.i < c.src.len() && c.src[c.i] == b',' {
+            c.i += 1;
+            continue;
+        }
+        if c.i < c.src.len() && c.src[c.i] == b'}' {
+            c.i += 1;
+            out.push(b'}');
+            return true;
+        }
+        return false;
+    }
+}
+
 fn read_store() -> Option<alloc::vec::Vec<u8>> {
     let fd = rt::open(store_path(), rt::OPEN_READ);
     if fd < 0 {
@@ -394,6 +638,43 @@ fn exec_statements(
         if starts(c, b"try") {
             c.i += 3;
             skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b'{' {
+                c.i += 1;
+            }
+            exec_statements(cfg, hub, c, items, console, vars_name, vars_len, vars_val, var_n, failed, err, returned, true);
+            skip(c);
+            if starts(c, b"catch") {
+                c.i += 5;
+                skip(c);
+                if c.i < c.src.len() && c.src[c.i] == b'(' {
+                    let mut depth = 0i32;
+                    while c.i < c.src.len() {
+                        if c.src[c.i] == b'(' {
+                            depth += 1;
+                        } else if c.src[c.i] == b')' {
+                            depth -= 1;
+                            c.i += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        c.i += 1;
+                    }
+                }
+                skip(c);
+                if *failed {
+                    *failed = false;
+                    err.clear();
+                    if c.i < c.src.len() && c.src[c.i] == b'{' {
+                        c.i += 1;
+                    }
+                    exec_statements(cfg, hub, c, items, console, vars_name, vars_len, vars_val, var_n, failed, err, returned, true);
+                } else if c.i < c.src.len() && c.src[c.i] == b'{' {
+                    skip_block_body(c);
+                }
+            }
+            continue;
         }
         if starts(c, b"catch") {
             c.i += 5;
@@ -420,6 +701,67 @@ fn exec_statements(
             }
             continue;
         }
+        if starts(c, b"for") {
+            c.i += 3;
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b'(' {
+                c.i += 1;
+            }
+            skip(c);
+            if starts(c, b"const") {
+                c.i += 5;
+            } else if starts(c, b"let") || starts(c, b"var") {
+                c.i += 3;
+            }
+            let mut item_name = [0u8; 32];
+            let item_n = ident(c, &mut item_name);
+            skip(c);
+            if starts(c, b"of") {
+                c.i += 2;
+            }
+            let mut arr = alloc::vec::Vec::new();
+            if item_n == 0 || !eval_expr(cfg, hub, c, &mut arr, vars_name, vars_len, vars_val, var_n, console) {
+                *failed = true;
+                err.extend_from_slice(b"script error");
+                return;
+            }
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b')' {
+                c.i += 1;
+            }
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b'{' {
+                c.i += 1;
+            }
+            let body = c.i;
+            let count = json_array_len(&arr);
+            if count == 0 {
+                skip_block_body(c);
+                continue;
+            }
+            let mut idx = 0usize;
+            while idx < count && idx < 64 {
+                c.i = body;
+                let mut item = alloc::vec::Vec::new();
+                if !json_array_get(&arr, idx, &mut item) {
+                    *failed = true;
+                    err.extend_from_slice(b"script error");
+                    return;
+                }
+                let Some((slot, existed, old)) = bind_temp(&item_name[..item_n], &item, vars_name, vars_len, vars_val, var_n) else {
+                    *failed = true;
+                    err.extend_from_slice(b"script error");
+                    return;
+                };
+                exec_statements(cfg, hub, c, items, console, vars_name, vars_len, vars_val, var_n, failed, err, returned, true);
+                unbind_temp(slot, existed, old, vars_val, var_n);
+                if *failed || *returned {
+                    return;
+                }
+                idx += 1;
+            }
+            continue;
+        }
         if starts(c, b"if") {
             c.i += 2;
             skip(c);
@@ -427,7 +769,7 @@ fn exec_statements(
                 c.i += 1;
             }
             let mut cond = alloc::vec::Vec::new();
-            if !eval_expr(cfg, hub, c, &mut cond, vars_name, vars_len, vars_val, *var_n, console) {
+            if !eval_expr(cfg, hub, c, &mut cond, vars_name, vars_len, vars_val, var_n, console) {
                 *failed = true;
                 err.extend_from_slice(b"cannot evaluate if");
                 return;
@@ -478,7 +820,7 @@ fn exec_statements(
                     c.i += 1;
                 }
                 let mut cond = alloc::vec::Vec::new();
-                if !eval_expr(cfg, hub, c, &mut cond, vars_name, vars_len, vars_val, *var_n, console) {
+                if !eval_expr(cfg, hub, c, &mut cond, vars_name, vars_len, vars_val, var_n, console) {
                     *failed = true;
                     err.extend_from_slice(b"cannot evaluate while");
                     return;
@@ -504,6 +846,76 @@ fn exec_statements(
         }
         if starts(c, b"const") || starts(c, b"let") || starts(c, b"var") {
             c.i += if starts(c, b"const") { 5 } else { 3 };
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b'[' {
+                c.i += 1;
+                let mut names: [[u8; 32]; 8] = [[0; 32]; 8];
+                let mut lens = [0usize; 8];
+                let mut count = 0usize;
+                loop {
+                    skip(c);
+                    if c.i < c.src.len() && c.src[c.i] == b']' {
+                        c.i += 1;
+                        break;
+                    }
+                    if count >= 8 {
+                        *failed = true;
+                        err.extend_from_slice(b"cannot evaluate assignment");
+                        return;
+                    }
+                    lens[count] = ident(c, &mut names[count]);
+                    count += 1;
+                    skip(c);
+                    if c.i < c.src.len() && c.src[c.i] == b',' {
+                        c.i += 1;
+                        continue;
+                    }
+                    if c.i < c.src.len() && c.src[c.i] == b']' {
+                        c.i += 1;
+                    }
+                    break;
+                }
+                skip(c);
+                if c.i < c.src.len() && c.src[c.i] == b'=' {
+                    c.i += 1;
+                }
+                if starts(c, b"await") {
+                    c.i += 5;
+                }
+                let mut value = alloc::vec::Vec::new();
+                if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, var_n, console) {
+                    *failed = true;
+                    err.extend_from_slice(b"cannot evaluate assignment");
+                    return;
+                }
+                let mut di = 0usize;
+                while di < count {
+                    let mut item = alloc::vec::Vec::new();
+                    if lens[di] == 0 || !json_array_get(&value, di, &mut item) {
+                        *failed = true;
+                        err.extend_from_slice(b"cannot evaluate assignment");
+                        return;
+                    }
+                    let mut found = false;
+                    let mut vi = 0usize;
+                    while vi < *var_n {
+                        if vars_len[vi] == lens[di] && &vars_name[vi][..lens[di]] == &names[di][..lens[di]] {
+                            vars_val[vi] = item.clone();
+                            found = true;
+                            break;
+                        }
+                        vi += 1;
+                    }
+                    if !found && *var_n < 8 {
+                        vars_name[*var_n][..lens[di]].copy_from_slice(&names[di][..lens[di]]);
+                        vars_len[*var_n] = lens[di];
+                        vars_val[*var_n] = item;
+                        *var_n += 1;
+                    }
+                    di += 1;
+                }
+                continue;
+            }
             let mut name = [0u8; 32];
             let nn = ident(c, &mut name);
             skip(c);
@@ -514,7 +926,7 @@ fn exec_statements(
                 c.i += 5;
             }
             let mut value = alloc::vec::Vec::new();
-            if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, *var_n, console) {
+            if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, var_n, console) {
                 *failed = true;
                 err.extend_from_slice(b"cannot evaluate assignment");
                 return;
@@ -541,7 +953,7 @@ fn exec_statements(
         if starts(c, b"return") {
             c.i += 6;
             let mut value = alloc::vec::Vec::new();
-            if eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, *var_n, console) {
+            if eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, var_n, console) {
                 let mut plain = alloc::vec::Vec::new();
                 unquote(&value, &mut plain);
                 append_text_item(items, &plain);
@@ -556,6 +968,69 @@ fn exec_statements(
             *returned = true;
             return;
         }
+        // Index or property assignment: name[key] = expr, name.key = expr
+        {
+            let save = c.i;
+            let mut name = [0u8; 32];
+            let nn = ident(c, &mut name);
+            skip(c);
+            let mut key = alloc::vec::Vec::new();
+            let mut indexed = false;
+            if nn > 0 && c.i < c.src.len() && c.src[c.i] == b'[' {
+                c.i += 1;
+                if eval_expr(cfg, hub, c, &mut key, vars_name, vars_len, vars_val, var_n, console) {
+                    skip(c);
+                    if c.i < c.src.len() && c.src[c.i] == b']' {
+                        c.i += 1;
+                    }
+                    indexed = true;
+                }
+            } else if nn > 0 && c.i < c.src.len() && c.src[c.i] == b'.' {
+                c.i += 1;
+                let mut member = [0u8; 32];
+                let mn = ident(c, &mut member);
+                if mn > 0 {
+                    key.extend_from_slice(&member[..mn]);
+                    indexed = true;
+                }
+            }
+            skip(c);
+            if indexed && c.i < c.src.len() && c.src[c.i] == b'=' && (c.i + 1 >= c.src.len() || c.src[c.i + 1] != b'=') {
+                c.i += 1;
+                let mut plain = alloc::vec::Vec::new();
+                unquote(&key, &mut plain);
+                let mut value = alloc::vec::Vec::new();
+                if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, var_n, console) {
+                    *failed = true;
+                    err.extend_from_slice(b"cannot evaluate assignment");
+                    return;
+                }
+                let mut current = alloc::vec::Vec::new();
+                if let Some(v) = lookup_var(&name[..nn], vars_name, vars_len, vars_val, *var_n) {
+                    current = v;
+                }
+                let mut updated = alloc::vec::Vec::new();
+                json_object_set(&current, &plain, &value, &mut updated);
+                let mut vi = 0usize;
+                let mut found = false;
+                while vi < *var_n {
+                    if vars_len[vi] == nn && &vars_name[vi][..nn] == &name[..nn] {
+                        vars_val[vi] = updated.clone();
+                        found = true;
+                        break;
+                    }
+                    vi += 1;
+                }
+                if !found && *var_n < 8 {
+                    vars_name[*var_n][..nn].copy_from_slice(&name[..nn]);
+                    vars_len[*var_n] = nn;
+                    vars_val[*var_n] = updated;
+                    *var_n += 1;
+                }
+                continue;
+            }
+            c.i = save;
+        }
         // Bare assignment: name = expr
         {
             let save = c.i;
@@ -565,7 +1040,7 @@ fn exec_statements(
             if nn > 0 && c.i < c.src.len() && c.src[c.i] == b'=' && (c.i + 1 >= c.src.len() || c.src[c.i + 1] != b'=') {
                 c.i += 1;
                 let mut value = alloc::vec::Vec::new();
-                if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, *var_n, console) {
+                if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, var_n, console) {
                     *failed = true;
                     err.extend_from_slice(b"cannot evaluate assignment");
                     return;
@@ -591,7 +1066,7 @@ fn exec_statements(
             c.i = save;
         }
         let mut value = alloc::vec::Vec::new();
-        if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, *var_n, console) {
+        if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, var_n, console) {
             *failed = true;
             err.extend_from_slice(b"script error");
             return;
@@ -680,15 +1155,658 @@ fn truthy(value: &[u8]) -> bool {
     true
 }
 
+fn push_json_text(out: &mut alloc::vec::Vec<u8>, text: &[u8]) {
+    out.push(b'"');
+    let mut i = 0usize;
+    while i < text.len() {
+        let ch = text[i];
+        if ch == b'"' || ch == b'\\' {
+            out.push(b'\\');
+            out.push(ch);
+        } else if ch == b'\n' {
+            out.extend_from_slice(b"\\n");
+        } else if ch >= 32 {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out.push(b'"');
+}
+
+fn builtin_desc(name: &[u8]) -> &'static [u8] {
+    if name == &b"read"[..] { b"Read file contents" }
+    else if name == &b"write"[..] { b"Create or overwrite files" }
+    else if name == &b"edit"[..] { b"Make precise edits with exact text replacement" }
+    else if name == &b"bash"[..] { b"Execute bash commands" }
+    else if name == &b"grep"[..] { b"Search file contents for patterns" }
+    else if name == &b"find"[..] { b"Find files by name pattern" }
+    else if name == &b"ls"[..] { b"List directory contents" }
+    else if name == &b"tool_search"[..] { b"Search tools that are not declared yet" }
+    else if name == &b"codemode"[..] { b"Run JavaScript that calls other tools" }
+    else { b"" }
+}
+
+fn tool_full_name(hub: &crate::mcp::Hub, client: usize, tool: usize, out: &mut alloc::vec::Vec<u8>) {
+    out.extend_from_slice(b"mcp__");
+    out.extend_from_slice(&hub.clients[client].tools[tool].server[..hub.clients[client].tools[tool].server_len]);
+    out.extend_from_slice(b"__");
+    out.extend_from_slice(&hub.clients[client].tools[tool].name[..hub.clients[client].tools[tool].name_len]);
+}
+
+fn tool_object(hub: &crate::mcp::Hub, name: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let desc = builtin_desc(name);
+    if !desc.is_empty() || name == &b"codemode"[..] {
+        out.clear();
+        out.extend_from_slice(b"{\"name\":");
+        push_json_text(out, name);
+        out.extend_from_slice(b",\"description\":");
+        push_json_text(out, if desc.is_empty() { b"Run JavaScript that calls other tools" } else { desc });
+        out.push(b'}');
+        return true;
+    }
+    let mut i = 0usize;
+    while i < hub.n {
+        let mut t = 0usize;
+        while t < hub.clients[i].tool_n {
+            let mut full = alloc::vec::Vec::new();
+            tool_full_name(hub, i, t, &mut full);
+            if full.as_slice() == name {
+                out.clear();
+                out.extend_from_slice(b"{\"name\":");
+                push_json_text(out, name);
+                out.extend_from_slice(b",\"description\":");
+                push_json_text(out, &hub.clients[i].tools[t].desc[..hub.clients[i].tools[t].desc_len]);
+                out.push(b'}');
+                return true;
+            }
+            t += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn tools_keys(hub: &crate::mcp::Hub, out: &mut alloc::vec::Vec<u8>) {
+    let builtins: [&[u8]; 9] = [
+        b"read", b"write", b"edit", b"bash", b"grep", b"find", b"ls", b"tool_search", b"codemode",
+    ];
+    out.clear();
+    out.push(b'[');
+    let mut n = 0usize;
+    while n < builtins.len() {
+        if n > 0 { out.push(b','); }
+        push_json_text(out, builtins[n]);
+        n += 1;
+    }
+    let mut i = 0usize;
+    while i < hub.n {
+        let mut t = 0usize;
+        while t < hub.clients[i].tool_n {
+            out.push(b',');
+            let mut full = alloc::vec::Vec::new();
+            tool_full_name(hub, i, t, &mut full);
+            push_json_text(out, &full);
+            t += 1;
+        }
+        i += 1;
+    }
+    out.push(b']');
+}
+
+fn json_skip_ws(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && (s[i] == b' ' || s[i] == b'\t' || s[i] == b'\n' || s[i] == b'\r') {
+        i += 1;
+    }
+    i
+}
+
+fn json_skip_string(s: &[u8], mut i: usize) -> usize {
+    if i >= s.len() || s[i] != b'"' {
+        return i;
+    }
+    i += 1;
+    while i < s.len() {
+        if s[i] == b'\\' && i + 1 < s.len() {
+            i += 2;
+            continue;
+        }
+        if s[i] == b'"' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn json_skip_value(s: &[u8], mut i: usize) -> usize {
+    i = json_skip_ws(s, i);
+    if i >= s.len() {
+        return i;
+    }
+    if s[i] == b'"' {
+        return json_skip_string(s, i);
+    }
+    if s[i] == b'{' || s[i] == b'[' {
+        let open = s[i];
+        let close = if open == b'{' { b'}' } else { b']' };
+        let mut depth = 0i32;
+        while i < s.len() {
+            if s[i] == b'"' {
+                i = json_skip_string(s, i);
+                continue;
+            }
+            if s[i] == open { depth += 1; }
+            else if s[i] == close {
+                depth -= 1;
+                i += 1;
+                if depth == 0 { return i; }
+                continue;
+            }
+            i += 1;
+        }
+        return i;
+    }
+    while i < s.len() && s[i] != b',' && s[i] != b'}' && s[i] != b']' && s[i] != b' ' {
+        i += 1;
+    }
+    i
+}
+
+fn json_read_string(s: &[u8], i: usize, out: &mut alloc::vec::Vec<u8>) -> usize {
+    out.clear();
+    if i >= s.len() || s[i] != b'"' {
+        return i;
+    }
+    let mut j = i + 1;
+    while j < s.len() {
+        if s[j] == b'\\' && j + 1 < s.len() {
+            out.push(s[j + 1]);
+            j += 2;
+            continue;
+        }
+        if s[j] == b'"' {
+            return j + 1;
+        }
+        out.push(s[j]);
+        j += 1;
+    }
+    j
+}
+
+fn json_object_get(obj: &[u8], key: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let mut i = json_skip_ws(obj, 0);
+    if i >= obj.len() || obj[i] != b'{' {
+        return false;
+    }
+    i += 1;
+    loop {
+        i = json_skip_ws(obj, i);
+        if i >= obj.len() || obj[i] == b'}' {
+            return false;
+        }
+        let mut found = alloc::vec::Vec::new();
+        i = json_read_string(obj, i, &mut found);
+        i = json_skip_ws(obj, i);
+        if i < obj.len() && obj[i] == b':' {
+            i += 1;
+        }
+        i = json_skip_ws(obj, i);
+        let start = i;
+        i = json_skip_value(obj, i);
+        if &found[..] == key {
+            out.clear();
+            out.extend_from_slice(&obj[start..i]);
+            return true;
+        }
+        i = json_skip_ws(obj, i);
+        if i < obj.len() && obj[i] == b',' {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+}
+
+fn json_object_set(obj: &[u8], key: &[u8], value: &[u8], out: &mut alloc::vec::Vec<u8>) {
+    let mut encoded = alloc::vec::Vec::new();
+    emit_json_value(value, &mut encoded);
+    out.clear();
+    let mut i = json_skip_ws(obj, 0);
+    if i >= obj.len() || obj[i] != b'{' {
+        out.push(b'{');
+        push_json_text(out, key);
+        out.push(b':');
+        out.extend_from_slice(&encoded);
+        out.push(b'}');
+        return;
+    }
+    out.push(b'{');
+    i += 1;
+    let mut first = true;
+    let mut replaced = false;
+    loop {
+        i = json_skip_ws(obj, i);
+        if i >= obj.len() || obj[i] == b'}' {
+            break;
+        }
+        let mut found = alloc::vec::Vec::new();
+        i = json_read_string(obj, i, &mut found);
+        i = json_skip_ws(obj, i);
+        if i < obj.len() && obj[i] == b':' {
+            i += 1;
+        }
+        i = json_skip_ws(obj, i);
+        let start = i;
+        i = json_skip_value(obj, i);
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        push_json_text(out, &found);
+        out.push(b':');
+        if &found[..] == key {
+            out.extend_from_slice(&encoded);
+            replaced = true;
+        } else {
+            out.extend_from_slice(&obj[start..i]);
+        }
+        i = json_skip_ws(obj, i);
+        if i < obj.len() && obj[i] == b',' {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if !replaced {
+        if !first {
+            out.push(b',');
+        }
+        push_json_text(out, key);
+        out.push(b':');
+        out.extend_from_slice(&encoded);
+    }
+    out.push(b'}');
+}
+
+fn json_array_get(arr: &[u8], index: usize, out: &mut alloc::vec::Vec<u8>) -> bool {
+    let mut i = json_skip_ws(arr, 0);
+    if i >= arr.len() || arr[i] != b'[' {
+        return false;
+    }
+    i += 1;
+    let mut n = 0usize;
+    loop {
+        i = json_skip_ws(arr, i);
+        if i >= arr.len() || arr[i] == b']' {
+            return false;
+        }
+        let start = i;
+        i = json_skip_value(arr, i);
+        if n == index {
+            out.clear();
+            out.extend_from_slice(&arr[start..i]);
+            return true;
+        }
+        n += 1;
+        i = json_skip_ws(arr, i);
+        if i < arr.len() && arr[i] == b',' {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+}
+
+fn json_array_len(arr: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut item = alloc::vec::Vec::new();
+    while json_array_get(arr, n, &mut item) {
+        n += 1;
+        if n > 256 { break; }
+    }
+    n
+}
+
+fn json_object_keys(obj: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let mut i = json_skip_ws(obj, 0);
+    if i >= obj.len() || obj[i] != b'{' {
+        return false;
+    }
+    i += 1;
+    out.clear();
+    out.push(b'[');
+    let mut first = true;
+    loop {
+        i = json_skip_ws(obj, i);
+        if i >= obj.len() || obj[i] == b'}' {
+            out.push(b']');
+            return true;
+        }
+        let mut key = alloc::vec::Vec::new();
+        i = json_read_string(obj, i, &mut key);
+        if !first { out.push(b','); }
+        first = false;
+        push_json_text(out, &key);
+        i = json_skip_ws(obj, i);
+        if i < obj.len() && obj[i] == b':' { i += 1; }
+        i = json_skip_value(obj, i);
+        i = json_skip_ws(obj, i);
+        if i < obj.len() && obj[i] == b',' {
+            i += 1;
+            continue;
+        }
+        out.push(b']');
+        return true;
+    }
+}
+
+fn bind_temp(
+    name: &[u8],
+    value: &[u8],
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+) -> Option<(usize, bool, alloc::vec::Vec<u8>)> {
+    let mut i = 0usize;
+    while i < *var_n {
+        if vars_len[i] == name.len() && &vars_name[i][..name.len()] == name {
+            let old = vars_val[i].clone();
+            vars_val[i].clear();
+            vars_val[i].extend_from_slice(value);
+            return Some((i, true, old));
+        }
+        i += 1;
+    }
+    if *var_n >= 8 || name.is_empty() || name.len() > 32 {
+        return None;
+    }
+    let slot = *var_n;
+    vars_name[slot][..name.len()].copy_from_slice(name);
+    vars_len[slot] = name.len();
+    vars_val[slot].clear();
+    vars_val[slot].extend_from_slice(value);
+    *var_n += 1;
+    Some((slot, false, alloc::vec::Vec::new()))
+}
+
+fn unbind_temp(
+    slot: usize,
+    existed: bool,
+    old: alloc::vec::Vec<u8>,
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+) {
+    if existed {
+        vars_val[slot] = old;
+    } else if slot + 1 == *var_n {
+        *var_n -= 1;
+    }
+}
+
+fn eval_array(
+    cfg: &crate::Config,
+    hub: &mut crate::mcp::Hub,
+    c: &mut Cursor,
+    out: &mut alloc::vec::Vec<u8>,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+    console: &mut alloc::vec::Vec<u8>,
+) -> bool {
+    if c.i >= c.src.len() || c.src[c.i] != b'[' {
+        return false;
+    }
+    c.i += 1;
+    out.clear();
+    out.push(b'[');
+    let mut first = true;
+    loop {
+        skip(c);
+        if c.i < c.src.len() && c.src[c.i] == b']' {
+            c.i += 1;
+            out.push(b']');
+            return true;
+        }
+        let mut one = alloc::vec::Vec::new();
+        if !eval_expr(cfg, hub, c, &mut one, vars_name, vars_len, vars_val, var_n, console) {
+            return false;
+        }
+        if !first { out.push(b','); }
+        first = false;
+        emit_json_value(&one, out);
+        skip(c);
+        if c.i < c.src.len() && c.src[c.i] == b',' {
+            c.i += 1;
+            continue;
+        }
+        if c.i < c.src.len() && c.src[c.i] == b']' {
+            c.i += 1;
+            out.push(b']');
+            return true;
+        }
+        return false;
+    }
+}
+
+fn eval_object_keys(
+    cfg: &crate::Config,
+    hub: &mut crate::mcp::Hub,
+    c: &mut Cursor,
+    out: &mut alloc::vec::Vec<u8>,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+    console: &mut alloc::vec::Vec<u8>,
+) -> bool {
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b'(' {
+        c.i += 1;
+    }
+    skip(c);
+    if starts(c, b"tools") {
+        c.i += 5;
+        skip(c);
+        if c.i < c.src.len() && c.src[c.i] == b')' {
+            c.i += 1;
+        }
+        tools_keys(hub, out);
+        return true;
+    }
+    let mut value = alloc::vec::Vec::new();
+    if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, var_n, console) {
+        return false;
+    }
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b')' {
+        c.i += 1;
+    }
+    json_object_keys(&value, out)
+}
+
+fn eval_map(
+    cfg: &crate::Config,
+    hub: &mut crate::mcp::Hub,
+    c: &mut Cursor,
+    out: &mut alloc::vec::Vec<u8>,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+    console: &mut alloc::vec::Vec<u8>,
+) -> bool {
+    if out.first() != Some(&b'[') {
+        return false;
+    }
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b'(' {
+        c.i += 1;
+    }
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b'(' {
+        c.i += 1;
+    }
+    let mut param = [0u8; 32];
+    let pn = ident(c, &mut param);
+    if pn == 0 {
+        return false;
+    }
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b')' {
+        c.i += 1;
+    }
+    skip(c);
+    if c.i + 1 >= c.src.len() || c.src[c.i] != b'=' || c.src[c.i + 1] != b'>' {
+        return false;
+    }
+    c.i += 2;
+    let source = out.clone();
+    let count = json_array_len(&source);
+    let mut result = alloc::vec::Vec::new();
+    result.push(b'[');
+    let body = c.i;
+    let mut end = body;
+    let mut idx = 0usize;
+    while idx < count {
+        c.i = body;
+        let mut item = alloc::vec::Vec::new();
+        if !json_array_get(&source, idx, &mut item) {
+            return false;
+        }
+        let Some((slot, existed, old)) = bind_temp(&param[..pn], &item, vars_name, vars_len, vars_val, var_n) else {
+            return false;
+        };
+        let mut one = alloc::vec::Vec::new();
+        let ok = eval_expr(cfg, hub, c, &mut one, vars_name, vars_len, vars_val, var_n, console);
+        unbind_temp(slot, existed, old, vars_val, var_n);
+        if !ok {
+            return false;
+        }
+        end = c.i;
+        if idx > 0 { result.push(b','); }
+        emit_json_value(&one, &mut result);
+        idx += 1;
+    }
+    if count == 0 {
+        // Still consume the callback body so the closing parenthesis is reached.
+        let mut ignored = alloc::vec::Vec::new();
+        if !eval_expr(cfg, hub, c, &mut ignored, vars_name, vars_len, vars_val, var_n, console) {
+            return false;
+        }
+        end = c.i;
+    }
+    c.i = end;
+    result.push(b']');
+    *out = result;
+    skip(c);
+    if c.i < c.src.len() && c.src[c.i] == b')' {
+        c.i += 1;
+    }
+    true
+}
+
+fn apply_postfix(
+    cfg: &crate::Config,
+    hub: &mut crate::mcp::Hub,
+    c: &mut Cursor,
+    out: &mut alloc::vec::Vec<u8>,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+    console: &mut alloc::vec::Vec<u8>,
+) -> bool {
+    loop {
+        skip(c);
+        if c.i < c.src.len() && c.src[c.i] == b'[' {
+            c.i += 1;
+            let mut key = alloc::vec::Vec::new();
+            if !eval_expr(cfg, hub, c, &mut key, vars_name, vars_len, vars_val, var_n, console) {
+                return false;
+            }
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b']' {
+                c.i += 1;
+            }
+            let mut next = alloc::vec::Vec::new();
+            if out.first() == Some(&b'[') {
+                let mut plain = alloc::vec::Vec::new();
+                unquote(&key, &mut plain);
+                let Some(index) = parse_i64(&plain) else { return false; };
+                if index < 0 || !json_array_get(out, index as usize, &mut next) {
+                    return false;
+                }
+            } else if out.first() == Some(&b'{') {
+                let mut plain = alloc::vec::Vec::new();
+                unquote(&key, &mut plain);
+                if !json_object_get(out, &plain, &mut next) {
+                    next.extend_from_slice(b"undefined");
+                }
+            } else {
+                return false;
+            }
+            *out = next;
+            continue;
+        }
+        if c.i < c.src.len() && c.src[c.i] == b'.' {
+            c.i += 1;
+            let mut member = [0u8; 32];
+            let mn = ident(c, &mut member);
+            if mn == 0 {
+                return false;
+            }
+            skip(c);
+            if &member[..mn] == b"map" && c.i < c.src.len() && c.src[c.i] == b'(' {
+                if !eval_map(cfg, hub, c, out, vars_name, vars_len, vars_val, var_n, console) {
+                    return false;
+                }
+                continue;
+            }
+            if &member[..mn] == b"length" {
+                if out.first() == Some(&b'[') {
+                    let n = json_array_len(out);
+                    out.clear();
+                    append_i64(out, n as i64);
+                    continue;
+                }
+                if out.len() >= 2 && out[0] == b'"' {
+                    out.clear();
+                    append_i64(out, 0);
+                    continue;
+                }
+            }
+            if out.first() == Some(&b'{') {
+                let mut next = alloc::vec::Vec::new();
+                if json_object_get(out, &member[..mn], &mut next) {
+                    *out = next;
+                } else if &member[..mn] == b"output" || &member[..mn] == b"text" {
+                    // Tool text is already the value.
+                } else {
+                    out.clear();
+                    out.extend_from_slice(b"undefined");
+                }
+                continue;
+            }
+            if &member[..mn] == b"output" || &member[..mn] == b"text" {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+}
+
 fn eval_expr(
     cfg: &crate::Config,
     hub: &mut crate::mcp::Hub,
     c: &mut Cursor,
     out: &mut alloc::vec::Vec<u8>,
-    vars_name: &[[u8; 32]; 8],
-    vars_len: &[usize; 8],
-    vars_val: &[alloc::vec::Vec<u8>; 8],
-    var_n: usize,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
     console: &mut alloc::vec::Vec<u8>,
 ) -> bool {
     if !eval_primary(cfg, hub, c, out, vars_name, vars_len, vars_val, var_n, console) {
@@ -696,6 +1814,28 @@ fn eval_expr(
     }
     loop {
         skip(c);
+        if c.i + 1 < c.src.len() && c.src[c.i] == b'&' && c.src[c.i + 1] == b'&' {
+            c.i += 2;
+            let mut right = alloc::vec::Vec::new();
+            if !eval_expr(cfg, hub, c, &mut right, vars_name, vars_len, vars_val, var_n, console) {
+                return false;
+            }
+            if truthy(out) {
+                *out = right;
+            }
+            continue;
+        }
+        if c.i + 1 < c.src.len() && c.src[c.i] == b'|' && c.src[c.i + 1] == b'|' {
+            c.i += 2;
+            let mut right = alloc::vec::Vec::new();
+            if !eval_expr(cfg, hub, c, &mut right, vars_name, vars_len, vars_val, var_n, console) {
+                return false;
+            }
+            if !truthy(out) {
+                *out = right;
+            }
+            continue;
+        }
         if c.i < c.src.len() && c.src[c.i] == b'+' {
             c.i += 1;
             let mut right = alloc::vec::Vec::new();
@@ -778,16 +1918,49 @@ fn eval_primary(
     hub: &mut crate::mcp::Hub,
     c: &mut Cursor,
     out: &mut alloc::vec::Vec<u8>,
-    vars_name: &[[u8; 32]; 8],
-    vars_len: &[usize; 8],
-    vars_val: &[alloc::vec::Vec<u8>; 8],
-    var_n: usize,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+    console: &mut alloc::vec::Vec<u8>,
+) -> bool {
+    if !eval_value(cfg, hub, c, out, vars_name, vars_len, vars_val, var_n, console) {
+        return false;
+    }
+    apply_postfix(cfg, hub, c, out, vars_name, vars_len, vars_val, var_n, console)
+}
+
+fn eval_value(
+    cfg: &crate::Config,
+    hub: &mut crate::mcp::Hub,
+    c: &mut Cursor,
+    out: &mut alloc::vec::Vec<u8>,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
     console: &mut alloc::vec::Vec<u8>,
 ) -> bool {
     skip(c);
     if starts(c, b"await") {
         c.i += 5;
         skip(c);
+    }
+    if starts(c, b"import") {
+        c.i += 6;
+        skip(c);
+        if c.i < c.src.len() && c.src[c.i] == b'(' {
+            c.i += 1;
+        }
+        let mut ignored = alloc::vec::Vec::new();
+        let _ = parse_string(c, &mut ignored);
+        skip(c);
+        if c.i < c.src.len() && c.src[c.i] == b')' {
+            c.i += 1;
+        }
+        out.clear();
+        out.extend_from_slice(b"{\"__fs\":true}");
+        return true;
     }
     if starts(c, b"typeof") {
         c.i += 6;
@@ -796,10 +1969,27 @@ fn eval_primary(
             return false;
         }
         out.clear();
-        out.extend_from_slice(b"\"string\"");
+        if value.first() == Some(&b'{') || value.first() == Some(&b'[') {
+            out.extend_from_slice(b"\"object\"");
+        } else if value == b"true" || value == b"false" {
+            out.extend_from_slice(b"\"boolean\"");
+        } else if !value.is_empty() && (value[0] == b'-' || (value[0] >= b'0' && value[0] <= b'9')) {
+            out.extend_from_slice(b"\"number\"");
+        } else {
+            out.extend_from_slice(b"\"string\"");
+        }
         return true;
     }
-    if c.i < c.src.len() && (c.src[c.i] == b'"' || c.src[c.i] == b'\'' || c.src[c.i] == b'`' || c.src[c.i] == b'{' || (c.src[c.i] >= b'0' && c.src[c.i] <= b'9')) {
+    if starts(c, b"true") || starts(c, b"false") || starts(c, b"null") || starts(c, b"undefined") {
+        return parse_value_json(c, out);
+    }
+    if c.i < c.src.len() && c.src[c.i] == b'[' {
+        return eval_array(cfg, hub, c, out, vars_name, vars_len, vars_val, var_n, console);
+    }
+    if c.i < c.src.len() && c.src[c.i] == b'{' {
+        return eval_object(cfg, hub, c, out, vars_name, vars_len, vars_val, var_n, console);
+    }
+    if c.i < c.src.len() && (c.src[c.i] == b'"' || c.src[c.i] == b'\'' || c.src[c.i] == b'`' || (c.src[c.i] >= b'0' && c.src[c.i] <= b'9')) {
         return parse_value_json(c, out);
     }
     let mut name = [0u8; 64];
@@ -815,7 +2005,21 @@ fn eval_primary(
         let mn = ident(c, &mut member);
         skip(c);
         if &name[..nn] == b"tools" {
-            return call_tool(cfg, hub, &member[..mn], c, out);
+            return call_tool(cfg, hub, &member[..mn], c, out, vars_name, vars_len, vars_val, var_n, console);
+        }
+        if &member[..mn] == b"readFileSync" {
+            if let Some(v) = lookup_var(&name[..nn], vars_name, vars_len, vars_val, *var_n) {
+                if find_bytes(&v, b"\"__fs\":true") {
+                    return read_file_sync(cfg, hub, c, out, vars_name, vars_len, vars_val, var_n, console);
+                }
+            }
+        }
+        if &member[..mn] == b"writeFileSync" {
+            if let Some(v) = lookup_var(&name[..nn], vars_name, vars_len, vars_val, *var_n) {
+                if find_bytes(&v, b"\"__fs\":true") {
+                    return write_file_sync(cfg, hub, c, out, vars_name, vars_len, vars_val, var_n, console);
+                }
+            }
         }
         if &name[..nn] == b"JSON" && &member[..mn] == b"stringify" {
             skip(c);
@@ -866,7 +2070,7 @@ fn eval_primary(
                     out.push(b',');
                 }
                 first = false;
-                out.extend_from_slice(&one);
+                emit_json_value(&one, out);
                 skip(c);
                 if c.i < c.src.len() && c.src[c.i] == b',' {
                     c.i += 1;
@@ -887,7 +2091,39 @@ fn eval_primary(
         if &name[..nn] == b"console" {
             return call_console(cfg, hub, c, console, out, vars_name, vars_len, vars_val, var_n);
         }
+        if &name[..nn] == b"Object" && &member[..mn] == b"keys" {
+            return eval_object_keys(cfg, hub, c, out, vars_name, vars_len, vars_val, var_n, console);
+        }
+        if &name[..nn] == b"Object" && &member[..mn] == b"create" {
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b'(' {
+                c.i += 1;
+            }
+            let mut ignored = alloc::vec::Vec::new();
+            let _ = eval_expr(cfg, hub, c, &mut ignored, vars_name, vars_len, vars_val, var_n, console);
+            skip(c);
+            if c.i < c.src.len() && c.src[c.i] == b')' {
+                c.i += 1;
+            }
+            out.clear();
+            out.extend_from_slice(b"{}");
+            return true;
+        }
         return false;
+    }
+    if &name[..nn] == b"tools" && c.i < c.src.len() && c.src[c.i] == b'[' {
+        c.i += 1;
+        let mut key = alloc::vec::Vec::new();
+        if !eval_expr(cfg, hub, c, &mut key, vars_name, vars_len, vars_val, var_n, console) {
+            return false;
+        }
+        skip(c);
+        if c.i < c.src.len() && c.src[c.i] == b']' {
+            c.i += 1;
+        }
+        let mut plain = alloc::vec::Vec::new();
+        unquote(&key, &mut plain);
+        return tool_object(hub, &plain, out);
     }
     if c.i < c.src.len() && c.src[c.i] == b'(' {
         if &name[..nn] == b"text" {
@@ -945,18 +2181,8 @@ fn eval_primary(
         }
         return false;
     }
-    if let Some(v) = lookup_var(&name[..nn], vars_name, vars_len, vars_val, var_n) {
+    if let Some(v) = lookup_var(&name[..nn], vars_name, vars_len, vars_val, *var_n) {
         out.extend_from_slice(&v);
-        // property access .output
-        skip(c);
-        if c.i < c.src.len() && c.src[c.i] == b'.' {
-            c.i += 1;
-            let mut member = [0u8; 32];
-            let mn = ident(c, &mut member);
-            if &member[..mn] == b"output" || &member[..mn] == b"text" {
-                // bash-like results are plain text already
-            }
-        }
         return true;
     }
     if &name[..nn] == b"ALL_TOOLS" {
@@ -981,7 +2207,47 @@ fn eval_primary(
     false
 }
 
-fn call_tool(cfg: &crate::Config, hub: &mut crate::mcp::Hub, raw_name: &[u8], c: &mut Cursor, out: &mut alloc::vec::Vec<u8>) -> bool {
+fn emit_json_value(value: &[u8], out: &mut alloc::vec::Vec<u8>) {
+    let mut i = 0usize;
+    while i < value.len() && (value[i] == b' ' || value[i] == b'\t' || value[i] == b'\n') {
+        i += 1;
+    }
+    let v = &value[i..];
+    if v.first() == Some(&b'"') || v.first() == Some(&b'{') || v.first() == Some(&b'[')
+        || v == b"true" || v == b"false" || v == b"null"
+        || (!v.is_empty() && (v[0] == b'-' || (v[0] >= b'0' && v[0] <= b'9')))
+    {
+        out.extend_from_slice(v);
+        return;
+    }
+    out.push(b'"');
+    let mut k = 0usize;
+    while k < v.len() {
+        if v[k] == b'"' || v[k] == b'\\' {
+            out.push(b'\\');
+        }
+        if v[k] == b'\n' {
+            out.extend_from_slice(b"\\n");
+        } else {
+            out.push(v[k]);
+        }
+        k += 1;
+    }
+    out.push(b'"');
+}
+
+fn call_tool(
+    cfg: &crate::Config,
+    hub: &mut crate::mcp::Hub,
+    raw_name: &[u8],
+    c: &mut Cursor,
+    out: &mut alloc::vec::Vec<u8>,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+    console: &mut alloc::vec::Vec<u8>,
+) -> bool {
     skip(c);
     if c.i >= c.src.len() || c.src[c.i] != b'(' {
         return false;
@@ -991,10 +2257,10 @@ fn call_tool(cfg: &crate::Config, hub: &mut crate::mcp::Hub, raw_name: &[u8], c:
     skip(c);
     if c.i < c.src.len() && c.src[c.i] != b')' {
         if c.src[c.i] == b'{' {
-            if !parse_object_loose(c, &mut args) {
+            if !parse_object_loose(cfg, hub, c, &mut args, vars_name, vars_len, vars_val, var_n, console) {
                 return false;
             }
-        } else if !parse_value_json(c, &mut args) {
+        } else if !parse_call_value(cfg, hub, c, &mut args, vars_name, vars_len, vars_val, var_n, console) {
             return false;
         }
     } else {
@@ -1015,7 +2281,43 @@ fn call_tool(cfg: &crate::Config, hub: &mut crate::mcp::Hub, raw_name: &[u8], c:
     true
 }
 
-fn parse_object_loose(c: &mut Cursor, out: &mut alloc::vec::Vec<u8>) -> bool {
+fn parse_call_value(
+    cfg: &crate::Config,
+    hub: &mut crate::mcp::Hub,
+    c: &mut Cursor,
+    out: &mut alloc::vec::Vec<u8>,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+    console: &mut alloc::vec::Vec<u8>,
+) -> bool {
+    skip(c);
+    if c.i < c.src.len()
+        && (c.src[c.i] == b'"' || c.src[c.i] == b'\'' || c.src[c.i] == b'`' || c.src[c.i] == b'{' || c.src[c.i] == b'['
+            || (c.src[c.i] >= b'0' && c.src[c.i] <= b'9') || c.src[c.i] == b'-')
+    {
+        return parse_value_json(c, out);
+    }
+    let mut value = alloc::vec::Vec::new();
+    if !eval_expr(cfg, hub, c, &mut value, vars_name, vars_len, vars_val, var_n, console) {
+        return false;
+    }
+    emit_json_value(&value, out);
+    true
+}
+
+fn parse_object_loose(
+    cfg: &crate::Config,
+    hub: &mut crate::mcp::Hub,
+    c: &mut Cursor,
+    out: &mut alloc::vec::Vec<u8>,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
+    console: &mut alloc::vec::Vec<u8>,
+) -> bool {
     skip(c);
     if c.i >= c.src.len() || c.src[c.i] != b'{' {
         return false;
@@ -1047,13 +2349,17 @@ fn parse_object_loose(c: &mut Cursor, out: &mut alloc::vec::Vec<u8>) -> bool {
             ident(c, &mut key)
         };
         skip(c);
-        if c.i < c.src.len() && c.src[c.i] == b':' {
-            c.i += 1;
-        }
         out.push(b'"');
         out.extend_from_slice(&key[..kn]);
         out.extend_from_slice(b"\":");
-        if !parse_value_json(c, out) {
+        if c.i < c.src.len() && c.src[c.i] == b':' {
+            c.i += 1;
+            if !parse_call_value(cfg, hub, c, out, vars_name, vars_len, vars_val, var_n, console) {
+                return false;
+            }
+        } else if let Some(v) = lookup_var(&key[..kn], vars_name, vars_len, vars_val, *var_n) {
+            emit_json_value(&v, out);
+        } else {
             return false;
         }
         skip(c);
@@ -1069,10 +2375,10 @@ fn call_console(
     c: &mut Cursor,
     console: &mut alloc::vec::Vec<u8>,
     out: &mut alloc::vec::Vec<u8>,
-    vars_name: &[[u8; 32]; 8],
-    vars_len: &[usize; 8],
-    vars_val: &[alloc::vec::Vec<u8>; 8],
-    var_n: usize,
+    vars_name: &mut [[u8; 32]; 8],
+    vars_len: &mut [usize; 8],
+    vars_val: &mut [alloc::vec::Vec<u8>; 8],
+    var_n: &mut usize,
 ) -> bool {
     skip(c);
     if c.i < c.src.len() && c.src[c.i] == b'(' {

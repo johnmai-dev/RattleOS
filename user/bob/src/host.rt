@@ -29,6 +29,16 @@ pub fn push_i64(out: &mut String, n: i64) {
     }
 }
 
+fn pow10(n: usize) -> u64 {
+    let mut scale = 1u64;
+    let mut i = 0usize;
+    while i < n {
+        scale *= 10;
+        i += 1;
+    }
+    scale
+}
+
 pub fn push_f64(out: &mut String, x: f64) {
     if x.is_nan() {
         out.push_str("NaN");
@@ -38,28 +48,37 @@ pub fn push_f64(out: &mut String, x: f64) {
         out.push_str(if x < 0.0 { "-inf" } else { "inf" });
         return;
     }
-    // Enough digits for bob's JSON and messages, without std fmt.
+    // Round through a scaled integer. Multiplying the fraction by 10 and
+    // truncating turns 0.5215 into 0.521499999999.
     let neg = x < 0.0;
-    let mut v = if neg { -x } else { x };
+    let v = if neg { -x } else { x };
     if neg {
         out.push('-');
     }
-    let whole = v as u64;
+    let mut decimals = 12usize;
+    while decimals > 0 && v * (pow10(decimals) as f64) >= 1.8e19 {
+        decimals -= 1;
+    }
+    let scale = pow10(decimals);
+    let scaled = (v * (scale as f64) + 0.5) as u64;
+    let whole = if decimals == 0 { scaled } else { scaled / scale };
+    let mut frac = if decimals == 0 { 0 } else { scaled % scale };
     push_usize(out, whole);
-    v -= whole as f64;
-    if v <= 0.0 {
+    if decimals == 0 || frac == 0 {
         return;
     }
     out.push('.');
-    let mut n = 0;
-    while n < 12 && v > 0.0 {
-        v *= 10.0;
-        let d = v as u64;
-        out.push((b'0' + (d % 10) as u8) as char);
-        v -= d as f64;
-        n += 1;
+    let mut div = scale / 10;
+    let mut left = decimals;
+    while left > 0 {
+        let digit = if div == 0 { 0 } else { frac / div };
+        out.push((b'0' + digit as u8) as char);
+        if div > 0 {
+            frac %= div;
+            div /= 10;
+        }
+        left -= 1;
     }
-    // Trim trailing zeros left by the fixed digit budget.
     while out.as_bytes().last() == Some(&b'0') {
         out.pop();
     }

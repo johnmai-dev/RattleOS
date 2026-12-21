@@ -232,9 +232,7 @@ trap_common:
     cmpq $0x42, 120(%rsp)
     jne 22f
     /* TLB shootdown. Must not take the kernel lock: the sender holds it. */
-    movq %cr3, %rax
-    movq %rax, %cr3
-    lock incq tlb_shoot_done(%rip)
+    call tlb_shoot_ack_self
     movq $0xfee000b0, %rax
     movl $0, (%rax)
     POP_REGS
@@ -1027,6 +1025,42 @@ asm_tlb_shoot_done:
     ret
 asm_tlb_shoot_clear:
     movq $0, tlb_shoot_done(%rip)
+    movq $0, tlb_shoot_ack(%rip)
+    movq $1, tlb_shoot_pending(%rip)
+    ret
+    .globl asm_tlb_shoot_ack, asm_tlb_shoot_finish, asm_tlb_poll
+asm_tlb_shoot_ack:
+    leaq tlb_shoot_ack(%rip), %rax
+    ret
+asm_tlb_shoot_finish:
+    movq $0, tlb_shoot_pending(%rip)
+    ret
+asm_tlb_poll:
+    jmp tlb_shoot_poll
+
+/* Flush this CPU's TLB and record the ack once per shootdown. */
+tlb_shoot_ack_self:
+    cmpq $0, tlb_shoot_pending(%rip)
+    je 51f
+    call cpu_index
+    leaq tlb_shoot_ack(%rip), %rcx
+    cmpb $0, (%rcx,%rax)
+    jne 51f
+    movb $1, (%rcx,%rax)
+    movq %cr3, %rdx
+    movq %rdx, %cr3
+    lock incq tlb_shoot_done(%rip)
+51: ret
+
+/* Same ack, callable from the kernel-lock spin and the idle loop. */
+tlb_shoot_poll:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    call tlb_shoot_ack_self
+    popq %rdx
+    popq %rcx
+    popq %rax
     ret
 
 cpu_index:
@@ -1083,6 +1117,9 @@ kernel_lock_acquire:
     ret
 40: sti
     pause
+    /* A shootdown sender holds the kernel lock with interrupts off on
+     * the targets' peers. Poll here so a delayed IPI cannot stall it. */
+    call tlb_shoot_poll
     cli
     movl kernel_lock_flag(%rip), %eax
     testl %eax, %eax
@@ -1195,11 +1232,15 @@ asm_ap_setup:
     orl $7, %eax
     xsetbv
     fninit
-    /* SYSCALL is #UD unless EFER.SCE is set on this CPU. */
+    /* Match the BSP: SCE, LME, NXE, and CR0.MP so x87/SSE agree. */
     movl $0xc0000080, %ecx
     rdmsr
-    orl $1, %eax
+    orl $0x901, %eax
     wrmsr
+    movq %cr0, %rax
+    andq $~0xc, %rax
+    orq $0x2, %rax
+    movq %rax, %cr0
     movl $0xc0000081, %ecx
     movl $0, %eax
     movl $0x00100008, %edx
@@ -1353,6 +1394,8 @@ cpu_tss: .skip 832
 cpu_gdt: .skip 448
     .globl tlb_shoot_done
 tlb_shoot_done: .quad 0
+tlb_shoot_ack: .quad 0
+tlb_shoot_pending: .quad 0
 kernel_lock_flag: .long 0
 kernel_lock_owner: .long -1
 kernel_lock_depth: .long 0

@@ -145,15 +145,41 @@ asm_poke32:
     ret
     .globl rattleos_thread_exit
 rattleos_thread_exit:
+    /* thread_create returns here. Linux pthread would run the key
+     * destructor (_end_thread) and release this thread's TLS, heap and
+     * borrowed stack. A raw SYS_THREAD_EXIT skips that, so every worker
+     * leaks its mappings and a multi-thread render exhausts user VA. */
+    subq $8, %rsp
+    /* Filled in after rattle link: the runtime symbols sit too far
+     * from this stub for a PC-relative reference. */
+    movq rattleos_thread_key_slot(%rip), %rax
+    testq %rax, %rax
+    jz 1f
+    movq (%rax), %rdi
+    testq %rdi, %rdi
+    jz 1f
+    subq $1, %rdi
+    call pthread_getspecific
+    testq %rax, %rax
+    jz 1f
+    movq %rax, %rdi
+    movq rattleos_end_thread_slot(%rip), %r11
+    testq %r11, %r11
+    jz 1f
+    call *%r11
+1:  addq $8, %rsp
     xorl %edi, %edi
     movl $4097, %eax          /* SYS_THREAD_EXIT */
     syscall
-1:  jmp 1b
+2:  jmp 2b
 
     .section .data
     .balign 8
 rt_argc: .quad 0
 rt_argv: .quad 0
 rt_envp: .quad 0
+    .globl rattleos_thread_key_slot, rattleos_end_thread_slot
+rattleos_thread_key_slot: .quad 0
+rattleos_end_thread_slot: .quad 0
 
     .section .note.GNU-stack, "", @progbits

@@ -64,5 +64,6 @@ for prog in "$@"; do
     --output "$BUILD/user/$prog.elf" --image "$BUILD/user/$prog-image.elf" \
     --table-space 1048576 --stack-size 2097152 \
     "$BUILD/user/$prog.rts" $objects "$BUILD/user/rt.rts"
+  python3 tools/patch-thread-exit.py "$BUILD/user/$prog.elf"
   ls -l "$BUILD/user/$prog.elf"
 done

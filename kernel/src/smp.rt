@@ -32,6 +32,11 @@ pub fn lapic_eoi() {
     lapic_write(0xb0, 0);
 }
 
+/// Acknowledge a pending TLB shootdown without waiting for the IPI.
+pub fn tlb_poll() {
+    unsafe { asm_tlb_poll() };
+}
+
 /// Periodic local-APIC timer so this CPU can schedule ready tasks.
 pub fn start_timer() {
     lapic_write(0x3e0, 0x3);
@@ -44,6 +49,12 @@ unsafe extern "C" {
     safe fn asm_tlb_shoot_done() -> u64;
     #[unconfined]
     safe fn asm_tlb_shoot_clear();
+    #[unconfined]
+    safe fn asm_tlb_shoot_ack() -> *const u8;
+    #[unconfined]
+    safe fn asm_tlb_shoot_finish();
+    #[unconfined]
+    safe fn asm_tlb_poll();
 }
 
 /// Invalidate this address space on the other CPUs before freed pages are reused.
@@ -75,6 +86,33 @@ pub fn tlb_shootdown() {
         prim::pause();
         spins += 1;
     }
+    // A halted or spinning CPU may see the request late. Resend, and keep
+    // waiting: returning before every target flushes would reuse a live VA.
+    let mut retry = 0u32;
+    while unsafe { asm_tlb_shoot_done() } < targets && retry < 32 {
+        let ack = unsafe { asm_tlb_shoot_ack() };
+        let mut i = 0usize;
+        while i < n {
+            if i != me && unsafe { *ack.add(i) } == 0 {
+                let apic = APIC_ID[i].load(Ordering::SeqCst) as u8;
+                lapic_write(0x310, (apic as u32) << 24);
+                lapic_write(0x300, 0x0000_4042);
+                let mut wait = 0u32;
+                while lapic_read(0x300) & (1 << 12) != 0 && wait < 100000 {
+                    prim::pause();
+                    wait += 1;
+                }
+            }
+            i += 1;
+        }
+        let mut wait = 0u32;
+        while unsafe { asm_tlb_shoot_done() } < targets && wait < 200000 {
+            prim::pause();
+            wait += 1;
+        }
+        retry += 1;
+    }
+    unsafe { asm_tlb_shoot_finish() };
 }
 
 /// Wake the other CPUs so they can pick up a thread that just became ready.

@@ -1,6 +1,6 @@
 # bob
 
-3D modeling and path tracing for RattleOS. Ported from [Bndrwe/bob](https://github.com/Bndrwe/bob), version 0.1.10. See [LICENSE](LICENSE).
+3D modeling and path tracing for RattleOS. Ported from [Bndrwe/bob](https://github.com/Bndrwe/bob), version 1.0.1. See [LICENSE](LICENSE).
 
 Upstream bob depends on Linux `std`. This port uses the RattleOS runtime for file and console I/O, and drops the `std` thread API. The modeling language and the renderer still come from bob.
 

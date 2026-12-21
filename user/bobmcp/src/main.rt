@@ -114,6 +114,56 @@ fn push_escaped(out: &mut alloc::vec::Vec<u8>, text: &[u8]) {
     out.push(b'"');
 }
 
+fn read_script_bytes(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let text = core::str::from_utf8(path).ok()?;
+    let fd = rt::open(text, rt::OPEN_READ);
+    if fd < 0 {
+        return None;
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = rt::read(fd, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+        if out.len() > 65536 {
+            break;
+        }
+    }
+    rt::close(fd);
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn read_script_file(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    if let Some(data) = read_script_bytes(path) {
+        return Some(data);
+    }
+    if path.first() != Some(&b'/') {
+        let mut alt = alloc::vec::Vec::new();
+        alt.extend_from_slice(b"/work/");
+        alt.extend_from_slice(path);
+        return read_script_bytes(&alt);
+    }
+    None
+}
+
+fn script_is_path(script: &[u8]) -> bool {
+    if script.is_empty() || script.len() > 180 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < script.len() {
+        let ch = script[i];
+        if ch == b' ' || ch == b'\n' || ch == b'\t' || ch == b'=' || ch == b'(' || ch == b'|' {
+            return false;
+        }
+        i += 1;
+    }
+    script.first() == Some(&b'/') || script.ends_with(b".pipe")
+}
+
 fn write_file(path: &str, data: &[u8]) -> bool {
     let fd = rt::open(path, rt::OPEN_WRITE);
     if fd < 0 {
@@ -187,7 +237,7 @@ fn handle(line: &[u8]) {
     let (ids, ide) = id.unwrap();
     let id = &line[ids..ide];
     if method == b"\"initialize\"" {
-        reply(id, b"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bob\",\"version\":\"0.1.10\"}}");
+        reply(id, b"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bob\",\"version\":\"1.0.1\"}}");
     } else if method == b"\"tools/list\"" {
         reply(id, b"{\"tools\":[{\"name\":\"spec\",\"description\":\"Bob language reference. Optional topic: materials, scene, anim, sculta, cli, all.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}}}},{\"name\":\"eval\",\"description\":\"Run a Bob script and return part checks as JSON.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"}},\"required\":[\"script\"]}},{\"name\":\"render\",\"description\":\"Render a Bob script to a PNG in RattleOS.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"},\"out\":{\"type\":\"string\"},\"preview\":{\"type\":\"boolean\"}},\"required\":[\"script\"]}},{\"name\":\"inspect\",\"description\":\"Check an existing STL or OBJ mesh.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}");
     } else if method == b"\"tools/call\"" {
@@ -208,7 +258,18 @@ fn handle(line: &[u8]) {
             let text = run_bob(core::str::from_utf8(&arg).unwrap_or("spec"));
             tool_result(id, &text, false);
         } else if tool == b"\"eval\"" || tool == b"\"render\"" {
-            let script = arg_text(line, b"script");
+            let mut script = arg_text(line, b"script");
+            if script.is_empty() {
+                script = arg_text(line, b"path");
+            }
+            if script_is_path(&script) {
+                if let Some(data) = read_script_file(&script) {
+                    script = data;
+                } else {
+                    tool_result(id, b"script file not found", true);
+                    return;
+                }
+            }
             if script.is_empty() || !write_file("/work/bob-in.pipe", &script) {
                 tool_result(id, b"eval needs a script", true);
                 return;

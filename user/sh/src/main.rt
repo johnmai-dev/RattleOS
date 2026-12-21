@@ -436,6 +436,14 @@ fn read_file(path: &[u8], out: &mut Buf) -> bool {
 }
 
 fn write_file(path: &[u8], data: &[u8], append: bool) -> bool {
+    // A redirect such as `cat > /work/preview/a.pipe` needs the parent directory.
+    let mut i = 0usize;
+    while i < path.len() {
+        if path[i] == b'/' && i > 0 {
+            let _ = rt::mkdir(as_str(&path[..i]));
+        }
+        i += 1;
+    }
     let flags = if append { rt::OPEN_APPEND } else { rt::OPEN_WRITE };
     let fd = rt::open(as_str(path), flags);
     if fd < 0 {
